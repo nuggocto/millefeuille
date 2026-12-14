@@ -2,7 +2,7 @@ const std = @import("std");
 const testing = std.testing;
 const Reference = @This();
 
-pub const Block = [4096]u8;
+pub const Block = @import("types.zig").Block;
 const zero: Block = @splat(0);
 
 allocator: std.mem.Allocator,

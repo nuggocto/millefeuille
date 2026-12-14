@@ -6,6 +6,38 @@ const PosixStorage = @This();
 
 dir: std.Io.Dir,
 
+fn openDirectory(parent: File, name: [:0]const u8) !File {
+    const fd = result(linux.openat(parent, name, .{
+        .NOFOLLOW = true,
+        .DIRECTORY = true,
+        .CLOEXEC = true,
+    }, 0)) catch |err| switch (err) {
+        error.InvalidPath => return error.UnsafePath,
+        else => return err,
+    };
+
+    return @intCast(fd);
+}
+
+pub fn openLabDir(path: [:0]const u8) !std.Io.Dir {
+    if (path.len == 0 or std.mem.findScalar(u8, path, 0) != null) return error.UnsafePath;
+
+    var fd = try openDirectory(linux.AT.FDCWD, if (path[0] == '/') "/" else ".");
+    errdefer _ = linux.close(fd);
+
+    var components = std.mem.tokenizeScalar(u8, path, '/');
+    while (components.next()) |part| {
+        if (std.mem.eql(u8, part, ".")) continue;
+        const name = Storage.Name.init(part) catch return error.UnsafePath;
+        const next = try openDirectory(fd, name.slice());
+        _ = linux.close(fd);
+        fd = next;
+    }
+
+    if ((try fstat(fd)).kind != .directory) return error.UnsafePath;
+    return .{ .handle = fd };
+}
+
 pub fn storage(self: *PosixStorage) Storage {
     return .{ .backend = .{ .posix = self } };
 }
