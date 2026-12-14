@@ -101,7 +101,9 @@ const Driver = struct {
 
         var full = try volume.replayFullLog(self.allocator);
         defer full.deinit();
-        try testing.expectEqualDeep(volume.map.entries, full.entries);
+        for (full.entries, 0..) |entry, index| {
+            try testing.expectEqual(entry, try volume.map.get(.{ .value = index }));
+        }
         try testing.expectEqual(volume.manifest.record.root_digest, full.digest());
     }
 
