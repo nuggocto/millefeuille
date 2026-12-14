@@ -114,6 +114,43 @@ A projected refusal leaves the volume healthy. Use the reserve to checkpoint,
 delete snapshots or finish compaction, then collect garbage. Maintenance
 also refuses growth past the full limit.
 
+## Local node and Unix client
+
+`Node.init(allocator, io, volume, config)` borrows an open volume and
+returns an owned node pointer. Supply a threaded `std.Io` and keep the
+volume, allocator, storage and I/O implementation alive. Only the executor
+may access the volume until shutdown finishes. Set `config.socket_path`
+to a free pathname in a private directory. An existing path fails the
+bind. Omit the path for direct submissions only.
+
+The defaults are 32 in-flight requests and eight socket workers. Use
+`max_in_flight` and `max_connections` to change them. Extra connections
+close immediately. A full queue returns `QueueFull` before admission.
+`node.submit(operation, timeout_ns)` copies the operation, including write
+data, and returns a `Protocol.Result`. Pass `null` to wait indefinitely.
+
+`NodeClient.connect(path)` opens a synchronous client. Use one caller per
+connection. It supports live and snapshot reads, writes, FUA, discard,
+flush, snapshot creation, deletion and listing, status and shutdown.
+Set `client.timeout_ns` or use `client.call(operation, timeout_ns)` for a
+single receive deadline. Call `client.close()` when done.
+
+`OutcomeUnknown` ends the wait. The executor still owns admitted work.
+A socket timeout closes the client to prevent a late reply from reaching
+the next request. Reconnect and check state before retrying a mutation.
+
+`client.shutdown()` acknowledges the start of shutdown. The owner can wait
+for that signal with `node.waitForShutdown()` or initiate it locally with
+`node.initiateShutdown()`. Call `node.shutdown()` to drain and join, then
+`node.deinit()` to free the node. Calling `deinit()` directly also drains
+and joins. Stop external submitters before freeing the node. Close the
+volume last. Flush before shutdown if ordinary writes must survive restart.
+
+The socket tests use private temporary directories and pause real file
+syncs to exercise timeouts, saturation, disconnects and shutdown. See
+[the wire format](decisions/0007-local-node-protocol-and-workers.md) for
+field offsets, operation tags and result codes.
+
 ## Reference model and storage backends
 
 `Reference.init` takes an allocator and a block count. The model stores
@@ -308,3 +345,5 @@ page. Further writes to that private page need no copy.
 [0005. Publish snapshots through the checkpoint catalog](decisions/0005-snapshots-and-root-catalog.md)
 
 [0006. Relocate live blocks before reclaiming sealed segments](decisions/0006-compaction-gc-and-capacity.md)
+
+[0007. Serialize volume requests on one bounded executor](decisions/0007-local-node-protocol-and-workers.md)
