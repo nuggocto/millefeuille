@@ -1,5 +1,6 @@
 const std = @import("std");
 
+pub const max_snapshots = 16;
 pub const block_size = 4096;
 pub const Block = [block_size]u8;
 pub const default_specimen_blocks = 16 * 1024;
@@ -11,6 +12,7 @@ pub const SegmentId = struct { value: u64 };
 pub const Sequence = struct { value: u64 };
 pub const Generation = struct { value: u64 };
 pub const CheckpointId = struct { value: u64 };
+pub const SnapshotId = struct { value: u64 };
 
 pub const Frontiers = struct {
     accepted: Sequence = .{ .value = 0 },

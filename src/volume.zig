@@ -5,16 +5,26 @@ const Storage = @import("storage.zig");
 const Lab = @import("lab.zig");
 const Manifest = @import("manifest.zig");
 const BlockMap = @import("block_map.zig");
+const CowMap = @import("cow_map.zig");
 const Segment = @import("segment.zig");
 const Checkpoint = @import("checkpoint.zig");
 const Record = @import("record.zig");
 const Volume = @This();
 
+const Snapshot = struct {
+    descriptor: Checkpoint.Descriptor,
+    map: CowMap,
+};
+
 allocator: std.mem.Allocator,
 lab: Lab,
 manifest: Manifest,
-map: BlockMap,
+map: CowMap,
 active: Segment,
+
+snapshots: [types.max_snapshots]Snapshot,
+snapshot_count: usize,
+last_snapshot_id: types.SnapshotId,
 
 progress: types.Frontiers,
 state: enum { healthy, recovery_required },
@@ -23,10 +33,12 @@ pub fn init(allocator: std.mem.Allocator, storage: Storage, geometry: Lab.Geomet
     const self = try allocator.create(Volume);
     errdefer allocator.destroy(self);
     self.allocator = allocator;
+    self.snapshot_count = 0;
+    self.last_snapshot_id = .{ .value = 0 };
 
     self.lab = try Lab.init(storage, allocator, geometry);
     errdefer self.lab.close() catch {};
-    self.map = try BlockMap.init(allocator, geometry.block_count);
+    self.map = try CowMap.init(allocator, geometry.block_count);
     errdefer self.map.deinit();
 
     self.active = try Segment.create(&self.lab, .{ .value = 1 });
@@ -54,6 +66,8 @@ pub fn open(allocator: std.mem.Allocator, storage: Storage) !*Volume {
     const self = try allocator.create(Volume);
     errdefer allocator.destroy(self);
     self.allocator = allocator;
+    self.snapshot_count = 0;
+    self.last_snapshot_id = .{ .value = 0 };
 
     self.lab = try Lab.open(storage);
     errdefer self.lab.close() catch {};
@@ -61,6 +75,7 @@ pub fn open(allocator: std.mem.Allocator, storage: Storage) !*Volume {
     errdefer self.manifest.close() catch {};
     const record = self.manifest.record;
 
+    errdefer self.releaseSnapshots();
     self.map = try self.loadBaseline(record);
     errdefer self.map.deinit();
     var resumed = try replay(&self.lab, &self.map, record);
@@ -91,7 +106,19 @@ pub fn open(allocator: std.mem.Allocator, storage: Storage) !*Volume {
     return self;
 }
 
-fn loadBaseline(self: *Volume, record: Manifest.Record) !BlockMap {
+fn releaseSnapshots(self: *Volume) void {
+    for (self.snapshots[0..self.snapshot_count]) |*snapshot| snapshot.map.deinit();
+}
+
+fn catalog(self: *const Volume) Checkpoint.Catalog {
+    var table: Checkpoint.Catalog = .{ .last_snapshot_id = self.last_snapshot_id, .count = self.snapshot_count };
+    for (self.snapshots[0..self.snapshot_count], 0..) |snapshot, index| {
+        table.entries[index] = snapshot.descriptor;
+    }
+    return table;
+}
+
+fn loadBaseline(self: *Volume, record: Manifest.Record) !CowMap {
     if (record.last_segment_id.value == 0) {
         if (record.generation.value != 0 or record.durable_seq.value != 0 or
             record.checkpoint_id.value != 0 or record.last_segment_end != 0) return error.Corrupt;
@@ -99,20 +126,41 @@ fn loadBaseline(self: *Volume, record: Manifest.Record) !BlockMap {
 
     if (record.checkpoint_id.value == 0) {
         if (record.checkpoint_seq.value != 0 or record.first_segment_id.value > 1) return error.Corrupt;
-        return BlockMap.init(self.allocator, self.lab.geometry.block_count);
+        return CowMap.init(self.allocator, self.lab.geometry.block_count);
     }
 
-    var map = try Checkpoint.read(self.allocator, &self.lab, record.checkpoint_id, record.checkpoint_seq);
-    errdefer map.deinit();
-    for (map.entries) |entry| {
-        const location = entry orelse continue;
-        if (location.segment_id.value >= record.first_segment_id.value) return error.Corrupt;
+    var image = try Checkpoint.read(self.allocator, &self.lab, record.checkpoint_id, record.checkpoint_seq);
+    errdefer image.map.deinit();
+    try self.verifyBaseline(&image.map, record.first_segment_id, false);
+    self.last_snapshot_id = image.catalog.last_snapshot_id;
+
+    for (image.catalog.entries[0..image.catalog.count]) |descriptor| {
+        var map = try Checkpoint.readSnapshot(self.allocator, &self.lab, descriptor);
+        errdefer map.deinit();
+        try self.verifyBaseline(&map, record.first_segment_id, true);
+
+        if (self.snapshot_count > 0) map.shareMatchingPages(&self.snapshots[self.snapshot_count - 1].map);
+        self.snapshots[self.snapshot_count] = .{ .descriptor = descriptor, .map = map };
+        self.snapshot_count += 1;
     }
 
-    return map;
+    if (self.snapshot_count > 0) image.map.shareMatchingPages(&self.snapshots[self.snapshot_count - 1].map);
+    return image.map;
 }
 
-fn replay(lab: *const Lab, map: *BlockMap, record: Manifest.Record) !?Segment {
+fn verifyBaseline(self: *const Volume, map: *const CowMap, first: types.SegmentId, verify_blocks: bool) !void {
+    for (0..map.block_count) |index| {
+        const block_id: types.BlockId = .{ .value = index };
+        const location = try map.get(block_id) orelse continue;
+        if (location.segment_id.value >= first.value) return error.Corrupt;
+        if (verify_blocks) {
+            var block: types.Block = undefined;
+            try Segment.readBlock(&self.lab, location.segment_id, location.offset, location.sequence, block_id, &block);
+        }
+    }
+}
+
+fn replay(lab: *const Lab, map: anytype, record: Manifest.Record) !?Segment {
     if (record.last_segment_id.value == 0) return null;
 
     var through = record.checkpoint_seq;
@@ -157,20 +205,18 @@ fn replay(lab: *const Lab, map: *BlockMap, record: Manifest.Record) !?Segment {
 }
 
 fn verifyMap(self: *const Volume, record: Manifest.Record) !void {
-    if (!std.mem.eql(u8, &self.map.digest(), &record.root_digest)) return error.Corrupt;
+    if (!std.mem.eql(u8, &self.catalog().rootDigest(self.map.digest()), &record.root_digest)) return error.Corrupt;
 
-    for (self.map.entries, 0..) |entry, index| {
-        const location = entry orelse continue;
+    for (0..self.map.block_count) |index| {
+        const location = try self.map.get(.{ .value = index }) orelse continue;
         const id = location.segment_id;
         if (id.value == 0 or id.value > record.last_segment_id.value or
             location.sequence.value > record.durable_seq.value) return error.Corrupt;
         if (id.value == record.last_segment_id.value and
             location.offset + Record.write_size > record.last_segment_end) return error.Corrupt;
 
-        if (id.value < record.first_segment_id.value) {
-            var block: types.Block = undefined;
-            try Segment.readBlock(&self.lab, id, location.offset, location.sequence, .{ .value = index }, &block);
-        }
+        var block: types.Block = undefined;
+        try Segment.readBlock(&self.lab, id, location.offset, location.sequence, .{ .value = index }, &block);
     }
 }
 
@@ -182,12 +228,13 @@ fn removeOrphans(self: *Volume, record: Manifest.Record) !void {
     var removed = false;
     for (names) |*name| {
         const path = name.slice();
-        if (Segment.parseName(path)) |id| {
-            if (id.value <= record.last_segment_id.value) continue;
-        } else |_| {
-            const id = Checkpoint.parseName(path) catch continue;
-            if (id.value <= record.checkpoint_id.value) continue;
-        }
+        if (Storage.parseNumberedName("seg", path)) |segment| {
+            if (segment <= record.last_segment_id.value) continue;
+        } else if (Storage.parseNumberedName("chk", path)) |checkpoint_id| {
+            if (checkpoint_id <= record.checkpoint_id.value) continue;
+        } else if (Storage.parseNumberedName("snp", path)) |snapshot| {
+            if (self.findSnapshot(.{ .value = snapshot }) != null) continue;
+        } else continue;
 
         try self.lab.unlink(path);
         removed = true;
@@ -209,13 +256,14 @@ pub fn replayFullLog(self: *const Volume, allocator: std.mem.Allocator) !BlockMa
         try last.close();
     }
 
-    if (!std.mem.eql(u8, &map.digest(), &record.root_digest)) return error.Corrupt;
+    if (!std.mem.eql(u8, &self.catalog().rootDigest(map.digest()), &record.root_digest)) return error.Corrupt;
     return map;
 }
 
 pub fn close(self: *Volume) !void {
     defer self.allocator.destroy(self);
     defer self.map.deinit();
+    defer self.releaseSnapshots();
 
     const segment_close = self.active.close();
     const manifest_close = self.manifest.close();
@@ -231,7 +279,11 @@ pub fn frontiers(self: *const Volume) types.Frontiers {
 }
 
 pub fn read(self: *const Volume, block_id: types.BlockId, out: *types.Block) !void {
-    const location = try self.map.get(block_id) orelse {
+    return self.readMap(&self.map, block_id, out);
+}
+
+fn readMap(self: *const Volume, map: *const CowMap, block_id: types.BlockId, out: *types.Block) !void {
+    const location = try map.get(block_id) orelse {
         @memset(out, 0);
         return;
     };
@@ -240,10 +292,14 @@ pub fn read(self: *const Volume, block_id: types.BlockId, out: *types.Block) !vo
 }
 
 pub fn logicalDigest(self: *const Volume) ![32]u8 {
+    return self.mapLogicalDigest(&self.map);
+}
+
+fn mapLogicalDigest(self: *const Volume, map: *const CowMap) ![32]u8 {
     var hash = std.crypto.hash.Blake3.init(.{});
     var block: types.Block = undefined;
-    for (0..self.map.entries.len) |index| {
-        try self.read(.{ .value = index }, &block);
+    for (0..map.block_count) |index| {
+        try self.readMap(map, .{ .value = index }, &block);
         hash.update(&block);
     }
 
@@ -254,7 +310,7 @@ pub fn logicalDigest(self: *const Volume) ![32]u8 {
 
 fn append(self: *Volume, block_id: types.BlockId, data: ?*const types.Block) !types.Sequence {
     if (self.state != .healthy) return error.RecoveryRequired;
-    if (block_id.value >= self.map.entries.len) return error.OutOfBounds;
+    if (block_id.value >= self.map.block_count) return error.OutOfBounds;
 
     const sequence = try self.progress.accept();
     errdefer self.state = .recovery_required;
@@ -278,7 +334,7 @@ pub fn discard(self: *Volume, block_id: types.BlockId) !types.Sequence {
     return self.append(block_id, null);
 }
 
-fn nextRecord(self: *const Volume) !Manifest.Record {
+fn nextRecord(self: *const Volume, table: *const Checkpoint.Catalog) !Manifest.Record {
     var record = self.manifest.record;
     if (record.generation.value == std.math.maxInt(u64)) return error.GenerationExhausted;
 
@@ -287,7 +343,7 @@ fn nextRecord(self: *const Volume) !Manifest.Record {
     record.last_segment_id = self.active.id;
     record.last_segment_end = self.active.offset;
     if (record.first_segment_id.value == 0) record.first_segment_id.value = 1;
-    record.root_digest = self.map.digest();
+    record.root_digest = table.rootDigest(self.map.digest());
     return record;
 }
 
@@ -295,7 +351,7 @@ pub fn flush(self: *Volume) !types.Sequence {
     if (self.state != .healthy) return error.RecoveryRequired;
     if (self.progress.os_written.value == self.progress.durable.value) return self.progress.durable;
 
-    const record = try self.nextRecord();
+    const record = try self.nextRecord(&self.catalog());
     errdefer self.state = .recovery_required;
     try self.active.sync();
     try self.manifest.publish(record);
@@ -308,23 +364,110 @@ pub fn fuaWrite(self: *Volume, block_id: types.BlockId, data: *const types.Block
     return self.flush();
 }
 
-pub fn checkpoint(self: *Volume) !types.CheckpointId {
-    const through = try self.flush();
+fn prepareCheckpoint(self: *Volume) !types.CheckpointId {
+    _ = try self.flush();
     const previous = self.manifest.record.checkpoint_id;
     if (previous.value == std.math.maxInt(u64)) return error.CheckpointIdExhausted;
-    const id: types.CheckpointId = .{ .value = previous.value + 1 };
 
     errdefer self.state = .recovery_required;
     try self.active.rotate();
     try self.active.sync();
-    try Checkpoint.write(self.allocator, &self.lab, id, through, &self.map);
+    return .{ .value = previous.value + 1 };
+}
 
-    var record = try self.nextRecord();
+fn publishCheckpoint(self: *Volume, id: types.CheckpointId, table: *const Checkpoint.Catalog) !void {
+    errdefer self.state = .recovery_required;
+    var record = try self.nextRecord(table);
     record.checkpoint_id = id;
-    record.checkpoint_seq = through;
+    record.checkpoint_seq = self.progress.durable;
     record.first_segment_id = self.active.id;
+
+    try Checkpoint.write(self.allocator, &self.lab, id, record.checkpoint_seq, &self.map, table);
     try self.manifest.publish(record);
+}
+
+pub fn checkpoint(self: *Volume) !types.CheckpointId {
+    const id = try self.prepareCheckpoint();
+    try self.publishCheckpoint(id, &self.catalog());
     return id;
+}
+
+pub fn snapshotCount(self: *const Volume) usize {
+    return self.snapshot_count;
+}
+
+pub fn snapshotIds(self: *const Volume, out: []types.SnapshotId) ![]const types.SnapshotId {
+    if (out.len < self.snapshot_count) return error.BufferTooSmall;
+    for (self.snapshots[0..self.snapshot_count], 0..) |snapshot, index| {
+        out[index] = snapshot.descriptor.id;
+    }
+    return out[0..self.snapshot_count];
+}
+
+fn findSnapshot(self: *const Volume, id: types.SnapshotId) ?usize {
+    for (self.snapshots[0..self.snapshot_count], 0..) |snapshot, index| {
+        if (snapshot.descriptor.id.value == id.value) return index;
+    }
+    return null;
+}
+
+pub fn readSnapshot(self: *const Volume, id: types.SnapshotId, block_id: types.BlockId, out: *types.Block) !void {
+    const index = self.findSnapshot(id) orelse return error.SnapshotNotFound;
+    return self.readMap(&self.snapshots[index].map, block_id, out);
+}
+
+pub fn snapshotLogicalDigest(self: *const Volume, id: types.SnapshotId) ![32]u8 {
+    const index = self.findSnapshot(id) orelse return error.SnapshotNotFound;
+    return self.mapLogicalDigest(&self.snapshots[index].map);
+}
+
+pub fn createSnapshot(self: *Volume) !types.SnapshotId {
+    if (self.state != .healthy) return error.RecoveryRequired;
+    if (self.snapshot_count == types.max_snapshots) return error.TooManySnapshots;
+    if (self.last_snapshot_id.value == std.math.maxInt(u64)) return error.SnapshotIdExhausted;
+
+    const checkpoint_id = try self.prepareCheckpoint();
+    errdefer self.state = .recovery_required;
+    var map = try self.map.clone(self.allocator);
+    errdefer map.deinit();
+
+    const id: types.SnapshotId = .{ .value = self.last_snapshot_id.value + 1 };
+    const descriptor: Checkpoint.Descriptor = .{
+        .id = id,
+        .created_seq = self.progress.durable,
+        .map_digest = map.digest(),
+    };
+    var table = self.catalog();
+    table.last_snapshot_id = id;
+    table.entries[table.count] = descriptor;
+    table.count += 1;
+
+    try Checkpoint.writeSnapshot(self.allocator, &self.lab, id, descriptor.created_seq, &map);
+    try self.publishCheckpoint(checkpoint_id, &table);
+
+    self.snapshots[self.snapshot_count] = .{ .descriptor = descriptor, .map = map };
+    self.snapshot_count += 1;
+    self.last_snapshot_id = id;
+    return id;
+}
+
+pub fn deleteSnapshot(self: *Volume, id: types.SnapshotId) !void {
+    if (self.state != .healthy) return error.RecoveryRequired;
+    const index = self.findSnapshot(id) orelse return error.SnapshotNotFound;
+    const checkpoint_id = try self.prepareCheckpoint();
+
+    var table = self.catalog();
+    table.count -= 1;
+    for (index..table.count) |i| table.entries[i] = table.entries[i + 1];
+    try self.publishCheckpoint(checkpoint_id, &table);
+
+    self.snapshots[index].map.deinit();
+    self.snapshot_count -= 1;
+    for (index..self.snapshot_count) |i| self.snapshots[i] = self.snapshots[i + 1];
+
+    errdefer self.state = .recovery_required;
+    try self.lab.unlink(&Checkpoint.snapshotName(id));
+    try Storage.requireSync(self.lab.storage.fsyncDir());
 }
 
 const SimStorage = @import("storage_sim.zig");
@@ -369,7 +512,9 @@ fn expectBlock(volume: *const Volume, block_id: types.BlockId, expected: *const 
 fn expectFullReplay(volume: *const Volume) !void {
     var full = try volume.replayFullLog(testing.allocator);
     defer full.deinit();
-    try testing.expectEqualDeep(volume.map.entries, full.entries);
+    for (full.entries, 0..) |entry, index| {
+        try testing.expectEqual(entry, try volume.map.get(.{ .value = index }));
+    }
     try testing.expectEqual(volume.map.digest(), full.digest());
 }
 
@@ -634,6 +779,8 @@ fn expectBlocked(volume: *Volume) !void {
     try testing.expectError(error.RecoveryRequired, volume.flush());
     try testing.expectError(error.RecoveryRequired, volume.fuaWrite(seven, &b));
     try testing.expectError(error.RecoveryRequired, volume.checkpoint());
+    try testing.expectError(error.RecoveryRequired, volume.createSnapshot());
+    try testing.expectError(error.RecoveryRequired, volume.deleteSnapshot(.{ .value = 1 }));
 }
 
 test "sync failures during flush, FUA, rotation and checkpoint stop admission" {
@@ -788,4 +935,369 @@ test "an empty manifest without a segment starts replay at segment one after rot
     defer recovered.close() catch @panic("volume close failed");
     try expectBlock(recovered, seven, &a);
     try expectFullReplay(recovered);
+}
+
+fn expectSnapshotBlock(
+    volume: *const Volume,
+    id: types.SnapshotId,
+    block: types.BlockId,
+    expected: *const types.Block,
+) !void {
+    var out: types.Block = undefined;
+    try volume.readSnapshot(id, block, &out);
+    try testing.expectEqualSlices(u8, expected, &out);
+}
+
+fn exercisePartialSnapshot(storage: Storage) !void {
+    var geometry = specimen;
+    geometry.block_count = CowMap.page_blocks + 1;
+    geometry.segment_max_bytes = types.default_specimen_segment_bytes;
+    const distant: types.BlockId = .{ .value = CowMap.page_blocks };
+    var reference = try Reference.init(testing.allocator, geometry.block_count);
+    defer reference.deinit();
+    const volume = try init(testing.allocator, storage, geometry);
+    _ = try volume.write(seven, &a);
+    _ = try reference.write(seven.value, &a);
+    _ = try volume.write(distant, &b);
+    _ = try reference.write(distant.value, &b);
+
+    const id = try volume.createSnapshot();
+    try testing.expectEqual(try reference.createSnapshot(), id);
+    try testing.expectEqual(reference.durable_seq, volume.frontiers().durable.value);
+    try testing.expectEqual(2, volume.active.id.value);
+    try testing.expectEqual(0, volume.active.offset);
+    try testing.expect(volume.active.directory_synced);
+    try testing.expectEqual(2, volume.map.memoryStats().shared_pages);
+    try testing.expectEqual(0, volume.map.memoryStats().unique_pages);
+    try testing.expectError(error.BufferTooSmall, volume.snapshotIds(&.{}));
+
+    var scanner = try Segment.scan(&volume.lab, .{ .value = 1 }, null);
+    while (try scanner.next()) |_| {}
+    try testing.expect(scanner.sealed);
+    try scanner.close();
+
+    _ = try volume.write(seven, &b);
+    _ = try reference.write(seven.value, &b);
+    try testing.expectEqual(1, volume.map.memoryStats().unique_pages);
+    try testing.expectEqual(1, volume.map.memoryStats().shared_pages);
+    try expectBlock(volume, seven, &try reference.read(seven.value));
+    try expectSnapshotBlock(volume, id, seven, &try reference.readSnapshot(id, seven.value));
+    try expectSnapshotBlock(volume, id, other, &zero);
+    var out: types.Block = undefined;
+    try testing.expectError(error.OutOfBounds, volume.readSnapshot(id, .{ .value = geometry.block_count }, &out));
+    try testing.expectError(error.OutOfBounds, reference.readSnapshot(id, geometry.block_count));
+
+    _ = try volume.flush();
+    _ = reference.flush();
+    _ = try volume.discard(distant);
+    _ = try reference.discard(distant.value);
+    reference.crash();
+    const recovered = try restart(volume);
+    defer recovered.close() catch @panic("volume close failed");
+    try testing.expectEqual(1, recovered.map.memoryStats().shared_pages);
+    try testing.expectEqual(1, recovered.map.memoryStats().unique_pages);
+    try testing.expectEqual(reference.logicalDigest(), try recovered.logicalDigest());
+    try testing.expectEqual(try reference.snapshotLogicalDigest(id), try recovered.snapshotLogicalDigest(id));
+    try expectFullReplay(recovered);
+
+    _ = try recovered.discard(seven);
+    _ = try reference.discard(seven.value);
+    _ = try recovered.checkpoint();
+    _ = reference.flush();
+    try expectBlock(recovered, seven, &zero);
+    try expectSnapshotBlock(recovered, id, seven, &a);
+    try expectFullReplay(recovered);
+
+    try recovered.deleteSnapshot(id);
+    try reference.deleteSnapshot(id);
+    try testing.expectEqual(0, recovered.map.memoryStats().shared_pages);
+    try testing.expectEqual(1, recovered.map.memoryStats().unique_pages);
+    try testing.expectError(error.SnapshotNotFound, recovered.snapshotLogicalDigest(id));
+    try testing.expectError(error.SnapshotNotFound, reference.snapshotLogicalDigest(id));
+    try testing.expectError(error.FileNotFound, storage.statPath(&Checkpoint.snapshotName(id)));
+}
+
+test "partial segments seal before publication and only a changed page splits across restart" {
+    try runBoth(exercisePartialSnapshot);
+}
+
+fn exerciseSnapshotLimit(storage: Storage) !void {
+    var reference = try Reference.init(testing.allocator, specimen.block_count);
+    defer reference.deinit();
+    const volume = try init(testing.allocator, storage, specimen);
+
+    var ids: [types.max_snapshots]types.SnapshotId = undefined;
+    for (&ids, 0..) |*id, index| {
+        if (index == 1) {
+            _ = try volume.write(seven, &a);
+            _ = try reference.write(seven.value, &a);
+        }
+        id.* = try volume.createSnapshot();
+        try testing.expectEqual(try reference.createSnapshot(), id.*);
+        try testing.expectEqual(index + 1, id.value);
+    }
+
+    try testing.expectError(error.TooManySnapshots, volume.createSnapshot());
+    try testing.expectError(error.TooManySnapshots, reference.createSnapshot());
+    try testing.expectEqual(types.max_snapshots, volume.snapshotCount());
+    const newest = ids[ids.len - 1];
+    try volume.deleteSnapshot(newest);
+    try reference.deleteSnapshot(newest);
+    try testing.expectError(error.SnapshotNotFound, volume.deleteSnapshot(newest));
+    try testing.expectError(error.SnapshotNotFound, reference.deleteSnapshot(newest));
+    try testing.expect(!reference.hasSnapshot(newest));
+
+    const recovered = try restart(volume);
+    var out: types.Block = undefined;
+    try testing.expectError(error.SnapshotNotFound, recovered.readSnapshot(newest, seven, &out));
+    try testing.expectError(error.SnapshotNotFound, reference.readSnapshot(newest, seven.value));
+    const next = try recovered.createSnapshot();
+    try testing.expectEqual(try reference.createSnapshot(), next);
+    try testing.expectEqual(newest.value + 1, next.value);
+    try recovered.deleteSnapshot(ids[4]);
+    try reference.deleteSnapshot(ids[4]);
+
+    const again = try restart(recovered);
+    defer again.close() catch @panic("volume close failed");
+    var buffer: [types.max_snapshots]types.SnapshotId = undefined;
+    const active = try again.snapshotIds(&buffer);
+    try testing.expectEqual(reference.snapshotCount(), active.len);
+    try testing.expectEqual(next, active[active.len - 1]);
+    for (active, 0..) |id, i| {
+        if (i > 0) try testing.expect(id.value > active[i - 1].value);
+        try testing.expect(reference.hasSnapshot(id));
+        try expectSnapshotBlock(again, id, seven, &try reference.readSnapshot(id, seven.value));
+    }
+    try expectFullReplay(again);
+}
+
+test "snapshot capacity, ordering and high-water ID survive deletion and restart" {
+    try runBoth(exerciseSnapshotLimit);
+}
+
+fn exerciseSnapshotDamage(storage: Storage) !void {
+    const volume = try init(testing.allocator, storage, specimen);
+    _ = try volume.write(seven, &a);
+    const id = try volume.createSnapshot();
+    _ = try volume.fuaWrite(seven, &b);
+    _ = try volume.checkpoint();
+
+    const older = Segment.fileName(.{ .value = 1 });
+    const name = Checkpoint.snapshotName(id);
+    try testing.expectEqualStrings("snp-0000000000000001.mf", &name);
+    const file = try storage.openFile(&older);
+    try storage.writeAll(file, "X", Record.header_size);
+    try storage.fsyncFile(file);
+    try expectBlock(volume, seven, &b);
+    var out: types.Block = @splat(7);
+    try testing.expectError(error.Corrupt, volume.readSnapshot(id, seven, &out));
+    try testing.expect(std.mem.allEqual(u8, &out, 7));
+    try volume.close();
+
+    try testing.expectError(error.Corrupt, open(testing.allocator, storage));
+    try storage.writeAll(file, "A", Record.header_size);
+    try storage.fsyncFile(file);
+    try storage.closeFile(file);
+
+    const snapshot = try storage.openFile(&name);
+    const size = try storage.fileSize(snapshot);
+    for ([_]u64{ 12, 72, size - 1 }) |offset| {
+        var byte: [1]u8 = undefined;
+        try storage.readExact(snapshot, &byte, offset);
+        try storage.writeAll(snapshot, &.{byte[0] ^ 1}, offset);
+        try storage.fsyncFile(snapshot);
+        try testing.expectError(error.Corrupt, open(testing.allocator, storage));
+        try storage.writeAll(snapshot, &byte, offset);
+    }
+    try storage.fsyncFile(snapshot);
+    try storage.closeFile(snapshot);
+
+    const valid = try open(testing.allocator, storage);
+    try expectSnapshotBlock(valid, id, seven, &a);
+    try valid.lab.unlink(&name);
+    try storage.fsyncDir();
+    try valid.close();
+    try testing.expectError(error.Corrupt, open(testing.allocator, storage));
+}
+
+test "missing snapshot, corrupt snapshot or damage to its only retained block fails closed" {
+    try runBoth(exerciseSnapshotDamage);
+}
+
+const SnapshotChange = enum {
+    create,
+    delete,
+
+    fn apply(self: SnapshotChange, volume: *Volume) !void {
+        switch (self) {
+            .create => _ = try volume.createSnapshot(),
+            .delete => try volume.deleteSnapshot(.{ .value = 1 }),
+        }
+    }
+};
+
+fn exerciseSnapshotFaults(change: SnapshotChange) !void {
+    const id: types.SnapshotId = .{ .value = 1 };
+    const name = Checkpoint.snapshotName(id);
+    var steps: u64 = 0;
+    var saw_old = false;
+    var saw_new = false;
+    var saw_orphan = false;
+    var failed_syncs: usize = 0;
+
+    for ([_]enum { crash, sync }{ .crash, .sync }) |fault| {
+        var step: u64 = 1;
+        while (steps == 0 or step <= steps) : (step += 1) {
+            errdefer std.debug.print("{s} {s} step {d}\n", .{ @tagName(change), @tagName(fault), step });
+            var sim = SimStorage.init(testing.allocator, step);
+            defer sim.deinit();
+            const storage = sim.storage();
+            var geometry = specimen;
+            geometry.segment_max_bytes = types.default_specimen_segment_bytes;
+            const volume = try init(testing.allocator, storage, geometry);
+            _ = try volume.fuaWrite(seven, &a);
+            if (change == .delete) _ = try volume.createSnapshot();
+            _ = try volume.write(other, &b);
+
+            sim.reorder_on_crash = true;
+            const start = sim.step;
+            switch (fault) {
+                .crash => sim.crash_at = start + step,
+                .sync => sim.fail_sync_at = start + step,
+            }
+
+            if (change.apply(volume)) {
+                sim.crash_at = null;
+                sim.fail_sync_at = null;
+                if (fault == .crash) {
+                    steps = sim.step - start;
+                    try testing.expectEqual(step - 1, steps);
+                }
+                try volume.close();
+                continue;
+            } else |err| {
+                switch (fault) {
+                    .crash => try testing.expectEqual(error.PowerLoss, err),
+                    .sync => {
+                        try testing.expectEqual(error.RecoveryRequired, err);
+                        try expectBlocked(volume);
+                        failed_syncs += 1;
+                        sim.crash();
+                    },
+                }
+                volume.close() catch |close_err| if (close_err != error.InvalidHandle) return close_err;
+            }
+
+            const file_present = if (storage.statPath(&name)) |_| true else |err| switch (err) {
+                error.FileNotFound => false,
+                else => return err,
+            };
+            const recovered = try open(testing.allocator, storage);
+            const present = recovered.snapshotCount() == 1;
+            const committed = if (change == .create) present else !present;
+            const durable = recovered.frontiers().durable.value;
+            try testing.expect(durable == 1 or durable == 2);
+            if (committed) try testing.expectEqual(2, durable);
+            const previous: u64 = if (change == .create) 0 else 1;
+            const checkpoint_id = previous + @as(u64, @intFromBool(committed));
+            try testing.expectEqual(checkpoint_id, recovered.manifest.record.checkpoint_id.value);
+            try expectBlock(recovered, seven, &a);
+            try expectBlock(recovered, other, if (durable == 1) &zero else &b);
+            try expectFullReplay(recovered);
+
+            if (present) {
+                try testing.expect(file_present);
+                try expectSnapshotBlock(recovered, id, seven, &a);
+                try expectSnapshotBlock(recovered, id, other, if (change == .create) &b else &zero);
+            } else {
+                try testing.expectEqual(0, recovered.snapshotCount());
+                try testing.expectError(error.FileNotFound, storage.statPath(&name));
+                try testing.expectError(error.SnapshotNotFound, recovered.snapshotLogicalDigest(id));
+            }
+
+            if (fault == .crash) {
+                saw_old = saw_old or !committed;
+                saw_new = saw_new or committed;
+                saw_orphan = saw_orphan or (file_present and !present);
+            }
+            try recovered.close();
+            sim.crash();
+            if (!present) try testing.expectError(error.FileNotFound, storage.statPath(&name));
+
+            const again = try open(testing.allocator, storage);
+            defer again.close() catch @panic("volume close failed");
+            try testing.expectEqual(@as(usize, @intFromBool(present)), again.snapshotCount());
+            const next: u64 = if (change == .create and !committed) 1 else 2;
+            try testing.expectEqual(next, (try again.createSnapshot()).value);
+            try expectFullReplay(again);
+        }
+    }
+
+    try testing.expect(saw_old and saw_new and saw_orphan);
+    try testing.expect(failed_syncs > 0);
+}
+
+test "snapshot creation survives every I/O interruption and latches failed syncs" {
+    try exerciseSnapshotFaults(.create);
+}
+
+test "snapshot deletion survives every I/O interruption and latches failed syncs" {
+    try exerciseSnapshotFaults(.delete);
+}
+
+fn openSnapshotsWithAllocator(allocator: std.mem.Allocator, storage: Storage) !void {
+    const volume = try open(allocator, storage);
+    defer volume.close() catch @panic("volume close failed");
+
+    try testing.expectEqual(2, volume.snapshotCount());
+    try expectSnapshotBlock(volume, .{ .value = 1 }, seven, &a);
+    try expectSnapshotBlock(volume, .{ .value = 2 }, seven, &a);
+    try expectBlock(volume, seven, &b);
+}
+
+fn exerciseSnapshotAllocations(storage: Storage) !void {
+    const volume = try init(testing.allocator, storage, specimen);
+    _ = try volume.write(seven, &a);
+    _ = try volume.createSnapshot();
+    _ = try volume.createSnapshot();
+    _ = try volume.fuaWrite(seven, &b);
+    try volume.close();
+
+    try testing.checkAllAllocationFailures(testing.allocator, openSnapshotsWithAllocator, .{storage});
+    try openSnapshotsWithAllocator(testing.allocator, storage);
+}
+
+test "snapshot recovery releases shared pages and locks at every allocation failure" {
+    try runBoth(exerciseSnapshotAllocations);
+}
+
+fn exerciseSubstitutedRoots(storage: Storage) !void {
+    const volume = try init(testing.allocator, storage, specimen);
+    _ = try volume.write(seven, &a);
+    const id = try volume.createSnapshot();
+    const record = volume.manifest.record;
+    const snapshot = Checkpoint.snapshotName(id);
+    const file = Checkpoint.fileName(record.checkpoint_id);
+    var table = volume.catalog();
+    var empty = try CowMap.init(testing.allocator, specimen.block_count);
+    defer empty.deinit();
+
+    try storage.rename(&snapshot, "original");
+    try Checkpoint.writeSnapshot(testing.allocator, &volume.lab, id, record.checkpoint_seq, &empty);
+    try volume.close();
+    try testing.expectError(error.Corrupt, open(testing.allocator, storage));
+    try storage.rename("original", &snapshot);
+
+    const valid = try open(testing.allocator, storage);
+    try valid.lab.unlink(&file);
+    table.count = 0;
+    try Checkpoint.write(testing.allocator, &valid.lab, record.checkpoint_id, record.checkpoint_seq, &valid.map, &table);
+    try valid.close();
+
+    try testing.expectError(error.Corrupt, open(testing.allocator, storage));
+    _ = try storage.statPath(&snapshot);
+}
+
+test "valid checksums cannot substitute another snapshot map or silently drop a committed root" {
+    try runBoth(exerciseSubstitutedRoots);
 }

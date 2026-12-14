@@ -65,6 +65,24 @@ pub fn clone(self: *const CowMap, allocator: std.mem.Allocator) !CowMap {
     return .{ .allocator = allocator, .block_count = self.block_count, .pages = pages };
 }
 
+pub fn shareMatchingPages(self: *CowMap, previous: *const CowMap) void {
+    std.debug.assert(self.block_count == previous.block_count);
+
+    for (self.pages, previous.pages) |*slot, prior| {
+        const page = slot.* orelse continue;
+        const candidate = prior orelse continue;
+        if (page == candidate or page.live_count != candidate.live_count) continue;
+
+        for (&page.entries, &candidate.entries) |entry, other| {
+            if (!std.meta.eql(entry, other)) break;
+        } else {
+            candidate.ref_count += 1;
+            page.release();
+            slot.* = candidate;
+        }
+    }
+}
+
 pub fn get(self: *const CowMap, block: types.BlockId) !?Location {
     if (block.value >= self.block_count) return error.OutOfBounds;
     const page = self.pages[block.value / page_blocks] orelse return null;

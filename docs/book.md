@@ -6,7 +6,7 @@ Updated whenever behavior, layout, setup, or operation changes.
 ## Status
 
 The Zig package provides a synchronous local block volume with append,
-discard, durable flush, FUA, checkpoints and crash recovery. The same
+discard, durable flush, FUA, checkpoints, snapshots and crash recovery. The same
 engine runs on Linux files or the seeded simulator. The specification
 lives in `PROJECT.md` and repository rules live in `AGENTS.md`.
 
@@ -36,22 +36,44 @@ does not establish which generation committed.
 
 `checkpoint()` flushes, rotates to a new synced segment, writes a
 checksummed map file such as `chk-0000000000000001.mf` and publishes it.
-Opening verifies that checkpoint, replays the committed tail, checks
-the map root and reads older live blocks before modifying any files.
-Only then can recovery repair manifest copies, truncate uncommitted bytes
-and remove newer orphan files. Corruption of the selected state fails
-the open with `Corrupt`.
+Opening verifies the checkpoint and its snapshots, replays the committed
+tail, checks the combined root and reads every retained block. Only then
+can recovery repair manifest copies, truncate uncommitted bytes and
+remove orphan files. A corrupt committed root or block makes `open`
+return `Corrupt`.
 
-`replayFullLog(allocator)` returns a caller-owned map of the committed
-history starting at segment one. Call `deinit` on that map. Compare it
-with the recovered map immediately after opening. `logicalDigest()` hashes
-the current visible bytes, including any unflushed writes.
+`replayFullLog(allocator)` rebuilds a caller-owned flat map from committed
+records starting at segment one. It combines that map's digest with the
+verified snapshot catalog and checks the manifest root. Compare the flat
+map with the live `CowMap` immediately after opening, then call `deinit`
+on the flat map. `logicalDigest()` hashes visible bytes, including pending
+writes.
+
+## Snapshots
+
+`createSnapshot()` flushes writes, seals the active segment, rotates and
+publishes an immutable map. It returns a positive `SnapshotId`. At 16
+active snapshots it returns `TooManySnapshots`. Use `snapshotCount()` for
+the count. Pass a `[types.max_snapshots]types.SnapshotId` buffer to
+`snapshotIds` to get the active IDs in ascending order.
+
+`readSnapshot(id, block_id, out)` verifies the referenced record and returns
+zeroes for an unmapped block. `snapshotLogicalDigest(id)` hashes the frozen
+block contents. `deleteSnapshot(id)` flushes pending writes and commits the
+removal before freeing the map and unlinking its file. Deleted IDs stay
+retired across restarts. A missing ID returns `SnapshotNotFound`.
+
+After a failed sync, reopen and list the IDs to determine whether the
+catalog changed. A flush can survive even if the snapshot operation did
+not finish. Recovery removes unreferenced snapshot files. It keeps older
+segments because a remaining snapshot can still reference them.
 
 ## Reference model and storage backends
 
-`Reference.init` takes an allocator and a block count. The model stores two
-full images in memory. Reads see writes immediately. A flush copies the
-visible image to the durable image. A crash restores the durable image.
+`Reference.init` takes an allocator and a block count. The model stores
+visible and durable images plus one full copy per active snapshot. Reads
+see writes immediately. A flush copies the visible image to the durable
+image. A crash restores the durable image and preserves snapshots.
 `logicalDigest` hashes visible blocks in ascending address order with BLAKE3.
 
 `PosixStorage.openLabDir` returns a caller-owned directory. It rejects
@@ -88,6 +110,10 @@ manifest root with full replay. An interrupted commit may recover either
 complete frontier. When only the reply was lost, recovery must include the
 new write. The suite also injects failed syncs, exhausted space and damage
 to acknowledged data. A separate test uses the default 64 MiB volume.
+
+Separate simulator tests interrupt snapshot creation and deletion at every
+I/O step with sector reordering enabled. They also fail each sync and check
+that recovery preserves the committed catalog and removes orphan files.
 
 The Linux runner uses private directories under `/tmp`. It kills children
 after writes, segment sync, each manifest slot write and sync, and before
@@ -135,8 +161,8 @@ by verified rewrite or backup restore.
 
 ## Copy-on-write maps
 
-`Volume` still uses the flat `BlockMap`. For independent in-memory roots,
-create a `CowMap` with `CowMap.init(allocator, block_count)` and call
+`Volume` uses `CowMap` for live and snapshot roots. For standalone use,
+create a map with `CowMap.init(allocator, block_count)` and call
 `clone(allocator)` on it. Each clone shares populated pages of 1,024 blocks.
 Call `deinit()` on each root in any order. Keep each allocator alive until
 all roots sharing its pages have released them. Access related roots serially.
@@ -208,3 +234,5 @@ page. Further writes to that private page need no copy.
 [0003. Start checkpoint replay at a fresh segment](decisions/0003-checkpoint-recovery.md)
 
 [0004. Share map pages across clones](decisions/0004-copy-on-write-map-pages.md)
+
+[0005. Publish snapshots through the checkpoint catalog](decisions/0005-snapshots-and-root-catalog.md)
