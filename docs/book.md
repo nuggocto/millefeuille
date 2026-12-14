@@ -5,9 +5,9 @@ Updated whenever behavior, layout, setup, or operation changes.
 
 ## Status
 
-Millefeuille `0.1.0` is a standalone local block engine. The synchronous
-Zig API supports writes, discards, durable flush, FUA, checkpoints, COW
-snapshots, incremental compaction, reader pins, garbage collection and
+Millefeuille is a block engine with optional replication between lab volumes.
+The synchronous Zig API supports writes, discards, durable flush, FUA,
+checkpoints, COW snapshots, incremental compaction, reader pins, GC and
 capacity limits. The same engine runs on Linux files and the seeded
 simulator. Use a marked lab directory and synthetic data.
 
@@ -73,7 +73,7 @@ the authority and coordinate it with write admission.
    `deleteSnapshotWithEpoch`. Checkpoints, compaction and garbage
    collection also have epoch-checked variants. An older epoch returns
    `StaleEpoch`, a newer one returns `EpochNotAdopted` and omitting a
-   positive epoch returns `EpochRequired`. The current socket protocols
+   positive epoch returns `EpochRequired`. The local node and NBD protocols
    carry no epoch and cannot mutate a fenced volume.
 4. Stop admissions and drain the old writer before changing ownership.
    `release(volume_id, owner, epoch)` leaves the volume vacant.
@@ -89,6 +89,38 @@ For replica comparisons, `logicalDigest()` and `snapshotLogicalDigest(id)`
 hash block contents in order, including zeroes. The manifest root
 includes physical locations, so it can differ between identical images.
 Flush and pause writes before comparing live durable copies.
+
+## Ordered replication
+
+Use two separate lab directories with the same volume ID and block
+count. The library replicates the live image. The local node CLI does
+not start replication.
+
+1. Open the target volume with `Replication.Follower.open(volume)`.
+   Call `ReplTransport.Server.start` on a stable server instance with
+   the I/O context, follower pointer and Unix socket path. Give the
+   worker exclusive access to that follower and volume.
+2. Connect with `ReplTransport.Client.connect(path)`. Initialize
+   `Replication.Primary` with the source volume, owner, lease epoch,
+   authority pointer, durability mode and `client.link()`. Keep the
+   client at a stable address. Serialize primary calls and lease changes.
+3. Use `write`, `discard`, `flush` and `fuaWrite`. In `.local`, flush
+   waits only for the source. Call `ship()` to commit locally and send
+   retained entries, or `syncReplica()` to repair gaps and wait for
+   follower durability. In `.local_plus_one`, flush and FUA always
+   require both copies. Check `frontiers()` for local progress, follower
+   receipt, follower durability and effective durability.
+4. On `ReplicaUnavailable`, reconnect and retry synchronization. A
+   failed call can have committed locally. On `RecoveryRequired`, stop
+   the affected writer and reopen its volume before retrying. Present
+   the current lease first. Replace a fenced primary with an authorized
+   one. An incomplete follower requires a fresh baseline.
+5. Finish or cancel manual resyncs, deinitialize the primary, close the
+   client and call `server.shutdown()` before closing either volume.
+
+The retransmit window and resync attempts are bounded. See
+[replication and resync](decisions/0010-replication-and-resync.md)
+for recovery, snapshot cleanup and epoch changes.
 
 ## Snapshots
 
@@ -317,6 +349,14 @@ write.
 Separate tests interrupt snapshot creation, deletion, compaction and GC
 at every I/O step. A geometry test uses the default 64 MiB volume.
 
+Run `zig test src/repl_dst.zig --test-filter repl_dst.test` for the
+replication tests. Seeds 0 through 23 shuffle packet loss, delayed
+delivery, duplicates and lost replies. The suite also partitions the
+link, restarts both ends, interrupts a baseline and replays traffic after
+takeover. It checks logical images against `Reference` and sweeps crashes
+and torn writes through follower flush and both resync transitions.
+`zig build test` also exercises disconnects and recovery on Unix sockets.
+
 ### Linux crash lab
 
 The runner uses private directories under `/tmp`. It kills children after
@@ -455,3 +495,5 @@ page. Further writes to that private page need no copy.
 [0008. Serve NBD through the local node](decisions/0008-nbd-frontend.md)
 
 [0009. Persist write epochs and assign owners in the lab](decisions/0009-write-epochs-and-authority.md)
+
+[0010. Replicate an ordered prefix and bound resync](decisions/0010-replication-and-resync.md)
