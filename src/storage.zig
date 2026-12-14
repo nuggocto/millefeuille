@@ -83,6 +83,31 @@ pub fn fsyncFile(self: Storage, file: File) !void {
     }
 }
 
+pub fn readExact(self: Storage, file: File, buffer: []u8, offset: u64) !void {
+    var done: usize = 0;
+    while (done < buffer.len) {
+        const n = try self.pread(file, buffer[done..], offset + done);
+        if (n == 0) return error.Truncated;
+        done += n;
+    }
+}
+
+pub fn writeAll(self: Storage, file: File, bytes: []const u8, offset: u64) !void {
+    var done: usize = 0;
+    while (done < bytes.len) {
+        const n = try self.pwrite(file, bytes[done..], offset + done);
+        if (n == 0) return error.InputOutput;
+        done += n;
+    }
+}
+
+pub fn requireSync(outcome: anytype) !void {
+    outcome catch |err| switch (err) {
+        error.PowerLoss => return error.PowerLoss,
+        else => return error.RecoveryRequired,
+    };
+}
+
 pub fn ftruncate(self: Storage, file: File, size: u64) !void {
     if (size > std.math.maxInt(i64)) return error.FileTooBig;
 

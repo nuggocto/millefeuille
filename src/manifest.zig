@@ -3,6 +3,7 @@ const testing = std.testing;
 const Storage = @import("storage.zig");
 const SimStorage = @import("storage_sim.zig");
 const Manifest = @This();
+const types = @import("types.zig");
 
 const path = "manifest.mf";
 const magic = "MILLEMF1";
@@ -13,29 +14,29 @@ const file_size = slot_count * @sizeOf(Slot);
 const crc_offset = @sizeOf(Slot) - 4;
 const Crc32c = std.hash.crc.@"CRC-32/ISCSI";
 
-pub const VolumeId = [16]u8;
+pub const VolumeId = types.VolumeId;
 
 pub const Record = struct {
     volume_id: VolumeId,
-    generation: u64,
-    durable_seq: u64,
-    checkpoint_id: u64,
-    checkpoint_seq: u64,
+    generation: types.Generation,
+    durable_seq: types.Sequence,
+    checkpoint_id: types.CheckpointId,
+    checkpoint_seq: types.Sequence,
 
-    first_segment_id: u64,
-    last_segment_id: u64,
+    first_segment_id: types.SegmentId,
+    last_segment_id: types.SegmentId,
     last_segment_end: u64,
     root_digest: [32]u8,
 
     fn valid(self: Record) bool {
-        return self.checkpoint_seq <= self.durable_seq and self.first_segment_id <= self.last_segment_id;
+        return self.checkpoint_seq.value <= self.durable_seq.value and self.first_segment_id.value <= self.last_segment_id.value;
     }
 
     fn follows(self: Record, previous: Record) bool {
         return std.mem.eql(u8, &self.volume_id, &previous.volume_id) and
-            previous.generation < std.math.maxInt(u64) and
-            self.generation == previous.generation + 1 and
-            self.durable_seq >= previous.durable_seq;
+            previous.generation.value < std.math.maxInt(u64) and
+            self.generation.value == previous.generation.value + 1 and
+            self.durable_seq.value >= previous.durable_seq.value;
     }
 
     fn encode(self: Record) Slot {
@@ -44,12 +45,12 @@ pub const Record = struct {
         std.mem.writeInt(u32, bytes[8..12], version, .little);
         @memcpy(bytes[12..28], &self.volume_id);
 
-        std.mem.writeInt(u64, bytes[28..36], self.generation, .little);
-        std.mem.writeInt(u64, bytes[36..44], self.durable_seq, .little);
-        std.mem.writeInt(u64, bytes[44..52], self.checkpoint_id, .little);
-        std.mem.writeInt(u64, bytes[52..60], self.checkpoint_seq, .little);
-        std.mem.writeInt(u64, bytes[60..68], self.first_segment_id, .little);
-        std.mem.writeInt(u64, bytes[68..76], self.last_segment_id, .little);
+        std.mem.writeInt(u64, bytes[28..36], self.generation.value, .little);
+        std.mem.writeInt(u64, bytes[36..44], self.durable_seq.value, .little);
+        std.mem.writeInt(u64, bytes[44..52], self.checkpoint_id.value, .little);
+        std.mem.writeInt(u64, bytes[52..60], self.checkpoint_seq.value, .little);
+        std.mem.writeInt(u64, bytes[60..68], self.first_segment_id.value, .little);
+        std.mem.writeInt(u64, bytes[68..76], self.last_segment_id.value, .little);
         std.mem.writeInt(u64, bytes[76..84], self.last_segment_end, .little);
         @memcpy(bytes[84..116], &self.root_digest);
 
@@ -68,12 +69,12 @@ pub const Record = struct {
 
         const record: Record = .{
             .volume_id = volume_id,
-            .generation = std.mem.readInt(u64, bytes[28..36], .little),
-            .durable_seq = std.mem.readInt(u64, bytes[36..44], .little),
-            .checkpoint_id = std.mem.readInt(u64, bytes[44..52], .little),
-            .checkpoint_seq = std.mem.readInt(u64, bytes[52..60], .little),
-            .first_segment_id = std.mem.readInt(u64, bytes[60..68], .little),
-            .last_segment_id = std.mem.readInt(u64, bytes[68..76], .little),
+            .generation = .{ .value = std.mem.readInt(u64, bytes[28..36], .little) },
+            .durable_seq = .{ .value = std.mem.readInt(u64, bytes[36..44], .little) },
+            .checkpoint_id = .{ .value = std.mem.readInt(u64, bytes[44..52], .little) },
+            .checkpoint_seq = .{ .value = std.mem.readInt(u64, bytes[52..60], .little) },
+            .first_segment_id = .{ .value = std.mem.readInt(u64, bytes[60..68], .little) },
+            .last_segment_id = .{ .value = std.mem.readInt(u64, bytes[68..76], .little) },
             .last_segment_end = std.mem.readInt(u64, bytes[76..84], .little),
             .root_digest = bytes[84..116].*,
         };
@@ -99,19 +100,19 @@ fn select(copies: Copies) !Record {
     for (copies) |copy| {
         const record = copy orelse continue;
         valid += 1;
-        if (oldest == null or record.generation < oldest.?.generation) oldest = record;
-        if (newest == null or record.generation > newest.?.generation) newest = record;
+        if (oldest == null or record.generation.value < oldest.?.generation.value) oldest = record;
+        if (newest == null or record.generation.value > newest.?.generation.value) newest = record;
     }
 
     if (valid < 3) return error.Corrupt;
     const low = oldest.?;
     const high = newest.?;
-    if (low.generation != high.generation and !high.follows(low)) return error.Corrupt;
+    if (low.generation.value != high.generation.value and !high.follows(low)) return error.Corrupt;
 
     var high_count: usize = 0;
     for (copies) |copy| {
         const record = copy orelse continue;
-        if (record.generation == high.generation) {
+        if (record.generation.value == high.generation.value) {
             if (!std.meta.eql(record, high)) return error.Corrupt;
             high_count += 1;
         } else if (!std.meta.eql(record, low)) return error.Corrupt;
@@ -121,7 +122,7 @@ fn select(copies: Copies) !Record {
 }
 
 pub fn create(storage: Storage, initial: Record) !Manifest {
-    if (!initial.valid() or initial.generation != 0 or initial.durable_seq != 0)
+    if (!initial.valid() or initial.generation.value != 0 or initial.durable_seq.value != 0)
         return error.InvalidRecord;
 
     const file = try storage.createFile(path);
@@ -131,8 +132,8 @@ pub fn create(storage: Storage, initial: Record) !Manifest {
     const bytes = initial.encode();
     for (0..slot_count) |index| try writeSlot(storage, file, index, &bytes);
 
-    try sync(storage.fsyncFile(file));
-    try sync(storage.fsyncDir());
+    try Storage.requireSync(storage.fsyncFile(file));
+    try Storage.requireSync(storage.fsyncDir());
 
     return .{
         .storage = storage,
@@ -155,12 +156,10 @@ pub fn open(storage: Storage, volume_id: VolumeId) !Manifest {
     var copies: Copies = undefined;
     for (&copies, 0..) |*copy, index| {
         var bytes: Slot = undefined;
-        var offset: usize = 0;
-        while (offset < bytes.len) {
-            const count = try storage.pread(file, bytes[offset..], index * bytes.len + offset);
-            if (count == 0) return error.Corrupt;
-            offset += count;
-        }
+        storage.readExact(file, &bytes, index * bytes.len) catch |err| switch (err) {
+            error.Truncated => return error.Corrupt,
+            else => return err,
+        };
 
         copy.* = try Record.decode(&bytes, volume_id);
     }
@@ -178,25 +177,13 @@ pub fn close(self: *Manifest) !void {
     try self.storage.closeFile(self.file);
 }
 
-fn sync(outcome: anytype) !void {
-    outcome catch |err| switch (err) {
-        error.PowerLoss => return error.PowerLoss,
-        else => return error.RecoveryRequired,
-    };
-}
-
 fn writeSlot(storage: Storage, file: Storage.File, index: usize, bytes: *const Slot) !void {
-    var offset: usize = 0;
-    while (offset < bytes.len) {
-        const count = try storage.pwrite(file, bytes[offset..], index * bytes.len + offset);
-        if (count == 0) return error.InputOutput;
-        offset += count;
-    }
+    try storage.writeAll(file, bytes, index * bytes.len);
 }
 
 fn replace(self: *Manifest, index: usize, record: Record, bytes: *const Slot) !void {
     try writeSlot(self.storage, self.file, index, bytes);
-    try sync(self.storage.fsyncFile(self.file));
+    try Storage.requireSync(self.storage.fsyncFile(self.file));
     self.copies[index] = record;
 }
 
@@ -208,7 +195,7 @@ pub fn repair(self: *Manifest) !void {
     }
 
     self.state = .recovery_required;
-    try sync(self.storage.fsyncFile(self.file));
+    try Storage.requireSync(self.storage.fsyncFile(self.file));
     const bytes = self.record.encode();
 
     for (self.copies, 0..) |copy, index| {
@@ -216,7 +203,7 @@ pub fn repair(self: *Manifest) !void {
     }
 
     for (self.copies, 0..) |copy, index| {
-        if (copy.?.generation != self.record.generation) try self.replace(index, self.record, &bytes);
+        if (copy.?.generation.value != self.record.generation.value) try self.replace(index, self.record, &bytes);
     }
 
     self.state = .ready;
@@ -236,36 +223,36 @@ pub fn publish(self: *Manifest, next: Record) !void {
 
 const initial_record: Record = .{
     .volume_id = @splat(0x71),
-    .generation = 0,
-    .durable_seq = 0,
-    .checkpoint_id = 0,
-    .checkpoint_seq = 0,
-    .first_segment_id = 0,
-    .last_segment_id = 0,
+    .generation = .{ .value = 0 },
+    .durable_seq = .{ .value = 0 },
+    .checkpoint_id = .{ .value = 0 },
+    .checkpoint_seq = .{ .value = 0 },
+    .first_segment_id = .{ .value = 0 },
+    .last_segment_id = .{ .value = 0 },
     .last_segment_end = 0,
     .root_digest = @splat(0),
 };
 
 const committed: Record = .{
     .volume_id = initial_record.volume_id,
-    .generation = 1,
-    .durable_seq = 19,
-    .checkpoint_id = 7,
-    .checkpoint_seq = 14,
-    .first_segment_id = 6,
-    .last_segment_id = 8,
+    .generation = .{ .value = 1 },
+    .durable_seq = .{ .value = 19 },
+    .checkpoint_id = .{ .value = 7 },
+    .checkpoint_seq = .{ .value = 14 },
+    .first_segment_id = .{ .value = 6 },
+    .last_segment_id = .{ .value = 8 },
     .last_segment_end = 8192,
     .root_digest = @splat(0xaa),
 };
 
 const next_record: Record = .{
     .volume_id = initial_record.volume_id,
-    .generation = 2,
-    .durable_seq = 28,
-    .checkpoint_id = 9,
-    .checkpoint_seq = 21,
-    .first_segment_id = 8,
-    .last_segment_id = 11,
+    .generation = .{ .value = 2 },
+    .durable_seq = .{ .value = 28 },
+    .checkpoint_id = .{ .value = 9 },
+    .checkpoint_seq = .{ .value = 21 },
+    .first_segment_id = .{ .value = 8 },
+    .last_segment_id = .{ .value = 11 },
     .last_segment_end = 16384,
     .root_digest = @splat(0xbb),
 };
@@ -388,10 +375,10 @@ test "a checksummed conflict or skipped generation overrides a three-copy majori
     var conflict = committed;
     conflict.root_digest[3] ^= 1;
     var skipped = next_record;
-    skipped.generation += 1;
+    skipped.generation.value += 1;
     var regressed = next_record;
-    regressed.durable_seq = 18;
-    regressed.checkpoint_seq = 17;
+    regressed.durable_seq.value = 18;
+    regressed.checkpoint_seq.value = 17;
 
     for ([_]Record{ conflict, skipped, regressed }) |bad| {
         var sim = SimStorage.init(testing.allocator, 51);
@@ -526,8 +513,8 @@ test "invalid publications leave the previous generation ready for a valid commi
     var manifest = try baseline(storage);
 
     var invalid = next_record;
-    invalid.durable_seq = committed.durable_seq - 1;
-    invalid.checkpoint_seq = invalid.durable_seq;
+    invalid.durable_seq.value = committed.durable_seq.value - 1;
+    invalid.checkpoint_seq.value = invalid.durable_seq.value;
     try testing.expectError(error.InvalidRecord, manifest.publish(invalid));
     try testing.expectError(error.InvalidRecord, manifest.publish(committed));
 
