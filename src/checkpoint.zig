@@ -14,6 +14,14 @@ const descriptor_size = 48;
 const CatalogBytes = [16 + descriptor_size * types.max_snapshots]u8;
 const Prefix = [@sizeOf(Header) + @sizeOf(CatalogBytes)]u8;
 
+pub fn snapshotBytes(live_blocks: u64) u64 {
+    return @sizeOf(Header) + BlockMap.Encoder.encodedSize(live_blocks) + @sizeOf(Trailer);
+}
+
+pub fn checkpointBytes(live_blocks: u64, snapshots: usize) u64 {
+    return snapshotBytes(live_blocks) + 16 + snapshots * descriptor_size;
+}
+
 pub const Descriptor = struct {
     id: types.SnapshotId,
     created_seq: types.Sequence,
