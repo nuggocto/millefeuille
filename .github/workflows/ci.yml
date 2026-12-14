@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  push:
+    branches: [shrek]
+  pull_request:
+    branches: [shrek]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - run: zig fmt --check .
+      - run: zig build check
+      - run: zig build test
+      - run: zig build test -Doptimize=safe
+      - run: zig build
+      - run: zig build -Doptimize=safe
