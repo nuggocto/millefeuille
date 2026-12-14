@@ -10,6 +10,14 @@ const header_size = 16;
 const entry_size = 32;
 const digest_size = 32;
 
+pub fn checkEncodedLength(len: u64, block_count: u64) !void {
+    if (len < header_size + digest_size) return error.Truncated;
+
+    const bytes = len - header_size - digest_size;
+    if (bytes % entry_size != 0) return error.Truncated;
+    if (bytes / entry_size > block_count) return error.Corrupt;
+}
+
 pub const Location = struct {
     segment_id: types.SegmentId,
     offset: u64,
@@ -112,13 +120,11 @@ pub fn decode(
     block_count: u64,
     segment_max_bytes: u64,
 ) !BlockMap {
-    if (bytes.len < header_size + digest_size) return error.Truncated;
+    try checkEncodedLength(bytes.len, block_count);
     const end = bytes.len - digest_size;
-    if ((end - header_size) % entry_size != 0) return error.Truncated;
 
     if (!std.mem.eql(u8, bytes[0..8], magic) or
-        std.mem.readInt(u64, bytes[8..16], .little) != block_count or
-        (end - header_size) / entry_size > block_count) return error.Corrupt;
+        std.mem.readInt(u64, bytes[8..16], .little) != block_count) return error.Corrupt;
 
     var root: [digest_size]u8 = undefined;
     Blake3.hash(bytes[0..end], &root, .{});

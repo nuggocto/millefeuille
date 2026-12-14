@@ -3,6 +3,19 @@ const Storage = @This();
 
 pub const File = i32;
 
+pub fn numberedName(prefix: *const [3]u8, id: u64) [23:0]u8 {
+    var name: [23:0]u8 = @splat(0);
+    _ = std.fmt.bufPrint(&name, "{s}-{x:0>16}.mf", .{ prefix, id }) catch unreachable;
+    return name;
+}
+
+pub fn parseNumberedName(prefix: *const [3]u8, name: []const u8) ?u64 {
+    if (name.len != 23) return null;
+    const id = std.fmt.parseInt(u64, name[4..20], 16) catch return null;
+    if (id == 0 or !std.mem.eql(u8, name, &numberedName(prefix, id))) return null;
+    return id;
+}
+
 pub const Stat = struct {
     kind: enum { regular, directory, block_device, char_device, other },
     size: u64,

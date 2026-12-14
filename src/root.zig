@@ -1,3 +1,5 @@
+pub const Volume = @import("volume.zig");
+pub const Checkpoint = @import("checkpoint.zig");
 pub const Segment = @import("segment.zig");
 pub const BlockMap = @import("block_map.zig");
 pub const Lab = @import("lab.zig");
@@ -10,6 +12,8 @@ pub const SimStorage = @import("storage_sim.zig");
 pub const Manifest = @import("manifest.zig");
 
 test {
+    _ = Volume;
+    _ = Checkpoint;
     _ = Segment;
     _ = BlockMap;
     _ = Lab;

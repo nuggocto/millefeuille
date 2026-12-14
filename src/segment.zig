@@ -46,23 +46,11 @@ directory_synced: bool = false,
 state: enum { active, sealed, recovery_required, closed } = .active,
 
 pub fn fileName(id: types.SegmentId) [23:0]u8 {
-    var name: [23:0]u8 = @splat(0);
-    _ = std.fmt.bufPrint(&name, "seg-{x:0>16}.mf", .{id.value}) catch unreachable;
-    return name;
+    return Storage.numberedName("seg", id.value);
 }
 
 pub fn parseName(name: []const u8) !types.SegmentId {
-    if (name.len != 23 or !std.mem.eql(u8, name[0..4], "seg-") or
-        !std.mem.eql(u8, name[20..], ".mf")) return error.InvalidSegmentName;
-
-    for (name[4..20]) |digit| switch (digit) {
-        '0'...'9', 'a'...'f' => {},
-        else => return error.InvalidSegmentName,
-    };
-
-    const value = std.fmt.parseInt(u64, name[4..20], 16) catch return error.InvalidSegmentName;
-    if (value == 0) return error.InvalidSegmentName;
-    return .{ .value = value };
+    return .{ .value = Storage.parseNumberedName("seg", name) orelse return error.InvalidSegmentName };
 }
 
 pub fn create(lab: *const Lab, id: types.SegmentId) !Segment {
@@ -206,7 +194,7 @@ pub const Entry = struct {
 
 pub const Scanner = struct {
     lab: *const Lab,
-    file: Storage.File,
+    file: ?Storage.File,
     id: types.SegmentId,
     limit: u64,
 
@@ -215,22 +203,42 @@ pub const Scanner = struct {
     sealed: bool = false,
 
     pub fn close(self: *Scanner) !void {
-        try self.lab.storage.closeFile(self.file);
+        const file = self.file orelse return;
+        self.file = null;
+        try self.lab.storage.closeFile(file);
+    }
+
+    pub fn takeSegment(self: *Scanner, previous_last: types.Sequence) !Segment {
+        const file = self.file orelse return error.InvalidHandle;
+        if (self.offset != self.limit) return error.IncompleteScan;
+
+        self.file = null;
+        return .{
+            .lab = self.lab,
+            .file = file,
+            .id = self.id,
+            .offset = self.offset,
+            .previous_last = previous_last,
+            .summary = self.summary,
+            .directory_synced = true,
+            .state = if (self.sealed) .sealed else .active,
+        };
     }
 
     pub fn next(self: *Scanner) !?Entry {
+        const file = self.file orelse return error.InvalidHandle;
         const storage = try self.lab.lockedStorage();
         if (self.offset == self.limit) return null;
 
         const remaining = self.limit - self.offset;
         if (remaining < Record.header_size) return error.Truncated;
         var buffer: Record.Buffer = undefined;
-        try storage.readExact(self.file, buffer[0..Record.header_size], self.offset);
+        try storage.readExact(file, buffer[0..Record.header_size], self.offset);
         const kind = try Record.parseHeader(buffer[0..Record.header_size]);
         if (kind.size() > remaining) return error.Truncated;
 
         const bytes = buffer[0..kind.size()];
-        try storage.readExact(self.file, bytes[Record.header_size..], self.offset + Record.header_size);
+        try storage.readExact(file, bytes[Record.header_size..], self.offset + Record.header_size);
         const record = try Record.decode(bytes);
         const end = self.offset + bytes.len;
 

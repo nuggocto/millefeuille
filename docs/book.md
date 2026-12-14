@@ -5,10 +5,10 @@ Updated whenever behavior, layout, setup, or operation changes.
 
 ## Status
 
-The Zig package includes a logical reference model, Linux and simulated
-storage, a four-copy manifest, lab locking, segment logs and a flat block
-map. Checkpoint verification and the volume API are still planned. The
-specification lives in `PROJECT.md` and repository rules live in `AGENTS.md`.
+The Zig package provides a synchronous local block volume with append,
+discard, durable flush, FUA, checkpoints and crash recovery. The same
+engine runs on Linux files or the seeded simulator. The specification
+lives in `PROJECT.md` and repository rules live in `AGENTS.md`.
 
 ## Toolchain and checks
 
@@ -19,6 +19,35 @@ specification lives in `PROJECT.md` and repository rules live in `AGENTS.md`.
 - **Build:** `zig build` and `zig build -Doptimize=safe`
 
 ## Using the package
+
+Use `Volume.init(allocator, storage, geometry)` once in an empty lab
+directory. It locks and marks the directory, syncs the first empty segment
+and publishes generation zero. Use `Volume.open(allocator, storage)` on
+restart. Both return an owned `*Volume` so the lab stays at a stable address.
+Keep the allocator and storage backend alive until `close()` returns.
+Closing releases the lock, handles and memory without flushing pending writes.
+
+`write` and `discard` return their sequence after append. Reads see the
+change immediately. `flush` returns the durable sequence after publication.
+`fuaWrite` writes and flushes the entire prefix. Check `frontiers()` for
+accepted, OS-written and durable sequences. After a sync failure, the
+volume rejects further mutations with `RecoveryRequired`. A failed reply
+does not establish which generation committed.
+
+`checkpoint()` flushes, rotates to a new synced segment, writes a
+checksummed map file such as `chk-0000000000000001.mf` and publishes it.
+Opening verifies that checkpoint, replays the committed tail, checks
+the map root and reads older live blocks before modifying any files.
+Only then can recovery repair manifest copies, truncate uncommitted bytes
+and remove newer orphan files. Corruption of the selected state fails
+the open with `Corrupt`.
+
+`replayFullLog(allocator)` returns a caller-owned map of the committed
+history starting at segment one. Call `deinit` on that map. Compare it
+with the recovered map immediately after opening. `logicalDigest()` hashes
+the current visible bytes, including any unflushed writes.
+
+## Reference model and storage backends
 
 `Reference.init` takes an allocator and a block count. The model stores two
 full images in memory. Reads see writes immediately. A flush copies the
@@ -103,3 +132,5 @@ by verified rewrite or backup restore.
 [0001. Keep four copies of the committed frontier](decisions/0001-commit-evidence.md)
 
 [0002. Reserve space for a segment seal and encode mapped blocks in order](decisions/0002-segment-framing-and-map-encoding.md)
+
+[0003. Start checkpoint replay at a fresh segment](decisions/0003-checkpoint-recovery.md)
