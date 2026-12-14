@@ -248,14 +248,14 @@ on corruption, and reproduces create/write/flush/kill/reopen cleanly.
 
 ### Phase 2 — COW snapshots, discard, compaction, and capacity, `0.0.2` -> `0.1.0`
 
-- [ ] Implement page-level COW maps against the flat reference and measure
+- [x] Implement page-level COW maps against the flat reference and measure
       actual memory and clone cost.
-- [ ] Add flush/seal/rotate snapshots (including crash tests before a segment
+- [x] Add flush/seal/rotate snapshots (including crash tests before a segment
       fills) and snapshot deletion by root removal.
-- [ ] Implement compare-before-relocate compaction, pinned-snapshot/reader
+- [x] Implement compare-before-relocate compaction, pinned-snapshot/reader
       safety, dry-run GC, crash-safe compaction recovery, and reserve-protected
       capacity enforcement.
-- [ ] Test interleaved writes and snapshot deletions during incremental
+- [x] Test interleaved writes and snapshot deletions during incremental
       compaction and verify low-space refusal preserves recovery and reclaims
       space after deletion.
 
