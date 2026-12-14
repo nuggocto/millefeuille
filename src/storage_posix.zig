@@ -5,6 +5,9 @@ const File = Storage.File;
 const PosixStorage = @This();
 
 pub const Event = union(enum) {
+    created: [:0]const u8,
+    before_unlink: [:0]const u8,
+    unlinked: [:0]const u8,
     written_through: u64,
     before_sync,
     after_sync,
@@ -124,13 +127,16 @@ pub fn openFile(self: *PosixStorage, path: [:0]const u8) !File {
 }
 
 pub fn createFile(self: *PosixStorage, path: [:0]const u8) !File {
-    return @intCast(try result(linux.openat(self.dir.handle, path, .{
+    const file: File = @intCast(try result(linux.openat(self.dir.handle, path, .{
         .ACCMODE = .RDWR,
         .CREAT = true,
         .EXCL = true,
         .NOFOLLOW = true,
         .CLOEXEC = true,
     }, 0o600)));
+    errdefer _ = linux.close(file);
+    if (self.observe) |observe| try observe(self, file, .{ .created = path });
+    return file;
 }
 
 pub fn pread(_: *PosixStorage, file: File, buffer: []u8, offset: u64) !usize {
@@ -166,7 +172,9 @@ pub fn rename(self: *PosixStorage, from: [:0]const u8, to: [:0]const u8) !void {
 }
 
 pub fn unlink(self: *PosixStorage, path: [:0]const u8) !void {
+    if (self.observe) |observe| try observe(self, self.dir.handle, .{ .before_unlink = path });
     _ = try result(linux.unlinkat(self.dir.handle, path, 0));
+    if (self.observe) |observe| try observe(self, self.dir.handle, .{ .unlinked = path });
 }
 
 pub fn listDir(self: *PosixStorage, allocator: std.mem.Allocator) ![]Storage.Name {
