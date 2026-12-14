@@ -133,6 +133,52 @@ without changing the file. Verify its referenced data before calling
 Use `close` to release the manifest handle. A failed sync requires recovery
 by verified rewrite or backup restore.
 
+## Copy-on-write maps
+
+`Volume` still uses the flat `BlockMap`. For independent in-memory roots,
+create a `CowMap` with `CowMap.init(allocator, block_count)` and call
+`clone(allocator)` on it. Each clone shares populated pages of 1,024 blocks.
+Call `deinit()` on each root in any order. Keep each allocator alive until
+all roots sharing its pages have released them. Access related roots serially.
+
+`compareAndRelocate(block, expected, replacement)` returns false if the
+block is absent or its segment, offset or sequence changed. A failed
+comparison leaves shared pages intact. Both maps produce identical
+checkpoint bytes and physical digests.
+
+`memoryStats()` counts the pointer table and private pages in
+`exclusive_bytes`. The `total_referenced_bytes` field includes shared
+pages, so adding it across roots counts some pages more than once.
+
+### Clone and write measurements
+
+Run `zig run -O safe src/cow_map.zig`. This run used Zig 0.17.1 on an
+Intel Core Ultra 9 288V running Linux x86_64. Each trial filled the map,
+cloned it, then replaced one entry in the original. The byte counts cover
+live allocation requests across all roots, counting shared pages once.
+They exclude allocator rounding and stack space. Times are medians of
+11 trials after one warm-up, measured with a monotonic clock. The clone
+column covers the whole batch. Clock overhead matters for short writes.
+
+| Volume | Map | Clones | Bytes after cloning | Bytes after write | Clone ns | Write ns |
+|---|---|---:|---:|---:|---:|---:|
+| 64 MiB | Flat | 0 | 524,288 | 524,288 | 0 | 20 |
+| 64 MiB | COW | 0 | 524,928 | 524,928 | 0 | 15 |
+| 64 MiB | Flat | 1 | 1,048,576 | 1,048,576 | 127,199 | 14 |
+| 64 MiB | COW | 1 | 525,056 | 557,856 | 834 | 9,977 |
+| 64 MiB | Flat | 16 | 8,912,896 | 8,912,896 | 2,219,359 | 14 |
+| 64 MiB | COW | 16 | 526,976 | 559,776 | 13,251 | 8,736 |
+| 1 GiB | Flat | 0 | 8,388,608 | 8,388,608 | 0 | 14 |
+| 1 GiB | COW | 0 | 8,398,848 | 8,398,848 | 0 | 49 |
+| 1 GiB | Flat | 1 | 16,777,216 | 16,777,216 | 1,172,548 | 14 |
+| 1 GiB | COW | 1 | 8,400,896 | 8,433,696 | 3,918 | 10,266 |
+| 1 GiB | Flat | 16 | 142,606,336 | 142,606,336 | 23,229,372 | 20 |
+| 1 GiB | COW | 16 | 8,431,616 | 8,464,416 | 38,002 | 10,465 |
+
+With 16 clones of the 1 GiB map, COW reduced the clone batch from 23.2 ms
+to 38 µs. The next write took 10.5 µs to allocate and copy one 32,800-byte
+page. Further writes to that private page need no copy.
+
 ## Core design contracts
 
 - **Block geometry:** fixed 4 KiB blocks (`BlockId`-indexed core API).
@@ -160,3 +206,5 @@ by verified rewrite or backup restore.
 [0002. Reserve space for a segment seal and encode mapped blocks in order](decisions/0002-segment-framing-and-map-encoding.md)
 
 [0003. Start checkpoint replay at a fresh segment](decisions/0003-checkpoint-recovery.md)
+
+[0004. Share map pages across clones](decisions/0004-copy-on-write-map-pages.md)

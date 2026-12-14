@@ -23,7 +23,7 @@ pub const Location = struct {
     offset: u64,
     sequence: types.Sequence,
 
-    fn valid(self: Location, segment_max_bytes: u64) bool {
+    pub fn valid(self: Location, segment_max_bytes: u64) bool {
         const required = Record.write_size + Record.seal_size;
         return self.segment_id.value != 0 and self.sequence.value != 0 and
             segment_max_bytes >= required and self.offset <= segment_max_bytes - required;
@@ -70,31 +70,54 @@ pub fn clone(self: *const BlockMap, allocator: std.mem.Allocator) !BlockMap {
     return .{ .allocator = allocator, .entries = try allocator.dupe(?Location, self.entries) };
 }
 
-fn serialize(self: *const BlockMap, output: ?[]u8) [digest_size]u8 {
-    var hash = Blake3.init(.{});
-    var header: [header_size]u8 = undefined;
-    @memcpy(header[0..8], magic);
-    std.mem.writeInt(u64, header[8..16], self.entries.len, .little);
-    hash.update(&header);
-    if (output) |bytes| @memcpy(bytes[0..header_size], &header);
+pub const Encoder = struct {
+    hash: Blake3,
+    output: ?[]u8,
+    cursor: usize = header_size,
 
-    var cursor: usize = header_size;
-    for (self.entries, 0..) |entry, index| {
-        const location = entry orelse continue;
-        var encoded: [entry_size]u8 = undefined;
-        std.mem.writeInt(u64, encoded[0..8], index, .little);
-        std.mem.writeInt(u64, encoded[8..16], location.segment_id.value, .little);
-        std.mem.writeInt(u64, encoded[16..24], location.offset, .little);
-        std.mem.writeInt(u64, encoded[24..32], location.sequence.value, .little);
-
-        hash.update(&encoded);
-        if (output) |bytes| @memcpy(bytes[cursor..][0..entry_size], &encoded);
-        cursor += entry_size;
+    pub fn encodedSize(live_blocks: usize) usize {
+        return header_size + live_blocks * entry_size + digest_size;
     }
 
-    var root: [digest_size]u8 = undefined;
-    hash.final(&root);
-    return root;
+    pub fn start(block_count: u64, output: ?[]u8) Encoder {
+        var header: [header_size]u8 = undefined;
+        @memcpy(header[0..8], magic);
+        std.mem.writeInt(u64, header[8..16], block_count, .little);
+
+        var hash = Blake3.init(.{});
+        hash.update(&header);
+        if (output) |bytes| @memcpy(bytes[0..header_size], &header);
+
+        return .{ .hash = hash, .output = output };
+    }
+
+    pub fn addEntries(self: *Encoder, first_block: u64, entries: []const ?Location) void {
+        for (entries, 0..) |entry, index| {
+            const location = entry orelse continue;
+            var encoded: [entry_size]u8 = undefined;
+            std.mem.writeInt(u64, encoded[0..8], first_block + index, .little);
+            std.mem.writeInt(u64, encoded[8..16], location.segment_id.value, .little);
+            std.mem.writeInt(u64, encoded[16..24], location.offset, .little);
+            std.mem.writeInt(u64, encoded[24..32], location.sequence.value, .little);
+
+            self.hash.update(&encoded);
+            if (self.output) |bytes| @memcpy(bytes[self.cursor..][0..entry_size], &encoded);
+            self.cursor += entry_size;
+        }
+    }
+
+    pub fn finish(self: *Encoder) [digest_size]u8 {
+        var root: [digest_size]u8 = undefined;
+        self.hash.final(&root);
+        if (self.output) |bytes| @memcpy(bytes[self.cursor..], &root);
+        return root;
+    }
+};
+
+fn serialize(self: *const BlockMap, output: ?[]u8) [digest_size]u8 {
+    var encoder = Encoder.start(self.entries.len, output);
+    encoder.addEntries(0, self.entries);
+    return encoder.finish();
 }
 
 pub fn digest(self: *const BlockMap) [digest_size]u8 {
@@ -107,10 +130,8 @@ pub fn encode(self: *const BlockMap, allocator: std.mem.Allocator) ![]u8 {
         if (entry != null) count += 1;
     }
 
-    const end = header_size + count * entry_size;
-    const bytes = try allocator.alloc(u8, end + digest_size);
-    const root = self.serialize(bytes[0..end]);
-    @memcpy(bytes[end..], &root);
+    const bytes = try allocator.alloc(u8, Encoder.encodedSize(count));
+    _ = self.serialize(bytes);
     return bytes;
 }
 
@@ -120,6 +141,16 @@ pub fn decode(
     block_count: u64,
     segment_max_bytes: u64,
 ) !BlockMap {
+    return decodeAs(BlockMap, allocator, bytes, block_count, segment_max_bytes);
+}
+
+pub fn decodeAs(
+    comptime Map: type,
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+    block_count: u64,
+    segment_max_bytes: u64,
+) !Map {
     try checkEncodedLength(bytes.len, block_count);
     const end = bytes.len - digest_size;
 
@@ -130,7 +161,7 @@ pub fn decode(
     Blake3.hash(bytes[0..end], &root, .{});
     if (!std.mem.eql(u8, &root, bytes[end..])) return error.Corrupt;
 
-    var map = try init(allocator, block_count);
+    var map = try Map.init(allocator, block_count);
     errdefer map.deinit();
 
     var next_index: u64 = 0;
@@ -145,9 +176,9 @@ pub fn decode(
             .offset = std.mem.readInt(u64, entry[16..24], .little),
             .sequence = .{ .value = std.mem.readInt(u64, entry[24..32], .little) },
         };
-        if (!location.valid(segment_max_bytes)) return error.Corrupt;
+        if (!location.valid(@min(segment_max_bytes, std.math.maxInt(i64)))) return error.Corrupt;
 
-        map.entries[index] = location;
+        try map.put(.{ .value = index }, location);
         next_index = index + 1;
     }
 
