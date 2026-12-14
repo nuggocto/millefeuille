@@ -10,6 +10,7 @@ const Segment = @import("segment.zig");
 const Checkpoint = @import("checkpoint.zig");
 const Record = @import("record.zig");
 const Volume = @This();
+const WriteEpoch = types.WriteEpoch;
 const Capacity = @import("capacity.zig");
 const Compaction = @import("compaction.zig");
 const Gc = @import("gc.zig");
@@ -136,7 +137,7 @@ fn catalog(self: *const Volume) Checkpoint.Catalog {
 
 fn loadBaseline(self: *Volume, record: Manifest.Record) !CowMap {
     if (record.last_segment_id.value == 0) {
-        if (record.generation.value != 0 or record.durable_seq.value != 0 or
+        if (record.generation.value > record.write_epoch.value or record.durable_seq.value != 0 or
             record.checkpoint_id.value != 0 or record.last_segment_end != 0) return error.Corrupt;
     } else if (record.first_segment_id.value == 0) return error.Corrupt;
 
@@ -305,6 +306,37 @@ pub fn frontiers(self: *const Volume) types.Frontiers {
     return self.progress;
 }
 
+pub fn writeEpoch(self: *const Volume) WriteEpoch {
+    return self.manifest.record.write_epoch;
+}
+
+pub fn adoptEpoch(self: *Volume, epoch: WriteEpoch) !void {
+    if (self.state != .healthy) return error.RecoveryRequired;
+    const current = self.writeEpoch();
+    if (epoch.value < current.value) return error.StaleEpoch;
+    if (epoch.value == current.value) return;
+    if (self.progress.accepted.value != self.progress.durable.value) return error.UnflushedWrites;
+
+    var record = try self.nextGeneration();
+    record.write_epoch = epoch;
+
+    errdefer self.state = .recovery_required;
+    try self.manifest.publish(record);
+    self.abortCompaction();
+}
+
+fn unfencedEpoch(self: *const Volume) !WriteEpoch {
+    if (self.writeEpoch().value != 0) return error.EpochRequired;
+    return .{ .value = 0 };
+}
+
+fn requireEpoch(self: *const Volume, epoch: WriteEpoch) !void {
+    if (self.state != .healthy) return error.RecoveryRequired;
+    const current = self.writeEpoch();
+    if (epoch.value < current.value) return error.StaleEpoch;
+    if (epoch.value > current.value) return error.EpochNotAdopted;
+}
+
 pub fn read(self: *const Volume, block_id: types.BlockId, out: *types.Block) !void {
     return self.readMap(&self.map, block_id, out);
 }
@@ -379,18 +411,33 @@ fn append(
 }
 
 pub fn write(self: *Volume, block_id: types.BlockId, data: *const types.Block) !types.Sequence {
+    return self.writeWithEpoch(try self.unfencedEpoch(), block_id, data);
+}
+
+pub fn writeWithEpoch(self: *Volume, epoch: WriteEpoch, block_id: types.BlockId, data: *const types.Block) !types.Sequence {
+    try self.requireEpoch(epoch);
     return self.append(block_id, data, null);
 }
 
 pub fn discard(self: *Volume, block_id: types.BlockId) !types.Sequence {
+    return self.discardWithEpoch(try self.unfencedEpoch(), block_id);
+}
+
+pub fn discardWithEpoch(self: *Volume, epoch: WriteEpoch, block_id: types.BlockId) !types.Sequence {
+    try self.requireEpoch(epoch);
     return self.append(block_id, null, null);
 }
 
-fn nextRecord(self: *const Volume, table: *const Checkpoint.Catalog) !Manifest.Record {
+fn nextGeneration(self: *const Volume) !Manifest.Record {
     var record = self.manifest.record;
     if (record.generation.value == std.math.maxInt(u64)) return error.GenerationExhausted;
 
     record.generation.value += 1;
+    return record;
+}
+
+fn nextRecord(self: *const Volume, table: *const Checkpoint.Catalog) !Manifest.Record {
+    var record = try self.nextGeneration();
     record.durable_seq = self.progress.os_written;
     record.last_segment_id = self.active.id;
     record.last_segment_end = self.active.offset;
@@ -400,7 +447,15 @@ fn nextRecord(self: *const Volume, table: *const Checkpoint.Catalog) !Manifest.R
 }
 
 pub fn flush(self: *Volume) !types.Sequence {
-    if (self.state != .healthy) return error.RecoveryRequired;
+    return self.flushWithEpoch(try self.unfencedEpoch());
+}
+
+pub fn flushWithEpoch(self: *Volume, epoch: WriteEpoch) !types.Sequence {
+    try self.requireEpoch(epoch);
+    return self.flushPending();
+}
+
+fn flushPending(self: *Volume) !types.Sequence {
     if (self.progress.os_written.value == self.progress.durable.value) return self.progress.durable;
 
     const record = try self.nextRecord(&self.catalog());
@@ -412,8 +467,12 @@ pub fn flush(self: *Volume) !types.Sequence {
 }
 
 pub fn fuaWrite(self: *Volume, block_id: types.BlockId, data: *const types.Block) !types.Sequence {
-    _ = try self.write(block_id, data);
-    return self.flush();
+    return self.fuaWriteWithEpoch(try self.unfencedEpoch(), block_id, data);
+}
+
+pub fn fuaWriteWithEpoch(self: *Volume, epoch: WriteEpoch, block_id: types.BlockId, data: *const types.Block) !types.Sequence {
+    _ = try self.writeWithEpoch(epoch, block_id, data);
+    return self.flushPending();
 }
 
 fn prepareCheckpoint(self: *Volume, snapshots: usize) !types.CheckpointId {
@@ -430,7 +489,7 @@ fn prepareCheckpoint(self: *Volume, snapshots: usize) !types.CheckpointId {
         }
     }
 
-    _ = try self.flush();
+    _ = try self.flushPending();
     const previous = self.manifest.record.checkpoint_id;
     if (previous.value == std.math.maxInt(u64)) return error.CheckpointIdExhausted;
 
@@ -452,6 +511,11 @@ fn publishCheckpoint(self: *Volume, id: types.CheckpointId, table: *const Checkp
 }
 
 pub fn checkpoint(self: *Volume) !types.CheckpointId {
+    return self.checkpointWithEpoch(try self.unfencedEpoch());
+}
+
+pub fn checkpointWithEpoch(self: *Volume, epoch: WriteEpoch) !types.CheckpointId {
+    try self.requireEpoch(epoch);
     const id = try self.prepareCheckpoint(self.snapshot_count);
     try self.publishCheckpoint(id, &self.catalog());
     return id;
@@ -487,7 +551,11 @@ pub fn snapshotLogicalDigest(self: *const Volume, id: types.SnapshotId) ![32]u8 
 }
 
 pub fn createSnapshot(self: *Volume) !types.SnapshotId {
-    if (self.state != .healthy) return error.RecoveryRequired;
+    return self.createSnapshotWithEpoch(try self.unfencedEpoch());
+}
+
+pub fn createSnapshotWithEpoch(self: *Volume, epoch: WriteEpoch) !types.SnapshotId {
+    try self.requireEpoch(epoch);
     if (self.snapshot_count == types.max_snapshots) return error.TooManySnapshots;
     if (self.last_snapshot_id.value == std.math.maxInt(u64)) return error.SnapshotIdExhausted;
 
@@ -517,7 +585,11 @@ pub fn createSnapshot(self: *Volume) !types.SnapshotId {
 }
 
 pub fn deleteSnapshot(self: *Volume, id: types.SnapshotId) !void {
-    if (self.state != .healthy) return error.RecoveryRequired;
+    return self.deleteSnapshotWithEpoch(try self.unfencedEpoch(), id);
+}
+
+pub fn deleteSnapshotWithEpoch(self: *Volume, epoch: WriteEpoch, id: types.SnapshotId) !void {
+    try self.requireEpoch(epoch);
     const index = self.findSnapshot(id) orelse return error.SnapshotNotFound;
     const checkpoint_id = try self.prepareCheckpoint(self.snapshot_count - 1);
 
@@ -548,12 +620,20 @@ pub fn planGc(self: *const Volume, allocator: std.mem.Allocator) !GcPlan {
 }
 
 pub fn collectGarbage(self: *Volume, allocator: std.mem.Allocator) !GcStats {
-    if (self.state != .healthy) return error.RecoveryRequired;
+    return self.collectGarbageWithEpoch(try self.unfencedEpoch(), allocator);
+}
+
+pub fn collectGarbageWithEpoch(self: *Volume, epoch: WriteEpoch, allocator: std.mem.Allocator) !GcStats {
+    try self.requireEpoch(epoch);
     return Gc.collect(self, allocator);
 }
 
 pub fn beginCompaction(self: *Volume, source: ?types.SegmentId) !bool {
-    if (self.state != .healthy) return error.RecoveryRequired;
+    return self.beginCompactionWithEpoch(try self.unfencedEpoch(), source);
+}
+
+pub fn beginCompactionWithEpoch(self: *Volume, epoch: WriteEpoch, source: ?types.SegmentId) !bool {
+    try self.requireEpoch(epoch);
     if (self.compaction != null) return error.CompactionInProgress;
 
     self.compaction = try Compaction.begin(self, source);
@@ -561,10 +641,14 @@ pub fn beginCompaction(self: *Volume, source: ?types.SegmentId) !bool {
 }
 
 pub fn stepCompaction(self: *Volume) !CompactionStep {
-    if (self.state != .healthy) return error.RecoveryRequired;
+    return self.stepCompactionWithEpoch(try self.unfencedEpoch());
+}
+
+pub fn stepCompactionWithEpoch(self: *Volume, epoch: WriteEpoch) !CompactionStep {
+    try self.requireEpoch(epoch);
     const job = if (self.compaction) |*active_job| active_job else return error.NoCompaction;
     if (job.cursor == job.candidates.len) {
-        _ = try self.checkpoint();
+        _ = try self.checkpointWithEpoch(epoch);
         self.abortCompaction();
         return .finished;
     }
@@ -587,7 +671,11 @@ pub fn stepCompaction(self: *Volume) !CompactionStep {
 }
 
 pub fn finishCompaction(self: *Volume) !void {
-    while (try self.stepCompaction() != .finished) {}
+    return self.finishCompactionWithEpoch(try self.unfencedEpoch());
+}
+
+pub fn finishCompactionWithEpoch(self: *Volume, epoch: WriteEpoch) !void {
+    while (try self.stepCompactionWithEpoch(epoch) != .finished) {}
 }
 
 pub fn abortCompaction(self: *Volume) void {
@@ -1055,10 +1143,14 @@ test "an empty manifest without a segment starts replay at segment one after rot
     try manifest.close();
     try lab.close();
 
-    const volume = try open(testing.allocator, storage);
-    _ = try volume.write(seven, &a);
-    _ = try volume.write(other, &b);
-    _ = try volume.fuaWrite(other, &a);
+    const initial = try open(testing.allocator, storage);
+    const epoch: WriteEpoch = .{ .value = 1 };
+    try initial.adoptEpoch(epoch);
+    const volume = try restart(initial);
+    try testing.expectEqual(epoch, volume.writeEpoch());
+    _ = try volume.writeWithEpoch(epoch, seven, &a);
+    _ = try volume.writeWithEpoch(epoch, other, &b);
+    _ = try volume.fuaWriteWithEpoch(epoch, other, &a);
 
     const recovered = try restart(volume);
     defer recovered.close() catch @panic("volume close failed");
@@ -1429,4 +1521,160 @@ fn exerciseSubstitutedRoots(storage: Storage) !void {
 
 test "valid checksums cannot substitute another snapshot map or silently drop a committed root" {
     try runBoth(exerciseSubstitutedRoots);
+}
+
+fn expectWrongEpoch(volume: *Volume, epoch: WriteEpoch, expected: anyerror) !void {
+    const record = volume.manifest.record;
+    const frontiers_before = volume.frontiers();
+    const digest = volume.map.digest();
+
+    try testing.expectError(expected, volume.writeWithEpoch(epoch, seven, &b));
+    try testing.expectError(expected, volume.fuaWriteWithEpoch(epoch, seven, &b));
+    try testing.expectError(expected, volume.discardWithEpoch(epoch, seven));
+    try testing.expectError(expected, volume.flushWithEpoch(epoch));
+    try testing.expectError(expected, volume.createSnapshotWithEpoch(epoch));
+    try testing.expectError(expected, volume.deleteSnapshotWithEpoch(epoch, .{ .value = 1 }));
+    try testing.expectError(expected, volume.checkpointWithEpoch(epoch));
+    try testing.expectError(expected, volume.beginCompactionWithEpoch(epoch, null));
+    try testing.expectError(expected, volume.stepCompactionWithEpoch(epoch));
+    try testing.expectError(expected, volume.finishCompactionWithEpoch(epoch));
+    try testing.expectError(expected, volume.collectGarbageWithEpoch(epoch, testing.allocator));
+
+    try testing.expectEqualDeep(record, volume.manifest.record);
+    try testing.expectEqualDeep(frontiers_before, volume.frontiers());
+    try testing.expectEqual(digest, volume.map.digest());
+}
+
+fn exerciseEpochs(storage: Storage) !void {
+    const old: WriteEpoch = .{ .value = 3 };
+    const current: WriteEpoch = .{ .value = 5 };
+    const volume = try init(testing.allocator, storage, specimen);
+    try testing.expectEqual(0, volume.writeEpoch().value);
+    try expectWrongEpoch(volume, old, error.EpochNotAdopted);
+
+    _ = try volume.write(seven, &a);
+    try testing.expectError(error.UnflushedWrites, volume.adoptEpoch(old));
+    try testing.expectEqual(0, volume.frontiers().durable.value);
+    try testing.expectEqual(0, volume.writeEpoch().value);
+    _ = try volume.flush();
+    var expected = volume.manifest.record;
+    expected.generation.value += 1;
+    expected.write_epoch = old;
+    try volume.adoptEpoch(old);
+    try testing.expectEqualDeep(expected, volume.manifest.record);
+
+    _ = try volume.writeWithEpoch(old, other, &b);
+    const step = if (storage.backend == .sim) storage.backend.sim.step else 0;
+    try volume.adoptEpoch(old);
+    try testing.expectError(error.UnflushedWrites, volume.adoptEpoch(current));
+    try testing.expectError(error.EpochRequired, volume.write(seven, &b));
+    try testing.expectError(error.EpochRequired, volume.fuaWrite(seven, &b));
+    try testing.expectError(error.EpochRequired, volume.discard(seven));
+    try testing.expectError(error.EpochRequired, volume.flush());
+    try testing.expectError(error.EpochRequired, volume.createSnapshot());
+    try testing.expectError(error.EpochRequired, volume.deleteSnapshot(.{ .value = 1 }));
+    try testing.expectError(error.EpochRequired, volume.checkpoint());
+    try testing.expectError(error.EpochRequired, volume.beginCompaction(null));
+    try testing.expectError(error.EpochRequired, volume.stepCompaction());
+    try testing.expectError(error.EpochRequired, volume.finishCompaction());
+    try testing.expectError(error.EpochRequired, volume.collectGarbage(testing.allocator));
+    if (storage.backend == .sim) try testing.expectEqual(step, storage.backend.sim.step);
+    try testing.expectEqualDeep(expected, volume.manifest.record);
+
+    const snapshot = try volume.createSnapshotWithEpoch(old);
+    try testing.expectEqual(2, volume.frontiers().durable.value);
+    try testing.expect(try volume.beginCompactionWithEpoch(old, .{ .value = 1 }));
+    try testing.expectEqual(.copied, try volume.stepCompactionWithEpoch(old));
+    expected = volume.manifest.record;
+    expected.generation.value += 1;
+    expected.write_epoch = current;
+    try volume.adoptEpoch(current);
+    try testing.expectEqualDeep(expected, volume.manifest.record);
+    try testing.expectError(error.NoCompaction, volume.stepCompactionWithEpoch(current));
+    try expectWrongEpoch(volume, old, error.StaleEpoch);
+
+    const recovered = try restart(volume);
+    defer recovered.close() catch @panic("close failed");
+    try testing.expectEqualDeep(expected, recovered.manifest.record);
+    try testing.expectEqual(current, recovered.writeEpoch());
+    try testing.expectError(error.StaleEpoch, recovered.adoptEpoch(old));
+    try expectWrongEpoch(recovered, old, error.StaleEpoch);
+    try expectWrongEpoch(recovered, .{ .value = 6 }, error.EpochNotAdopted);
+    try testing.expectError(error.EpochRequired, recovered.write(seven, &b));
+
+    try testing.expectEqual(3, (try recovered.discardWithEpoch(current, other)).value);
+    try testing.expectEqual(3, (try recovered.flushWithEpoch(current)).value);
+    try testing.expectEqual(4, (try recovered.fuaWriteWithEpoch(current, seven, &b)).value);
+    try expectBlock(recovered, other, &zero);
+    var out: types.Block = undefined;
+    try recovered.readSnapshot(snapshot, seven, &out);
+    try testing.expectEqualSlices(u8, &a, &out);
+    try recovered.deleteSnapshotWithEpoch(current, snapshot);
+    try testing.expect(try recovered.beginCompactionWithEpoch(current, .{ .value = 2 }));
+    try recovered.finishCompactionWithEpoch(current);
+    _ = try recovered.collectGarbageWithEpoch(current, testing.allocator);
+    try testing.expectEqual(current, recovered.writeEpoch());
+    try expectBlock(recovered, seven, &b);
+}
+
+test "epoch adoption fences data snapshots and maintenance across restarts" {
+    try runBoth(exerciseEpochs);
+}
+
+test "a failed epoch sync blocks adoption and all mutations until recovery" {
+    for (0..Manifest.slot_count) |index| {
+        var sim = SimStorage.init(testing.allocator, index);
+        defer sim.deinit();
+        const volume = try init(testing.allocator, sim.storage(), specimen);
+        const old: WriteEpoch = .{ .value = 10 };
+        const next: WriteEpoch = .{ .value = 11 };
+        try volume.adoptEpoch(old);
+        _ = try volume.fuaWriteWithEpoch(old, seven, &a);
+        sim.fail_sync_at = sim.step + 2 * index + 2;
+        try testing.expectError(error.RecoveryRequired, volume.adoptEpoch(next));
+        try testing.expectError(error.RecoveryRequired, volume.adoptEpoch(old));
+        try expectWrongEpoch(volume, old, error.RecoveryRequired);
+
+        const recovered = try restart(volume);
+        defer recovered.close() catch @panic("close failed");
+        try testing.expectEqual(if (index < 2) old else next, recovered.writeEpoch());
+        try expectBlock(recovered, seven, &a);
+        try recovered.adoptEpoch(next);
+        try testing.expectError(error.StaleEpoch, recovered.flushWithEpoch(old));
+    }
+}
+
+test "live and snapshot logical digests ignore physical locations and epoch history" {
+    var sim = SimStorage.init(testing.allocator, 87);
+    defer sim.deinit();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var posix: PosixStorage = .{ .dir = tmp.dir };
+    const left = try init(testing.allocator, sim.storage(), specimen);
+    defer left.close() catch @panic("close failed");
+    const right = try init(testing.allocator, posix.storage(), specimen);
+    defer right.close() catch @panic("close failed");
+    var model = try Reference.init(testing.allocator, specimen.block_count);
+    defer model.deinit();
+
+    _ = try left.checkpoint();
+    _ = try model.write(seven.value, &a);
+    _ = try model.write(other.value, &b);
+    const snapshot = try model.createSnapshot();
+    _ = try model.fuaWrite(seven.value, &b);
+    for ([_]*Volume{ left, right }) |volume| {
+        _ = try volume.write(seven, &a);
+        _ = try volume.write(other, &b);
+        try testing.expectEqual(snapshot, try volume.createSnapshot());
+        _ = try volume.fuaWrite(seven, &b);
+    }
+    try left.adoptEpoch(.{ .value = 19 });
+
+    try testing.expect(!std.mem.eql(u8, &left.manifest.record.root_digest, &right.manifest.record.root_digest));
+    try testing.expect(!std.mem.eql(u8, &left.map.digest(), &right.map.digest()));
+    try testing.expect(!std.mem.eql(u8, &model.logicalDigest(), &try model.snapshotLogicalDigest(snapshot)));
+    for ([_]*Volume{ left, right }) |volume| {
+        try testing.expectEqual(model.logicalDigest(), try volume.logicalDigest());
+        try testing.expectEqual(try model.snapshotLogicalDigest(snapshot), try volume.snapshotLogicalDigest(snapshot));
+    }
 }

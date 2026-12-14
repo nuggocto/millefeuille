@@ -54,6 +54,42 @@ on the flat map. After GC reclaims history, full replay can return
 `HistoryCompacted`. Checkpoint recovery still verifies all retained blocks.
 `logicalDigest()` hashes visible bytes, including pending writes.
 
+## Write epochs and the lab authority
+
+Use a separate empty directory for `Authority.init(allocator, storage)`.
+On restart use `Authority.open(allocator, storage)`. Call `close()` to
+release the lock. Closing preserves ownership. Serialize all access to
+the authority and coordinate it with write admission.
+
+1. Call `acquire(volume_id, owner)` with a nonzero `NodeId` to claim a
+   vacant volume. The first grant has epoch one. Check the returned
+   lease with `verify(volume_id, owner, epoch)` before admitting work.
+2. Call `volume.adoptEpoch(lease.epoch)` before using the grant. For a
+   higher epoch, pending writes cause `UnflushedWrites`. Resolve them
+   under the previous owner first. Repeating the current epoch does
+   no I/O. Use `writeEpoch()` to inspect the local fence after restart.
+3. Pass the epoch first to `writeWithEpoch`, `fuaWriteWithEpoch`,
+   `discardWithEpoch`, `flushWithEpoch`, `createSnapshotWithEpoch` and
+   `deleteSnapshotWithEpoch`. Checkpoints, compaction and garbage
+   collection also have epoch-checked variants. An older epoch returns
+   `StaleEpoch`, a newer one returns `EpochNotAdopted` and omitting a
+   positive epoch returns `EpochRequired`. The current socket protocols
+   carry no epoch and cannot mutate a fenced volume.
+4. Stop admissions and drain the old writer before changing ownership.
+   `release(volume_id, owner, epoch)` leaves the volume vacant.
+   `takeover(volume_id, expected_old_owner, new_owner)` increments the
+   epoch. Passing `null` skips the owner check. Verify the grant and
+   adopt it on the affected volumes before resuming writes.
+
+After a failed publication, reopen the authority and compare `current`
+and `lastEpoch` with the local fence. A lease change and local adoption
+commit independently. See [the ownership and recovery rules](decisions/0009-write-epochs-and-authority.md).
+
+For replica comparisons, `logicalDigest()` and `snapshotLogicalDigest(id)`
+hash block contents in order, including zeroes. The manifest root
+includes physical locations, so it can differ between identical images.
+Flush and pause writes before comparing live durable copies.
+
 ## Snapshots
 
 `createSnapshot()` flushes writes, seals the active segment, rotates and
@@ -417,3 +453,5 @@ page. Further writes to that private page need no copy.
 [0007. Serialize volume requests on one bounded executor](decisions/0007-local-node-protocol-and-workers.md)
 
 [0008. Serve NBD through the local node](decisions/0008-nbd-frontend.md)
+
+[0009. Persist write epochs and assign owners in the lab](decisions/0009-write-epochs-and-authority.md)

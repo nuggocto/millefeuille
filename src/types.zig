@@ -7,6 +7,8 @@ pub const default_specimen_blocks = 16 * 1024;
 pub const default_specimen_segment_bytes = 1024 * 1024;
 
 pub const VolumeId = [16]u8;
+pub const WriteEpoch = struct { value: u64 };
+pub const NodeId = struct { value: u64 };
 pub const BlockId = struct { value: u64 };
 pub const SegmentId = struct { value: u64 };
 pub const Sequence = struct { value: u64 };
