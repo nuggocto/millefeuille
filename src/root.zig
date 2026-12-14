@@ -2,6 +2,7 @@ pub const Volume = @import("volume.zig");
 pub const Checkpoint = @import("checkpoint.zig");
 pub const Segment = @import("segment.zig");
 pub const BlockMap = @import("block_map.zig");
+pub const CowMap = @import("cow_map.zig");
 pub const Lab = @import("lab.zig");
 pub const Record = @import("record.zig");
 pub const types = @import("types.zig");
@@ -17,6 +18,7 @@ test {
     _ = Checkpoint;
     _ = Segment;
     _ = BlockMap;
+    _ = CowMap;
     _ = Lab;
     _ = Record;
     _ = types;
