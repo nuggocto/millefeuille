@@ -151,6 +151,45 @@ syncs to exercise timeouts, saturation, disconnects and shutdown. See
 [the wire format](decisions/0007-local-node-protocol-and-workers.md) for
 field offsets, operation tags and result codes.
 
+## Running the node and NBD export
+
+`zig build` installs `zig-out/bin/millefeuille-node`. To create a volume
+with the specimen defaults, start in a private, empty directory. Use
+synthetic data. Anyone who can access the sockets can change the volume.
+
+```sh
+lab=$(mktemp -d)
+zig-out/bin/millefeuille-node --dir "$lab" --init \
+  --socket "$lab/node.sock" --nbd-socket "$lab/nbd.sock"
+```
+
+For a restart use the same directory and omit `--init`. Supply either
+socket or both. The NBD export name defaults to the empty string.
+Use `--export-name NAME` to change it. With `--init`, the optional
+`--blocks`, `--segment-bytes` and `--capacity-bytes` default to 16,384,
+1,048,576 and 0 (unbounded). The node opens an existing directory
+through the lab guard and refuses to initialize a nonempty directory.
+
+An automation runner can pass an inherited writable descriptor with
+`--ready-fd FD`. The process writes one `R` byte and closes the descriptor
+once all requested listeners are ready. Stop the process with SIGINT,
+SIGTERM or a binary shutdown request. Flush first to persist pending
+ordinary writes.
+
+The fixed-newstyle NBD endpoint exports the live volume. Clients must
+use 4 KiB aligned reads, writes and trims between 4 KiB and 256 KiB.
+It supports simple replies, flush and FUA. A multi-block write can
+interleave with other clients and may have applied some blocks when
+it fails. For embedded use, call `Nbd.init(allocator, node, config)`
+with `socket_path` and optional `export_name` and `max_connections`.
+Each of the eight default workers owns a 256 KiB buffer. Call
+`server.deinit()` before freeing the node.
+
+`zig build test` exercises negotiation, error replies, restart and
+blocked I/O over real sockets. It also launches the CLI, waits for
+readiness, checks that both protocols see the same blocks and verifies
+all three shutdown paths. See [the NBD decision](decisions/0008-nbd-frontend.md).
+
 ## Reference model and storage backends
 
 `Reference.init` takes an allocator and a block count. The model stores
@@ -347,3 +386,5 @@ page. Further writes to that private page need no copy.
 [0006. Relocate live blocks before reclaiming sealed segments](decisions/0006-compaction-gc-and-capacity.md)
 
 [0007. Serialize volume requests on one bounded executor](decisions/0007-local-node-protocol-and-workers.md)
+
+[0008. Serve NBD through the local node](decisions/0008-nbd-frontend.md)
