@@ -271,12 +271,12 @@ Continue only after Phase 2 (`0.1.0`) passes. Each track below stands on its own
 
 ### Phase 3 (post-`0.1.0`) — Local node protocol and NBD
 
-- [ ] Add a versioned binary Unix-domain socket protocol
+- [x] Add a versioned binary Unix-domain socket protocol
       (`read`/`write`/`FUA`/`flush`/`discard`/`snapshot`/`status`/`shutdown`)
       over bounded I/O workers.
-- [ ] Run sequential, random, overwrite, flush, and snapshot workloads over real
+- [x] Run sequential, random, overwrite, flush, and snapshot workloads over real
       sockets, testing slow/blocked I/O and clean shutdown.
-- [ ] Add an NBD server front end on a Unix-domain socket (fixed-newstyle,
+- [x] Add an NBD server front end on a Unix-domain socket (fixed-newstyle,
       simple replies, `read`/`write`/`flush`/`trim`/FUA/`disconnect`), driving
       it without root via `fio`'s NBD engine and `libnbd`.
 - [ ] Optional, in a throwaway VM only: attach via kernel NBD, format a
