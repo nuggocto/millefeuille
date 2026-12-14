@@ -4,7 +4,14 @@ const Storage = @import("storage.zig");
 const File = Storage.File;
 const PosixStorage = @This();
 
+pub const Event = union(enum) {
+    written_through: u64,
+    before_sync,
+    after_sync,
+};
+
 dir: std.Io.Dir,
+observe: ?*const fn (*PosixStorage, File, Event) error{InputOutput}!void = null,
 
 fn openDirectory(parent: File, name: [:0]const u8) !File {
     const fd = result(linux.openat(parent, name, .{
@@ -130,12 +137,16 @@ pub fn pread(_: *PosixStorage, file: File, buffer: []u8, offset: u64) !usize {
     return result(linux.pread(file, buffer.ptr, buffer.len, @intCast(offset)));
 }
 
-pub fn pwrite(_: *PosixStorage, file: File, bytes: []const u8, offset: u64) !usize {
-    return result(linux.pwrite(file, bytes.ptr, bytes.len, @intCast(offset)));
+pub fn pwrite(self: *PosixStorage, file: File, bytes: []const u8, offset: u64) !usize {
+    const n = try result(linux.pwrite(file, bytes.ptr, bytes.len, @intCast(offset)));
+    if (self.observe) |observe| try observe(self, file, .{ .written_through = offset + n });
+    return n;
 }
 
-pub fn fsyncFile(_: *PosixStorage, file: File) !void {
+pub fn fsyncFile(self: *PosixStorage, file: File) !void {
+    if (self.observe) |observe| try observe(self, file, .before_sync);
     _ = try result(linux.fsync(file));
+    if (self.observe) |observe| try observe(self, file, .after_sync);
 }
 
 pub fn ftruncate(_: *PosixStorage, file: File, size: u64) !void {

@@ -9,10 +9,11 @@ pub fn build(b: *std.Build) void {
     if (target.result.os.tag != .linux or target.result.cpu.arch != .x86_64)
         @panic("Millefeuille requires Linux x86_64");
 
+    const optimize = b.standardOptimizeOption(.{});
     const module = b.addModule("millefeuille", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
-        .optimize = b.standardOptimizeOption(.{}),
+        .optimize = optimize,
     });
 
     b.installArtifact(b.addLibrary(.{
@@ -20,10 +21,26 @@ pub fn build(b: *std.Build) void {
         .root_module = module,
     }));
 
-    const check = b.addTest(.{ .root_module = module });
-    b.step("check", "Check the library and tests without emitting a binary").dependOn(&check.step);
+    const crash_module = b.createModule(.{
+        .root_source_file = b.path("src/crash_lab.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "millefeuille", .module = module }},
+    });
+    const crash_options: std.Build.ExecutableOptions = .{
+        .name = "millefeuille-crash-lab",
+        .root_module = crash_module,
+    };
+
+    const check = b.step("check", "Check the library, tests and crash lab without emitting binaries");
+    check.dependOn(&b.addTest(.{ .root_module = module }).step);
+    check.dependOn(&b.addExecutable(crash_options).step);
 
     const tests = b.addTest(.{ .root_module = module });
-    const run = b.addRunArtifact(tests);
-    b.step("test", "Run unit and simulation tests").dependOn(&run.step);
+    const crash_lab = b.addRunArtifact(b.addExecutable(crash_options));
+    crash_lab.has_side_effects = true;
+
+    const test_step = b.step("test", "Run unit, simulation and Linux process crash tests");
+    test_step.dependOn(&b.addRunArtifact(tests).step);
+    test_step.dependOn(&crash_lab.step);
 }

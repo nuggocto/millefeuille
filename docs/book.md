@@ -71,6 +71,32 @@ dirty 512-byte sectors also survives. `byte_limit` limits total file length.
 `corrupt` flips bits on disk. Crash before reading to discard cached bytes.
 Call `deinit` on the simulator and reference model when finished.
 
+## Reproducing crashes
+
+`zig build test` runs the unit tests, seeded simulations and a separate
+Linux crash executable. Add `--summary all` to see both runners.
+
+The simulation runs seeds 0 through 63. Each seed controls the order of
+operations, block contents, fault timing and which dirty sectors survive.
+On failure the driver prints the seed and I/O step. Replay a seed on the
+same revision with `zig run src/dst.zig -- 17`. The command prints the step
+count, durable sequence and logical digest.
+
+After each simulated restart, the driver checks every block and the logical
+digest against the reference model, then compares the recovered map and
+manifest root with full replay. An interrupted commit may recover either
+complete frontier. When only the reply was lost, recovery must include the
+new write. The suite also injects failed syncs, exhausted space and damage
+to acknowledged data. A separate test uses the default 64 MiB volume.
+
+The Linux runner uses private directories under `/tmp`. It kills children
+after writes, segment sync, each manifest slot write and sync, and before
+the flush reply. The parent checks the signal with `waitpid`, reopens the
+volume and verifies another write survives a flush and reopen. It also
+checks lock release, an injected sync error and corruption of real files.
+`SIGKILL` leaves the kernel page cache intact. The simulator covers power
+loss, torn writes and sector reordering.
+
 ## Lab and segment lifecycle
 
 Use `Lab.init` once in an empty directory. Supply a 16-byte volume ID.

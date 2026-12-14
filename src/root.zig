@@ -12,6 +12,7 @@ pub const SimStorage = @import("storage_sim.zig");
 pub const Manifest = @import("manifest.zig");
 
 test {
+    _ = @import("dst.zig");
     _ = Volume;
     _ = Checkpoint;
     _ = Segment;
