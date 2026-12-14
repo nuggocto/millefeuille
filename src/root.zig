@@ -1,3 +1,6 @@
+pub const Protocol = @import("protocol.zig");
+pub const Node = @import("node.zig");
+pub const NodeClient = @import("node_client.zig");
 pub const Capacity = @import("capacity.zig");
 pub const Volume = @import("volume.zig");
 pub const Checkpoint = @import("checkpoint.zig");
@@ -14,7 +17,11 @@ pub const SimStorage = @import("storage_sim.zig");
 pub const Manifest = @import("manifest.zig");
 
 test {
+    _ = Protocol;
+    _ = Node;
+    _ = NodeClient;
     _ = @import("dst.zig");
+    _ = @import("node_test.zig");
     _ = @import("maintenance_test.zig");
     _ = Capacity;
     _ = Volume;
