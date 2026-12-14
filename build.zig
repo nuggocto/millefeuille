@@ -21,6 +21,18 @@ pub fn build(b: *std.Build) void {
         .root_module = module,
     }));
 
+    const node_options: std.Build.ExecutableOptions = .{
+        .name = "millefeuille-node",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/node_main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "millefeuille", .module = module }},
+        }),
+    };
+    const node = b.addExecutable(node_options);
+    b.installArtifact(node);
+
     const crash_module = b.createModule(.{
         .root_source_file = b.path("src/crash_lab.zig"),
         .target = target,
@@ -32,15 +44,31 @@ pub fn build(b: *std.Build) void {
         .root_module = crash_module,
     };
 
-    const check = b.step("check", "Check the library, tests and crash lab without emitting binaries");
+    const smoke_options: std.Build.ExecutableOptions = .{
+        .name = "millefeuille-node-smoke",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/node_smoke.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    };
+
+    const check = b.step("check", "Check the library, node, tests and crash lab without emitting binaries");
     check.dependOn(&b.addTest(.{ .root_module = module }).step);
+    check.dependOn(&b.addExecutable(smoke_options).step);
+    check.dependOn(&b.addExecutable(node_options).step);
     check.dependOn(&b.addExecutable(crash_options).step);
 
     const tests = b.addTest(.{ .root_module = module });
     const crash_lab = b.addRunArtifact(b.addExecutable(crash_options));
     crash_lab.has_side_effects = true;
 
-    const test_step = b.step("test", "Run unit, simulation and Linux process crash tests");
+    const smoke = b.addRunArtifact(b.addExecutable(smoke_options));
+    smoke.addArtifactArg(node);
+    smoke.has_side_effects = true;
+
+    const test_step = b.step("test", "Run unit, simulation, node and Linux process crash tests");
     test_step.dependOn(&b.addRunArtifact(tests).step);
     test_step.dependOn(&crash_lab.step);
+    test_step.dependOn(&smoke.step);
 }

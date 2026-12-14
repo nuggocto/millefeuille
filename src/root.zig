@@ -1,3 +1,4 @@
+pub const Nbd = @import("nbd.zig");
 pub const Protocol = @import("protocol.zig");
 pub const Node = @import("node.zig");
 pub const NodeClient = @import("node_client.zig");
@@ -17,11 +18,13 @@ pub const SimStorage = @import("storage_sim.zig");
 pub const Manifest = @import("manifest.zig");
 
 test {
+    _ = Nbd;
     _ = Protocol;
     _ = Node;
     _ = NodeClient;
     _ = @import("dst.zig");
     _ = @import("node_test.zig");
+    _ = @import("nbd_test.zig");
     _ = @import("maintenance_test.zig");
     _ = Capacity;
     _ = Volume;
