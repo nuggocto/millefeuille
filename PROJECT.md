@@ -228,17 +228,17 @@ Small segments are intentional so compaction and reserves get real exercise on a
 
 ### Phase 1 — Append, FUA/flush, recovery, `0.0.1`
 
-- [ ] Set up the Zig `0.17.1` package (Apache-2.0 `LICENSE` is already in
+- [x] Set up the Zig `0.17.1` package (Apache-2.0 `LICENSE` is already in
       place), CI, a small in-memory logical reference model, the narrow storage
       interface + seeded DST fault simulator, and resolve the
       [commit-evidence design](#open-design-commit-evidence).
-- [ ] Implement typed IDs, exclusive volume lock, lab-directory safety guard,
+- [x] Implement typed IDs, exclusive volume lock, lab-directory safety guard,
       checksummed records, flat block map, discard/zero reads, segment sealing,
       and ordered frontiers.
-- [ ] Add FUA/flush (with parent directory `fsync`), protected commit evidence,
+- [x] Add FUA/flush (with parent directory `fsync`), protected commit evidence,
       checkpoint/root publication, and strict durable-frontier recovery
       (verifying bounded-tail recovery matches full replay).
-- [ ] Run seeded DST fault injection (torn writes, write reordering, lost
+- [x] Run seeded DST fault injection (torn writes, write reordering, lost
       volatile page cache, `ENOSPC`, failed `fsync`, dropped flush replies) and
       crash-test real processes at write/sync/root/reply boundaries, corrupting
       acknowledged records.
