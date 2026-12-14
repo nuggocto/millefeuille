@@ -1,3 +1,4 @@
+pub const Authority = @import("authority.zig");
 pub const Nbd = @import("nbd.zig");
 pub const Protocol = @import("protocol.zig");
 pub const Node = @import("node.zig");
@@ -18,6 +19,7 @@ pub const SimStorage = @import("storage_sim.zig");
 pub const Manifest = @import("manifest.zig");
 
 test {
+    _ = Authority;
     _ = Nbd;
     _ = Protocol;
     _ = Node;

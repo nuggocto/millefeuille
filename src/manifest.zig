@@ -7,7 +7,7 @@ const types = @import("types.zig");
 
 const path = "manifest.mf";
 const magic = "MILLEMF1";
-const version = 1;
+const version = 2;
 const Slot = [4096]u8;
 pub const slot_count = 4;
 pub const slot_size = @sizeOf(Slot);
@@ -20,6 +20,7 @@ pub const VolumeId = types.VolumeId;
 pub const Record = struct {
     volume_id: VolumeId,
     generation: types.Generation,
+    write_epoch: types.WriteEpoch = .{ .value = 0 },
     durable_seq: types.Sequence,
     checkpoint_id: types.CheckpointId,
     checkpoint_seq: types.Sequence,
@@ -37,6 +38,7 @@ pub const Record = struct {
         return std.mem.eql(u8, &self.volume_id, &previous.volume_id) and
             previous.generation.value < std.math.maxInt(u64) and
             self.generation.value == previous.generation.value + 1 and
+            self.write_epoch.value >= previous.write_epoch.value and
             self.durable_seq.value >= previous.durable_seq.value;
     }
 
@@ -54,6 +56,7 @@ pub const Record = struct {
         std.mem.writeInt(u64, bytes[68..76], self.last_segment_id.value, .little);
         std.mem.writeInt(u64, bytes[76..84], self.last_segment_end, .little);
         @memcpy(bytes[84..116], &self.root_digest);
+        std.mem.writeInt(u64, bytes[116..124], self.write_epoch.value, .little);
 
         std.mem.writeInt(u32, bytes[crc_offset..], Crc32c.hash(bytes[0..crc_offset]), .little);
         return bytes;
@@ -63,10 +66,15 @@ pub const Record = struct {
         const checksum = std.mem.readInt(u32, bytes[crc_offset..], .little);
         if (Crc32c.hash(bytes[0..crc_offset]) != checksum) return null;
 
+        const format = std.mem.readInt(u32, bytes[8..12], .little);
+        const reserved: usize = switch (format) {
+            1 => 116,
+            version => 124,
+            else => return error.Corrupt,
+        };
         if (!std.mem.eql(u8, bytes[0..8], magic) or
-            std.mem.readInt(u32, bytes[8..12], .little) != version or
             !std.mem.eql(u8, bytes[12..28], &volume_id) or
-            !std.mem.allEqual(u8, bytes[116..crc_offset], 0)) return error.Corrupt;
+            !std.mem.allEqual(u8, bytes[reserved..crc_offset], 0)) return error.Corrupt;
 
         const record: Record = .{
             .volume_id = volume_id,
@@ -78,6 +86,7 @@ pub const Record = struct {
             .last_segment_id = .{ .value = std.mem.readInt(u64, bytes[68..76], .little) },
             .last_segment_end = std.mem.readInt(u64, bytes[76..84], .little),
             .root_digest = bytes[84..116].*,
+            .write_epoch = .{ .value = if (format == 1) 0 else std.mem.readInt(u64, bytes[116..124], .little) },
         };
 
         if (!record.valid()) return error.Corrupt;
@@ -237,6 +246,7 @@ const initial_record: Record = .{
 const committed: Record = .{
     .volume_id = initial_record.volume_id,
     .generation = .{ .value = 1 },
+    .write_epoch = .{ .value = 7 },
     .durable_seq = .{ .value = 19 },
     .checkpoint_id = .{ .value = 7 },
     .checkpoint_seq = .{ .value = 14 },
@@ -249,6 +259,7 @@ const committed: Record = .{
 const next_record: Record = .{
     .volume_id = initial_record.volume_id,
     .generation = .{ .value = 2 },
+    .write_epoch = .{ .value = 11 },
     .durable_seq = .{ .value = 28 },
     .checkpoint_id = .{ .value = 9 },
     .checkpoint_seq = .{ .value = 21 },
@@ -525,4 +536,68 @@ test "invalid publications leave the previous generation ready for a valid commi
     try manifest.publish(next_record);
     sim.crash();
     try expectRecovery(storage, next_record, true);
+}
+
+fn reseal(bytes: *Slot) void {
+    std.mem.writeInt(u32, bytes[crc_offset..], Crc32c.hash(bytes[0..crc_offset]), .little);
+}
+
+test "legacy manifest opens at epoch zero and upgrades through mixed version slots" {
+    var sim = SimStorage.init(testing.allocator, 93);
+    defer sim.deinit();
+    const storage = sim.storage();
+    var manifest = try baseline(storage);
+    var legacy = committed;
+    legacy.write_epoch.value = 0;
+    var bytes = legacy.encode();
+    std.mem.writeInt(u32, bytes[8..12], 1, .little);
+    reseal(&bytes);
+    for (0..slot_count) |index| try writeSlot(storage, manifest.file, index, &bytes);
+    try storage.fsyncFile(manifest.file);
+    try manifest.close();
+    sim.crash();
+
+    var recovered = try open(storage, legacy.volume_id);
+    try testing.expectEqualDeep(legacy, recovered.record);
+    try recovered.repair();
+    var upgraded = next_record;
+    upgraded.write_epoch.value = 0x0102030405060708;
+    sim.crash_at = sim.step + 5;
+    try testing.expectError(error.PowerLoss, recovered.publish(upgraded));
+
+    var mixed = try open(storage, legacy.volume_id);
+    try testing.expectEqualDeep(upgraded, mixed.record);
+    try mixed.repair();
+    try storage.readExact(mixed.file, &bytes, 3 * slot_size);
+    try testing.expectEqual(2, std.mem.readInt(u32, bytes[8..12], .little));
+    try testing.expectEqualSlices(u8, &.{ 8, 7, 6, 5, 4, 3, 2, 1 }, bytes[116..124]);
+    sim.crash();
+    try expectRecovery(storage, upgraded, true);
+}
+
+test "manifest rejects nonzero reserved bytes with valid checksums in either format" {
+    for ([_]u32{ 1, 2, 3 }) |format| {
+        var bytes = initial_record.encode();
+        std.mem.writeInt(u32, bytes[8..12], format, .little);
+        if (format == 1) bytes[116] = 1;
+        if (format == 2) bytes[124] = 1;
+        reseal(&bytes);
+        try testing.expectError(error.Corrupt, Record.decode(&bytes, initial_record.volume_id));
+    }
+}
+
+test "epoch regression fails before publication and during quorum selection" {
+    var sim = SimStorage.init(testing.allocator, 94);
+    defer sim.deinit();
+    const storage = sim.storage();
+    var manifest = try baseline(storage);
+    var lower = next_record;
+    lower.write_epoch.value = committed.write_epoch.value - 1;
+    const before = sim.step;
+    try testing.expectError(error.InvalidRecord, manifest.publish(lower));
+    try testing.expectEqual(before, sim.step);
+
+    try overwriteCopy(&manifest, 0, lower);
+    sim.crash();
+    try testing.expectError(error.Corrupt, open(storage, committed.volume_id));
 }
