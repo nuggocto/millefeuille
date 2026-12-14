@@ -10,6 +10,15 @@ const Segment = @import("segment.zig");
 const Checkpoint = @import("checkpoint.zig");
 const Record = @import("record.zig");
 const Volume = @This();
+const Capacity = @import("capacity.zig");
+const Compaction = @import("compaction.zig");
+const Gc = @import("gc.zig");
+
+pub const CompactionStep = Compaction.Step;
+pub const ReadPin = Gc.ReadPin;
+pub const GcPlan = Gc.Plan;
+pub const GcStats = Gc.Stats;
+pub const CapacityStatus = Capacity.CapacityStatus;
 
 const Snapshot = struct {
     descriptor: Checkpoint.Descriptor,
@@ -26,6 +35,9 @@ snapshots: [types.max_snapshots]Snapshot,
 snapshot_count: usize,
 last_snapshot_id: types.SnapshotId,
 
+pins: Gc.Pins,
+compaction: ?Compaction,
+
 progress: types.Frontiers,
 state: enum { healthy, recovery_required },
 
@@ -33,6 +45,8 @@ pub fn init(allocator: std.mem.Allocator, storage: Storage, geometry: Lab.Geomet
     const self = try allocator.create(Volume);
     errdefer allocator.destroy(self);
     self.allocator = allocator;
+    self.pins = .{};
+    self.compaction = null;
     self.snapshot_count = 0;
     self.last_snapshot_id = .{ .value = 0 };
 
@@ -66,6 +80,8 @@ pub fn open(allocator: std.mem.Allocator, storage: Storage) !*Volume {
     const self = try allocator.create(Volume);
     errdefer allocator.destroy(self);
     self.allocator = allocator;
+    self.pins = .{};
+    self.compaction = null;
     self.snapshot_count = 0;
     self.last_snapshot_id = .{ .value = 0 };
 
@@ -245,6 +261,15 @@ fn removeOrphans(self: *Volume, record: Manifest.Record) !void {
 
 pub fn replayFullLog(self: *const Volume, allocator: std.mem.Allocator) !BlockMap {
     var record = self.manifest.record;
+    var id: types.SegmentId = .{ .value = 1 };
+    while (id.value < record.first_segment_id.value) : (id.value += 1) {
+        _ = self.lab.storage.statPath(&Segment.fileName(id)) catch |err| {
+            if (err != error.FileNotFound) return err;
+            if (try Gc.protectedBeforeTail(self, allocator, id)) return error.Corrupt;
+            return error.HistoryCompacted;
+        };
+    }
+
     record.checkpoint_seq.value = 0;
     record.first_segment_id.value = 1;
 
@@ -264,6 +289,8 @@ pub fn close(self: *Volume) !void {
     defer self.allocator.destroy(self);
     defer self.map.deinit();
     defer self.releaseSnapshots();
+    defer self.pins.deinit(self.allocator);
+    defer self.abortCompaction();
 
     const segment_close = self.active.close();
     const manifest_close = self.manifest.close();
@@ -308,15 +335,40 @@ fn mapLogicalDigest(self: *const Volume, map: *const CowMap) ![32]u8 {
     return digest;
 }
 
-fn append(self: *Volume, block_id: types.BlockId, data: ?*const types.Block) !types.Sequence {
+pub fn capacityStatus(self: *const Volume) !CapacityStatus {
+    return Capacity.status(self.allocator, &self.lab);
+}
+
+fn appendGrowth(self: *const Volume, size: u64) u64 {
+    const remaining = self.lab.geometry.segment_max_bytes - self.active.offset;
+    if (self.active.state == .active and remaining < size + Record.seal_size) return size + Record.seal_size;
+    return size;
+}
+
+fn append(
+    self: *Volume,
+    block_id: types.BlockId,
+    data: ?*const types.Block,
+    expected: ?BlockMap.Location,
+) !types.Sequence {
     if (self.state != .healthy) return error.RecoveryRequired;
     if (block_id.value >= self.map.block_count) return error.OutOfBounds;
+
+    if (self.lab.geometry.capacity_bytes != 0) {
+        const status = try self.capacityStatus();
+        const growth = self.appendGrowth(if (data != null) Record.write_size else Record.discard_size);
+        try status.admit(growth, if (expected == null) .client else .maintenance);
+    }
 
     const sequence = try self.progress.accept();
     errdefer self.state = .recovery_required;
     if (data) |bytes| {
         const location = try self.active.appendWrite(sequence, block_id, bytes);
-        try self.map.put(block_id, location);
+        if (expected) |prior| {
+            if (!try self.map.compareAndRelocate(block_id, prior, location)) return error.Corrupt;
+        } else {
+            try self.map.put(block_id, location);
+        }
     } else {
         _ = try self.active.appendDiscard(sequence, block_id);
         try self.map.discard(block_id);
@@ -327,11 +379,11 @@ fn append(self: *Volume, block_id: types.BlockId, data: ?*const types.Block) !ty
 }
 
 pub fn write(self: *Volume, block_id: types.BlockId, data: *const types.Block) !types.Sequence {
-    return self.append(block_id, data);
+    return self.append(block_id, data, null);
 }
 
 pub fn discard(self: *Volume, block_id: types.BlockId) !types.Sequence {
-    return self.append(block_id, null);
+    return self.append(block_id, null, null);
 }
 
 fn nextRecord(self: *const Volume, table: *const Checkpoint.Catalog) !Manifest.Record {
@@ -364,7 +416,20 @@ pub fn fuaWrite(self: *Volume, block_id: types.BlockId, data: *const types.Block
     return self.flush();
 }
 
-fn prepareCheckpoint(self: *Volume) !types.CheckpointId {
+fn prepareCheckpoint(self: *Volume, snapshots: usize) !types.CheckpointId {
+    if (self.state != .healthy) return error.RecoveryRequired;
+    if (self.lab.geometry.capacity_bytes != 0) {
+        const status = try self.capacityStatus();
+        const live = self.map.memoryStats().live_blocks;
+        const seal: u64 = if (self.active.state == .sealed) 0 else Record.seal_size;
+        const growth = seal + Checkpoint.checkpointBytes(live, snapshots);
+        if (snapshots > self.snapshot_count) {
+            try status.admit(growth + Checkpoint.snapshotBytes(live), .client);
+        } else {
+            try status.admit(growth, .maintenance);
+        }
+    }
+
     _ = try self.flush();
     const previous = self.manifest.record.checkpoint_id;
     if (previous.value == std.math.maxInt(u64)) return error.CheckpointIdExhausted;
@@ -387,7 +452,7 @@ fn publishCheckpoint(self: *Volume, id: types.CheckpointId, table: *const Checkp
 }
 
 pub fn checkpoint(self: *Volume) !types.CheckpointId {
-    const id = try self.prepareCheckpoint();
+    const id = try self.prepareCheckpoint(self.snapshot_count);
     try self.publishCheckpoint(id, &self.catalog());
     return id;
 }
@@ -426,7 +491,7 @@ pub fn createSnapshot(self: *Volume) !types.SnapshotId {
     if (self.snapshot_count == types.max_snapshots) return error.TooManySnapshots;
     if (self.last_snapshot_id.value == std.math.maxInt(u64)) return error.SnapshotIdExhausted;
 
-    const checkpoint_id = try self.prepareCheckpoint();
+    const checkpoint_id = try self.prepareCheckpoint(self.snapshot_count + 1);
     errdefer self.state = .recovery_required;
     var map = try self.map.clone(self.allocator);
     errdefer map.deinit();
@@ -454,7 +519,7 @@ pub fn createSnapshot(self: *Volume) !types.SnapshotId {
 pub fn deleteSnapshot(self: *Volume, id: types.SnapshotId) !void {
     if (self.state != .healthy) return error.RecoveryRequired;
     const index = self.findSnapshot(id) orelse return error.SnapshotNotFound;
-    const checkpoint_id = try self.prepareCheckpoint();
+    const checkpoint_id = try self.prepareCheckpoint(self.snapshot_count - 1);
 
     var table = self.catalog();
     table.count -= 1;
@@ -468,6 +533,66 @@ pub fn deleteSnapshot(self: *Volume, id: types.SnapshotId) !void {
     errdefer self.state = .recovery_required;
     try self.lab.unlink(&Checkpoint.snapshotName(id));
     try Storage.requireSync(self.lab.storage.fsyncDir());
+}
+
+pub fn acquireReadPin(self: *Volume) !ReadPin {
+    return self.pins.acquire(self);
+}
+
+pub fn releaseReadPin(self: *Volume, pin: ReadPin) void {
+    self.pins.release(self.allocator, pin);
+}
+
+pub fn planGc(self: *const Volume, allocator: std.mem.Allocator) !GcPlan {
+    return Gc.plan(self, allocator);
+}
+
+pub fn collectGarbage(self: *Volume, allocator: std.mem.Allocator) !GcStats {
+    if (self.state != .healthy) return error.RecoveryRequired;
+    return Gc.collect(self, allocator);
+}
+
+pub fn beginCompaction(self: *Volume, source: ?types.SegmentId) !bool {
+    if (self.state != .healthy) return error.RecoveryRequired;
+    if (self.compaction != null) return error.CompactionInProgress;
+
+    self.compaction = try Compaction.begin(self, source);
+    return self.compaction != null;
+}
+
+pub fn stepCompaction(self: *Volume) !CompactionStep {
+    if (self.state != .healthy) return error.RecoveryRequired;
+    const job = if (self.compaction) |*active_job| active_job else return error.NoCompaction;
+    if (job.cursor == job.candidates.len) {
+        _ = try self.checkpoint();
+        self.abortCompaction();
+        return .finished;
+    }
+
+    if (!job.staged) {
+        try job.stage(self);
+        return .copied;
+    }
+
+    const candidate = job.candidates[job.cursor];
+    const current = try self.map.get(candidate.block);
+    if (current == null or !std.meta.eql(current.?, candidate.expected)) {
+        job.advance();
+        return .skipped_stale;
+    }
+
+    _ = try self.append(candidate.block, &job.buffer, candidate.expected);
+    job.advance();
+    return .relocated;
+}
+
+pub fn finishCompaction(self: *Volume) !void {
+    while (try self.stepCompaction() != .finished) {}
+}
+
+pub fn abortCompaction(self: *Volume) void {
+    if (self.compaction) |*job| job.deinit(self.allocator);
+    self.compaction = null;
 }
 
 const SimStorage = @import("storage_sim.zig");
@@ -779,6 +904,10 @@ fn expectBlocked(volume: *Volume) !void {
     try testing.expectError(error.RecoveryRequired, volume.flush());
     try testing.expectError(error.RecoveryRequired, volume.fuaWrite(seven, &b));
     try testing.expectError(error.RecoveryRequired, volume.checkpoint());
+    try testing.expectError(error.RecoveryRequired, volume.beginCompaction(null));
+    try testing.expectError(error.RecoveryRequired, volume.stepCompaction());
+    try testing.expectError(error.RecoveryRequired, volume.finishCompaction());
+    try testing.expectError(error.RecoveryRequired, volume.collectGarbage(testing.allocator));
     try testing.expectError(error.RecoveryRequired, volume.createSnapshot());
     try testing.expectError(error.RecoveryRequired, volume.deleteSnapshot(.{ .value = 1 }));
 }

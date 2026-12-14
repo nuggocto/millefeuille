@@ -6,8 +6,9 @@ Updated whenever behavior, layout, setup, or operation changes.
 ## Status
 
 The Zig package provides a synchronous local block volume with append,
-discard, durable flush, FUA, checkpoints, snapshots and crash recovery. The same
-engine runs on Linux files or the seeded simulator. The specification
+discard, durable flush, FUA, checkpoints, snapshots, compaction, garbage
+collection and crash recovery. The same engine runs on Linux files or the
+seeded simulator. The specification
 lives in `PROJECT.md` and repository rules live in `AGENTS.md`.
 
 ## Toolchain and checks
@@ -46,8 +47,9 @@ return `Corrupt`.
 records starting at segment one. It combines that map's digest with the
 verified snapshot catalog and checks the manifest root. Compare the flat
 map with the live `CowMap` immediately after opening, then call `deinit`
-on the flat map. `logicalDigest()` hashes visible bytes, including pending
-writes.
+on the flat map. After GC reclaims history, full replay can return
+`HistoryCompacted`. Checkpoint recovery still verifies all retained blocks.
+`logicalDigest()` hashes visible bytes, including pending writes.
 
 ## Snapshots
 
@@ -67,6 +69,47 @@ After a failed sync, reopen and list the IDs to determine whether the
 catalog changed. A flush can survive even if the snapshot operation did
 not finish. Recovery removes unreferenced snapshot files. It keeps older
 segments because a remaining snapshot can still reference them.
+
+## Compaction and garbage collection
+
+`beginCompaction(null)` selects the sealed segment with the most dead
+record bytes among those with live blocks. It returns false if none needs
+compaction. Pass a segment ID to select a specific sealed source.
+
+Call `stepCompaction()` until it returns `.finished`. A `.copied` step
+stages one verified block. The next step returns `.relocated` after a
+fresh sequenced append or `.skipped_stale` if a write or discard won.
+The final step checkpoints the live map. `finishCompaction()` runs the
+remaining steps. `abortCompaction()` drops staged work. It leaves completed
+appends in the log.
+
+Hold an `acquireReadPin()` token while using previously obtained segment
+locations. Call `releaseReadPin(token)` when done. The pin protects the
+original live and snapshot segments and the replay range across rotations,
+snapshot deletion and checkpoints. Closing releases all pins.
+
+`planGc(allocator)` returns sorted reclaimable segment and checkpoint IDs
+and their total bytes. Call `deinit()` on the plan. `collectGarbage(allocator)`
+recomputes eligibility, unlinks those files and syncs the directory. GC
+retains the selected checkpoint's references until the next checkpoint.
+Run GC explicitly to reclaim superseded checkpoints.
+
+## Capacity
+
+Set `Lab.Geometry.capacity_bytes` at initialization. Zero is unbounded.
+Use `Capacity.minRequiredCapacity(geometry)` for the minimum. The reserve
+covers two maximum segments and two fully populated checkpoints.
+
+`capacityStatus()` reports file lengths for segments, metadata and temporary
+files. Snapshot-pinned data counts until GC unlinks it. The low-space and
+hard-refusal thresholds are 80% and 90%, each capped at capacity minus
+reserve. Bounded volumes scan the directory for each admission check.
+
+A write, discard, FUA or snapshot creation can return `NoSpaceLeft` before
+the current usage reaches the threshold if the operation would cross it.
+A projected refusal leaves the volume healthy. Use the reserve to checkpoint,
+delete snapshots or finish compaction, then collect garbage. Maintenance
+also refuses growth past the full limit.
 
 ## Reference model and storage backends
 
@@ -114,6 +157,10 @@ to acknowledged data. A separate test uses the default 64 MiB volume.
 Separate simulator tests interrupt snapshot creation and deletion at every
 I/O step with sector reordering enabled. They also fail each sync and check
 that recovery preserves the committed catalog and removes orphan files.
+
+The compaction sweep interrupts every I/O step through GC, tears each
+write and fails each sync. It checks live and snapshot blocks against
+the reference model after reopening.
 
 The Linux runner uses private directories under `/tmp`. It kills children
 after writes, segment sync, each manifest slot write and sync, and before
@@ -236,3 +283,5 @@ page. Further writes to that private page need no copy.
 [0004. Share map pages across clones](decisions/0004-copy-on-write-map-pages.md)
 
 [0005. Publish snapshots through the checkpoint catalog](decisions/0005-snapshots-and-root-catalog.md)
+
+[0006. Relocate live blocks before reclaiming sealed segments](decisions/0006-compaction-gc-and-capacity.md)

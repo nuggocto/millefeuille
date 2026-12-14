@@ -1,3 +1,4 @@
+pub const Capacity = @import("capacity.zig");
 pub const Volume = @import("volume.zig");
 pub const Checkpoint = @import("checkpoint.zig");
 pub const Segment = @import("segment.zig");
@@ -14,6 +15,8 @@ pub const Manifest = @import("manifest.zig");
 
 test {
     _ = @import("dst.zig");
+    _ = @import("maintenance_test.zig");
+    _ = Capacity;
     _ = Volume;
     _ = Checkpoint;
     _ = Segment;

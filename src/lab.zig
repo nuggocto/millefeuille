@@ -6,23 +6,28 @@ const SimStorage = @import("storage_sim.zig");
 const types = @import("types.zig");
 const Record = @import("record.zig");
 const Lab = @This();
+const Capacity = @import("capacity.zig");
 
 const marker_path = "volume.mf";
 const lock_path = "lock.mf";
 const magic = "MILLEVOL";
-const version = 1;
-const Header = [52]u8;
+const version = 2;
+pub const marker_size = 60;
+const Header = [marker_size]u8;
 const Crc32c = std.hash.crc.@"CRC-32/ISCSI";
 
 pub const Geometry = struct {
     volume_id: types.VolumeId,
     block_count: u64 = types.default_specimen_blocks,
     segment_max_bytes: u64 = types.default_specimen_segment_bytes,
+    capacity_bytes: u64 = 0,
 
     fn valid(self: Geometry) bool {
         return self.block_count > 0 and self.block_count <= std.math.maxInt(u64) / types.block_size and
             self.segment_max_bytes >= Record.write_size + Record.seal_size and
-            self.segment_max_bytes <= std.math.maxInt(i64);
+            self.segment_max_bytes <= std.math.maxInt(i64) and
+            (self.capacity_bytes == 0 or (self.capacity_bytes > Capacity.reserveBytes(self) and
+                self.capacity_bytes >= Capacity.minRequiredCapacity(self)));
     }
 
     fn encode(self: Geometry) Header {
@@ -33,21 +38,25 @@ pub const Geometry = struct {
         std.mem.writeInt(u32, bytes[28..32], types.block_size, .little);
         std.mem.writeInt(u64, bytes[32..40], self.block_count, .little);
         std.mem.writeInt(u64, bytes[40..48], self.segment_max_bytes, .little);
-        std.mem.writeInt(u32, bytes[48..52], Crc32c.hash(bytes[0..48]), .little);
+        std.mem.writeInt(u64, bytes[48..56], self.capacity_bytes, .little);
+        std.mem.writeInt(u32, bytes[56..60], Crc32c.hash(bytes[0..56]), .little);
 
         return bytes;
     }
 
-    fn decode(bytes: *const Header) !Geometry {
+    fn decode(bytes: []const u8) !Geometry {
+        const legacy = bytes.len == 52;
+        const end = bytes.len - 4;
         if (!std.mem.eql(u8, bytes[0..8], magic) or
-            std.mem.readInt(u32, bytes[8..12], .little) != version or
+            std.mem.readInt(u32, bytes[8..12], .little) != @as(u32, if (legacy) 1 else version) or
             std.mem.readInt(u32, bytes[28..32], .little) != types.block_size or
-            std.mem.readInt(u32, bytes[48..52], .little) != Crc32c.hash(bytes[0..48])) return error.Corrupt;
+            std.mem.readInt(u32, bytes[end..][0..4], .little) != Crc32c.hash(bytes[0..end])) return error.Corrupt;
 
         const geometry: Geometry = .{
             .volume_id = bytes[12..28].*,
             .block_count = std.mem.readInt(u64, bytes[32..40], .little),
             .segment_max_bytes = std.mem.readInt(u64, bytes[40..48], .little),
+            .capacity_bytes = if (legacy) 0 else std.mem.readInt(u64, bytes[48..56], .little),
         };
 
         if (!geometry.valid()) return error.Corrupt;
@@ -99,17 +108,19 @@ fn requiredFile(storage: Storage, path: [:0]const u8) !Storage.File {
 fn readMarker(storage: Storage) !Geometry {
     const marker = try requiredFile(storage, marker_path);
     var bytes: Header = undefined;
-    {
+    const size = blk: {
         errdefer storage.closeFile(marker) catch {};
-        if (try storage.fileSize(marker) != bytes.len) return error.Corrupt;
-        storage.readExact(marker, &bytes, 0) catch |err| switch (err) {
+        const len = try storage.fileSize(marker);
+        if (len != 52 and len != bytes.len) return error.Corrupt;
+        storage.readExact(marker, bytes[0..len], 0) catch |err| switch (err) {
             error.Truncated => return error.Corrupt,
             else => return err,
         };
-    }
+        break :blk len;
+    };
     try storage.closeFile(marker);
 
-    return Geometry.decode(&bytes);
+    return Geometry.decode(bytes[0..size]);
 }
 
 pub fn open(storage: Storage) !Lab {
@@ -238,7 +249,7 @@ test "invalid geometry cannot initialize a volume or pass marker validation" {
     for ([_]usize{ 0, 8, 28 }) |offset| {
         var bytes = specimen.encode();
         bytes[offset] ^= 1;
-        std.mem.writeInt(u32, bytes[48..52], Crc32c.hash(bytes[0..48]), .little);
+        std.mem.writeInt(u32, bytes[56..60], Crc32c.hash(bytes[0..56]), .little);
         try storage.writeAll(file, &bytes, 0);
         try testing.expectError(error.Corrupt, open(storage));
     }
@@ -248,4 +259,27 @@ test "invalid geometry cannot initialize a volume or pass marker validation" {
     try storage.ftruncate(file, 8);
     try testing.expectError(error.Corrupt, open(storage));
     try storage.closeFile(file);
+}
+
+test "version one markers reopen as unbounded and capacity corruption fails closed" {
+    var sim = SimStorage.init(testing.allocator, 49);
+    defer sim.deinit();
+    const storage = sim.storage();
+    var owner = try init(storage, testing.allocator, specimen);
+    try owner.close();
+
+    const file = try storage.openFile(marker_path);
+    defer storage.closeFile(file) catch @panic("close failed");
+    var bytes = specimen.encode();
+    bytes[48] ^= 1;
+    try storage.writeAll(file, &bytes, 0);
+    try testing.expectError(error.Corrupt, open(storage));
+
+    std.mem.writeInt(u32, bytes[8..12], 1, .little);
+    std.mem.writeInt(u32, bytes[48..52], Crc32c.hash(bytes[0..48]), .little);
+    try storage.writeAll(file, bytes[0..52], 0);
+    try storage.ftruncate(file, 52);
+    var legacy = try open(storage);
+    defer legacy.close() catch @panic("close failed");
+    try testing.expectEqual(specimen, legacy.geometry);
 }
