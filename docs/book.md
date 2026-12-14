@@ -5,11 +5,14 @@ Updated whenever behavior, layout, setup, or operation changes.
 
 ## Status
 
-The Zig package provides a synchronous local block volume with append,
-discard, durable flush, FUA, checkpoints, snapshots, compaction, garbage
-collection and crash recovery. The same engine runs on Linux files or the
-seeded simulator. The specification
-lives in `PROJECT.md` and repository rules live in `AGENTS.md`.
+Millefeuille `0.1.0` is a standalone local block engine. The synchronous
+Zig API supports writes, discards, durable flush, FUA, checkpoints, COW
+snapshots, incremental compaction, reader pins, garbage collection and
+capacity limits. The same engine runs on Linux files and the seeded
+simulator. Use a marked lab directory and synthetic data.
+
+The specification lives in `PROJECT.md` and repository rules live in
+`AGENTS.md`.
 
 ## Toolchain and checks
 
@@ -141,34 +144,54 @@ Call `deinit` on the simulator and reference model when finished.
 `zig build test` runs the unit tests, seeded simulations and a separate
 Linux crash executable. Add `--summary all` to see both runners.
 
-The simulation runs seeds 0 through 63. Each seed controls the order of
-operations, block contents, fault timing and which dirty sectors survive.
-On failure the driver prints the seed and I/O step. Replay a seed on the
-same revision with `zig run src/dst.zig -- 17`. The command prints the step
-count, durable sequence and logical digest.
+### Seeded simulation
 
-After each simulated restart, the driver checks every block and the logical
-digest against the reference model, then compares the recovered map and
-manifest root with full replay. An interrupted commit may recover either
-complete frontier. When only the reply was lost, recovery must include the
-new write. The suite also injects failed syncs, exhausted space and damage
-to acknowledged data. A separate test uses the default 64 MiB volume.
+The main suite runs seeds 0 through 63. Replay a failure on the same
+revision with `zig run src/dst.zig -- 147`, replacing 147 with the reported
+seed. The command prints the I/O step count, durable sequence and logical
+digest. The seed controls block contents, operation order, interruptions
+and which dirty sectors survive a crash.
 
-Separate simulator tests interrupt snapshot creation and deletion at every
-I/O step with sector reordering enabled. They also fail each sync and check
-that recovery preserves the committed catalog and removes orphan files.
+Between a compaction read and relocation, the driver can overwrite or
+discard the block, flush, change snapshots, pin or release a reader, run
+GC, abort or crash. The suite requires every action to occur. It checks
+that stale candidates append nothing and that successful relocations
+advance the sequence without changing the bytes. A pin counts as blocking
+GC only if releasing it makes a protected segment eligible.
 
-The compaction sweep interrupts every I/O step through GC, tears each
-write and fails each sync. It checks live and snapshot blocks against
-the reference model after reopening.
+After every recovery the driver compares each live and snapshot block
+and each logical digest with `Reference`. It compares full replay with the
+live map until GC removes a segment, then requires `HistoryCompacted`.
+The suite also checks lost replies, failed syncs, exhausted space and
+corruption of acknowledged manifests, checkpoints, snapshot files and
+relocated blocks.
 
-The Linux runner uses private directories under `/tmp`. It kills children
-after writes, segment sync, each manifest slot write and sync, and before
-the flush reply. The parent checks the signal with `waitpid`, reopens the
-volume and verifies another write survives a flush and reopen. It also
-checks lock release, an injected sync error and corruption of real files.
-`SIGKILL` leaves the kernel page cache intact. The simulator covers power
-loss, torn writes and sector reordering.
+The bounded suite runs seeds 0 through 15. Use
+`zig run src/dst.zig -- 7 --bounded` to replay one. These workloads keep
+old blocks pinned by a snapshot, cross both watermarks and crash after
+write refusal. Recovery must preserve the data and limit. Snapshot
+deletion, compaction and GC must free enough space for another durable
+write.
+
+Separate tests interrupt snapshot creation, deletion, compaction and GC
+at every I/O step. A geometry test uses the default 64 MiB volume.
+
+### Linux crash lab
+
+The runner uses private directories under `/tmp`. It kills children after
+data writes and syncs, after each manifest slot write and sync, and
+between flush and reply. Snapshot cases stop during partial and complete
+map writes, after file syncs, during publication and on either side of
+unlink. The parent checks which roots survived and verifies orphan cleanup.
+
+Other children die during compaction after a newer write wins, or at hard
+capacity refusal. The parent reopens the volume, checks the retained views
+and exercises reserve-funded maintenance. The runner also tests lock
+release, an injected sync error and corruption of real files.
+
+The parent reaps every child, checks that `SIGKILL` caused its death and
+removes each directory. A process kill leaves the kernel page cache intact.
+The simulator covers power loss, torn writes and sector reordering.
 
 ## Lab and segment lifecycle
 
