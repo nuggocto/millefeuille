@@ -23,3 +23,16 @@ jobs:
       - run: zig build test -Doptimize=safe
       - run: zig build
       - run: zig build -Doptimize=safe
+
+  nbd-interop:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y fio libnbd-bin
+      - run: zig build -Doptimize=safe
+      - run: ./tests/nbd_interop.sh ./zig-out/bin/millefeuille-node
