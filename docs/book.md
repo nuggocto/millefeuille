@@ -190,6 +190,35 @@ blocked I/O over real sockets. It also launches the CLI, waits for
 readiness, checks that both protocols see the same blocks and verifies
 all three shutdown paths. See [the NBD decision](decisions/0008-nbd-frontend.md).
 
+## Checking NBD interoperability
+
+Install `fio` with its NBD engine, `nbdinfo`, `nbdcopy`, Python 3 and
+GNU coreutils. On Ubuntu, the storage tools come from `fio` and
+`libnbd-bin`. Check that `fio --enghelp` lists `nbd`. Run the following
+as an ordinary user from the repository root.
+
+```sh
+zig build -Doptimize=safe
+./tests/nbd_interop.sh
+```
+
+The script accepts an optional path to the node executable. It creates a
+private 4 MiB export, checks the negotiated limits and compares SHA-256
+hashes across restarts. It runs sequential and random CRC32C verification,
+then verifies the random data again on reopen. A trim-only job gets an
+explicit libnbd flush before restart. The final read checks every trimmed
+block for zeroes and the remaining bytes for unexpected changes.
+The `nbd-interop` CI job runs the same script on Ubuntu.
+
+`zig build test` also runs binary and NBD writers concurrently on separate
+ranges and on the same four blocks. Binary replies give the sequence
+numbers of their mutations. The single NBD writer fills the gaps in
+request order, so the reference model can replay the actual ordering.
+Both clients check every block after each restart. The binary client
+also checks every snapshot. A separate test pauses a file sync with both
+clients' FUA writes admitted, starts shutdown and verifies both writes
+after recovery.
+
 ## Reference model and storage backends
 
 `Reference.init` takes an allocator and a block count. The model stores

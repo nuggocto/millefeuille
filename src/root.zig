@@ -25,6 +25,7 @@ test {
     _ = @import("dst.zig");
     _ = @import("node_test.zig");
     _ = @import("nbd_test.zig");
+    _ = @import("interop_test.zig");
     _ = @import("maintenance_test.zig");
     _ = Capacity;
     _ = Volume;

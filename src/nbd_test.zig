@@ -100,7 +100,7 @@ pub const Client = struct {
         try testing.expectEqual(0x002d, std.mem.readInt(u16, data[8..10], .big));
     }
 
-    fn request(self: *Client, command: u16, flags: u16, offset: u64, length: u32) !void {
+    pub fn request(self: *Client, command: u16, flags: u16, offset: u64, length: u32) !void {
         self.cookie += 1;
         var header: [28]u8 = undefined;
         std.mem.writeInt(u32, header[0..4], 0x25609513, .big);
@@ -112,7 +112,7 @@ pub const Client = struct {
         try Socket.sendAll(self.fd, &header, false);
     }
 
-    fn result(self: Client, expected: u32) !void {
+    pub fn result(self: Client, expected: u32) !void {
         var header: [16]u8 = undefined;
         try self.receive(&header);
         try testing.expectEqual(0x67446698, std.mem.readInt(u32, header[0..4], .big));
@@ -410,12 +410,12 @@ test "NBD distinguishes reserve refusal from failed sync and latched recovery" {
     }
 }
 
-const Gate = struct {
+pub const Gate = struct {
     posix: PosixStorage,
     entered: std.Io.Event = .unset,
     released: std.Io.Event = .unset,
 
-    fn observe(posix: *PosixStorage, _: Socket.File, event: PosixStorage.Event) error{InputOutput}!void {
+    pub fn observe(posix: *PosixStorage, _: Socket.File, event: PosixStorage.Event) error{InputOutput}!void {
         if (event != .before_sync) return;
         const self: *Gate = @fieldParentPtr("posix", posix);
         self.entered.set(testing.io);
