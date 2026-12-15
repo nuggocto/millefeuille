@@ -5,7 +5,7 @@ Updated whenever behavior, layout, setup, or operation changes.
 
 ## Status
 
-Millefeuille is a block engine with optional replication between lab volumes.
+Millefeuille supports replication and online migration between lab volumes.
 The synchronous Zig API supports writes, discards, durable flush, FUA,
 checkpoints, COW snapshots, incremental compaction, reader pins, GC and
 capacity limits. The same engine runs on Linux files and the seeded
@@ -121,6 +121,38 @@ not start replication.
 The retransmit window and resync attempts are bounded. See
 [replication and resync](decisions/0010-replication-and-resync.md)
 for recovery, snapshot cleanup and epoch changes.
+
+## Online migration
+
+Start with the ordered replication setup above. Choose a different
+nonzero node ID for the target. Serialize calls to the primary and
+authority. The coordinator moves the live image. Existing user snapshots
+stay on their original volume.
+
+1. Call `Migration.begin(&source, &target, &authority, target_owner)`.
+   Continue source writes between calls. `finishBaseline()` streams the
+   sealed image and applies the accumulated delta. Call `catchUp()` as
+   needed while more writes arrive.
+2. Call `prepareCutover()` with the link connected. It drains the final
+   writes and pauses admission. Close the client and call
+   `server.shutdown()` to join the follower worker.
+3. Call `commitCutover(allocator, mode, link)` to check the frontiers
+   and logical digests, transfer the lease and promote the target. For
+   a directly owned follower, `cutover(allocator, mode, link)` combines
+   preparation and commit. The mode and link configure the new primary.
+4. Use the returned `primary` and retire both old handles. Call
+   `deinit()` on each primary when done. The result's `cutover_seq`
+   belongs to the old source. The promoted primary uses its own log.
+   To reverse replication, reopen the former source as a follower and
+   sync it from the new primary under the new lease.
+
+Before takeover, `abort()` releases the temporary snapshot or resumes
+paused admissions. A digest mismatch leaves ownership unchanged. If
+takeover may have started, reopen the authority and check the owner
+before serving writes. If the destination owns the lease, reopen the
+target volume with the follower server stopped and call
+`Migration.completePromotion(allocator, volume, &authority, target_owner, mode, link)`.
+See [cutover recovery](decisions/0011-online-migration.md).
 
 ## Snapshots
 
@@ -357,6 +389,10 @@ takeover. It checks logical images against `Reference` and sweeps crashes
 and torn writes through follower flush and both resync transitions.
 `zig build test` also exercises disconnects and recovery on Unix sockets.
 
+Run `zig test src/migration_test.zig --test-filter migration_test.test`
+for the Unix socket migration and reverse replication test, 16 seeded
+workloads and crashes at each authority and target I/O during commit.
+
 ### Linux crash lab
 
 The runner uses private directories under `/tmp`. It kills children after
@@ -497,3 +533,5 @@ page. Further writes to that private page need no copy.
 [0009. Persist write epochs and assign owners in the lab](decisions/0009-write-epochs-and-authority.md)
 
 [0010. Replicate an ordered prefix and bound resync](decisions/0010-replication-and-resync.md)
+
+[0011. Verify the live image and fence the source before promotion](decisions/0011-online-migration.md)

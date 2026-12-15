@@ -1,3 +1,4 @@
+pub const Migration = @import("migration.zig");
 pub const ReplTransport = @import("repl_transport.zig");
 pub const Replication = @import("replication.zig");
 pub const Authority = @import("authority.zig");
@@ -21,6 +22,8 @@ pub const SimStorage = @import("storage_sim.zig");
 pub const Manifest = @import("manifest.zig");
 
 test {
+    _ = Migration;
+    _ = @import("migration_test.zig");
     _ = ReplTransport;
     _ = Replication;
     _ = Authority;

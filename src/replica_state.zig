@@ -93,3 +93,24 @@ pub fn store(self: State, volume: *Volume) !void {
     try storage.rename(staging, path);
     try Storage.requireSync(storage.fsyncDir());
 }
+
+pub fn promote(volume: *Volume, epoch: types.WriteEpoch) !void {
+    const storage = try volume.lab.lockedStorage();
+    const current = volume.writeEpoch();
+    if (epoch.value == 0 or current.value > epoch.value) return error.StaleEpoch;
+    if (current.value < epoch.value and current.value + 1 != epoch.value) return error.ResyncRequired;
+
+    if (try read(storage, volume.lab.geometry.volume_id)) |marker| {
+        if (marker.resync_in_progress or marker.epoch.value != epoch.value - 1) return error.ResyncRequired;
+    } else if (current.value != epoch.value) {
+        return error.ResyncRequired;
+    }
+
+    try volume.adoptEpoch(epoch);
+    errdefer volume.state = .recovery_required;
+    volume.lab.unlink(path) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    };
+    try Storage.requireSync(storage.fsyncDir());
+}
