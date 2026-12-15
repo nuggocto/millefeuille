@@ -369,6 +369,54 @@ restart passed integrity and row checks. Timings depend on the host.
 | DELETE + EXTRA | 20 | 4 | 0 | 80 | 4436 / 5148 / 6330 | 216.65 | 1588–1999 | 257 / 20 / 169 |
 | Exclusive WAL + FULL | 30 | 5 | 0 | 30 | 1075 / 2032 / 2216 | 819.29 | 1744–1961 | 111 / 30 / 71 |
 
+### Cold-start scaling, simulated R2 RTT, and container comparison
+
+Varying `--blocks` on the local mock (exclusive WAL, 40 inserts, 5 wipes,
+seed 1, `compact_after=8`) shows full-image BLAKE3 hashing scaling with
+volume size while cold-start GET count stays bounded (`4–10` GETs):
+
+| Volume size | Blocks | Lost | Commit p50 / p95 (µs) | TPS | Cold start (µs) | Cold GETs | PUT / GET / DELETE |
+| --- | ---: | ---: | --- | ---: | --- | --- | --- |
+| 1 MiB | 256 | 0 | 487 / 1321 | 1702.81 | 858–1461 | 4–10 | 141 / 36 / 91 |
+| 4 MiB | 1024 | 0 | 1050 / 2082 | 830.46 | 1871–2012 | 4–10 | 141 / 36 / 91 |
+| 16 MiB | 4096 | 0 | 4057 / 7654 | 216.06 | 5239–5733 | 4–10 | 141 / 36 / 91 |
+
+Adding `--delay-ms 25` to model a 25 ms per-request R2 round trip on a
+4 MiB volume highlights the cost of SQLite's four sequential syncs in
+DELETE mode versus one sync in exclusive WAL:
+
+| Mode (25 ms mock RTT) | Rows | Wipes | Lost | Commit batches | Commit p50 / p95 (ms) | TPS | Cold start (ms) | PUT / GET / DELETE |
+| --- | ---: | ---: | ---: | ---: | --- | ---: | --- | --- |
+| DELETE + EXTRA | 10 | 2 | 0 | 40 | 335.5 / 541.6 | 2.36 | 108.2–214.4 | 135 / 10 / 89 |
+| Exclusive WAL + FULL | 20 | 3 | 0 | 20 | 80.2 / 284.8 | 9.12 | 134.2–260.6 | 79 / 21 / 51 |
+
+Repeating the drill inside ephemeral Docker containers (`archlinux:base`,
+`--rm`, no persistent data mount) over a precondition-enforcing HTTP SigV4
+S3 endpoint, and running default Litestream v0.5.20 (`sync-interval: 1s`,
+asynchronous by design) inside ephemeral containers across the exact same
+`seed=1` wipe points (`9, 10, 20, 37, 40`) with `docker rm -f` hard kills
+and fresh-container `litestream restore`:
+
+| Engine (ephemeral container) | Schedule | Acknowledged | Recovered | Lost | Integrity | Commit p50 (ms) | TPS |
+| --- | --- | ---: | ---: | ---: | --- | ---: | ---: |
+| Millefeuille (`DELETE + EXTRA`, HTTP S3) | 20 ops, 4 wipes | 20 | 20 | **0** | ok | 29.00 | 33.74 |
+| Millefeuille (`WAL + FULL`, HTTP S3) | 40 ops, 5 wipes | 40 | 40 | **0** | ok | 7.22 | 114.35 |
+| Default Litestream v0.5.20 (async `1s`, burst) | 40 ops, 5 wipes | 40 | 4 | **36** | ok | local disk | — |
+| Default Litestream v0.5.20 (async `1s`, 200 ms pace) | 40 ops, 5 wipes | 40 | 29 | **11** | ok | local disk | — |
+
+### Target container limits (Cloudflare Containers)
+
+Documented Cloudflare Containers limits relevant to sizing remote volumes:
+
+- **Instance tiers:** `lite` (1/16 vCPU, 256 MiB RAM, 2 GB disk) through
+  `standard-4` (4 vCPU, 12 GiB RAM, 20 GB disk); custom caps are 4 vCPU,
+  12 GiB RAM, and 20 GB disk (minimum 3 GiB RAM per vCPU, maximum 2 GB
+  disk per 1 GiB RAM). Swap is disabled; OOM restarts the instance.
+- **Ephemeral disk:** local disk contents are discarded when an instance
+  sleeps or stops, and restarts begin from a fresh image filesystem.
+- **R2 access:** containers reach R2 over standard S3-compatible HTTPS APIs
+  (with zero egress fees) rather than requiring `/dev/fuse` privileges.
+
 For a provider measurement, use a dedicated test bucket and credentials
 that allow GET, PUT and DELETE. Set `R2_ACCESS_KEY_ID` and
 `R2_SECRET_ACCESS_KEY`, optionally `R2_SESSION_TOKEN` and `R2_REGION`.
