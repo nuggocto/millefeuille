@@ -51,6 +51,18 @@ pub fn build(b: *std.Build) void {
     };
     b.installArtifact(b.addExecutable(wipe_options));
 
+    const bench_options: std.Build.ExecutableOptions = .{
+        .name = "millefeuille-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/cmd/bench.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "millefeuille", .module = module }},
+        }),
+    };
+    b.installArtifact(b.addExecutable(bench_options));
+    const bench_tests = b.addTest(.{ .root_module = bench_options.root_module });
+
     const node_options: std.Build.ExecutableOptions = .{
         .name = "millefeuille-node",
         .root_module = b.createModule(.{
@@ -147,6 +159,8 @@ pub fn build(b: *std.Build) void {
 
     check.dependOn(&b.addTest(.{ .root_module = sqlite }).step);
     check.dependOn(&b.addExecutable(wipe_options).step);
+    check.dependOn(&b.addExecutable(bench_options).step);
+    check.dependOn(&bench_tests.step);
 
     const wipe_tests = b.addTest(.{ .root_module = wipe_options.root_module });
     check.dependOn(&wipe_tests.step);
@@ -171,6 +185,7 @@ pub fn build(b: *std.Build) void {
 
     const test_step = b.step("test", "Run unit, simulation, node, TUI and Linux process crash tests");
     test_step.dependOn(sqlite_step);
+    test_step.dependOn(&b.addRunArtifact(bench_tests).step);
     test_step.dependOn(&b.addRunArtifact(tests).step);
     test_step.dependOn(&b.addRunArtifact(tui_tests).step);
     test_step.dependOn(&b.addRunArtifact(interop_tests).step);

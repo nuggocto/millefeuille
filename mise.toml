@@ -108,3 +108,8 @@ run = 'rm -rf .zig-cache zig-out "$MILLEFEUILLE_LAB"'
 description = "Wipe and recover a SQLite database on the mock or S3 store"
 depends = ["build:safe"]
 run = "./zig-out/bin/millefeuille-wipe-drill"
+
+[tasks.bench]
+description = "Benchmark the local engine and remote group commit"
+depends = ["build:safe"]
+run = "./zig-out/bin/millefeuille-bench"

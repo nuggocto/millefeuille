@@ -357,6 +357,79 @@ discards local state without starting remote cleanup.
 See [the remote head protocol](decisions/0015-remote-durable-flush-and-head-protocol.md)
 for record layouts, publication order and failure handling.
 
+## Qualification benchmarks
+
+`mise run bench` builds in safety-checked optimized mode and runs both
+suites. The default remote store runs in memory. Use `--json` to send
+one report to stdout with a `local` object and a `remote` array, one
+entry per worker count. An omitted suite gives `null` or an empty array.
+
+```sh
+mise run bench
+mise run bench -- --suite local --dir /tmp --ops 2000
+./zig-out/bin/millefeuille-bench --suite remote --delay-ms 25 \
+    --workers 1,4,8,16 --remote-ops 64 --json > remote.json
+```
+
+### Local storage
+
+Choose an existing parent directory on the filesystem you want to measure.
+Check the mount first. On machines where `/tmp` uses tmpfs, the default run
+measures memory-backed storage. The benchmark creates a private directory
+named `millefeuille-bench-<24 hex digits>` under that parent. It checks
+`bench-scratch.mf` against the generated name before removing its volumes
+and directory, including on errors.
+
+Each volume has 16,384 blocks of 4 KiB and 1 MiB segments. The default
+`--ops 2000` sets the sequential write and read counts, random reads and
+snapshot reads. Sequential write throughput includes the final flush.
+Random FUA writes stop at 256 operations. Reads may hit the OS page cache.
+Latency fields give nearest-rank percentiles and the maximum in microseconds.
+
+The amplification run writes at least 1,024 blocks across 256 addresses,
+then compacts partially live segments and collects garbage. Space
+amplification divides file sizes by live logical bytes. Write amplification
+divides the file bytes present just before collection, including metadata
+and relocated records, by all logical bytes written in this run. This
+measures the engine's on-disk footprint and excludes device-level writes
+and repeated updates to the same metadata slots.
+
+The snapshot run times the first write to each of 16 shared map pages,
+checks the old data on snapshot reads and reports the net bytes freed by
+deletion and collection. Recovery times cover `Volume.open` after a
+checkpoint and again after at least 512 flushed writes across multiple
+segments without another checkpoint. Both opens must reproduce the
+pre-close logical digest. Digest checks run outside the timers.
+
+### Remote group commit
+
+Each level starts a fresh 1,024-block volume with background compaction
+after 32 deltas. The defaults split 64 flushes across 1, 4, 8 and 16
+workers per run. Each worker gets at least one flush and writes to its
+own blocks. The mock adds 10 ms per request. Use `--delay-ms 0` to
+disable the delay.
+
+Wall time covers concurrent writes and flushes. Latency samples time
+only `flush()`. The batch ratio counts flushes per published batch.
+Request counts and uploaded bytes include background compaction during
+the workload. They exclude creation, takeover and final cleanup. After
+the workers finish, a new owner takes over and checks the last value
+of every written block.
+
+For live S3, set `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`, plus
+`R2_SESSION_TOKEN` and `R2_REGION` if needed. The region defaults to `auto`.
+Grant GET, conditional PUT and DELETE on the chosen prefix.
+
+```sh
+mise run bench -- --suite remote --s3-endpoint "$ENDPOINT" \
+    --bucket "$BUCKET" --prefix lab/bench --timeout-ms 30000
+```
+
+Each worker count uses a fresh random subprefix. The benchmark tracks
+keys before issuing PUTs so it can also delete objects after lost replies.
+It attempts every remaining deletion on success or error and reports
+failed cleanup on stderr with the affected prefix.
+
 ## SQLite and the wiped-disk drill
 
 Run the drill with synthetic data on the in-memory conditional store.
