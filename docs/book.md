@@ -7,7 +7,8 @@ Updated whenever behavior, layout, setup, or operation changes.
 
 Millefeuille supports replication, online migration and verified backups.
 The separate `Remote` block API can recover a flushed volume from object
-storage after losing all local state.
+storage after losing all local state. The SQLite VFS stores the database
+and its journal or WAL on that volume.
 The synchronous Zig API supports writes, discards, durable flush, FUA,
 checkpoints, COW snapshots, incremental compaction, reader pins, GC and
 capacity limits. The same engine runs on Linux files and the seeded
@@ -19,6 +20,8 @@ The specification lives in `PROJECT.md` and repository rules live in
 ## Toolchain and checks
 
 - **Compiler:** Zig `0.17.1` on Linux `x86_64`
+- Install the SQLite headers and library for the full build and tests
+  with `sudo apt-get install libsqlite3-dev` on Debian or Ubuntu.
 - **Format check:** `zig fmt --check .` (or `mise run fmt:check`)
 - **Type check:** `zig build check` (or `mise run check`)
 - **Tests:** `zig build test` and `zig build test -Doptimize=safe` (or `mise run test`, `mise run test:safe`)
@@ -321,6 +324,87 @@ alone. Abandon always skips remote I/O and discards local state.
 
 See [the remote head protocol](decisions/0015-remote-durable-flush-and-head-protocol.md)
 for record layouts, publication order and failure handling.
+
+## SQLite and the wiped-disk drill
+
+Run the drill with synthetic data on the in-memory conditional store.
+The default run uses exclusive WAL, 40 inserts, five wipes, seed 1 and
+1024 blocks (4 MiB). Each insert commits separately. The default compaction
+threshold is eight deltas.
+
+```sh
+mise run wipe:drill
+zig build -Doptimize=safe
+./zig-out/bin/millefeuille-wipe-drill --mode delete --ops 20 --wipes 4
+./zig-out/bin/millefeuille-wipe-drill --mode wal --ops 30 --wipes 5
+```
+
+Set `--seed` to replay the same values and wipe points with the same
+operation and wipe counts. Set `--wipes` between zero and `--ops`.
+The last wipe follows the final insert. With zero wipes, the drill
+checks only the open database. Use `--blocks` and `--compact-after` to
+vary image size and recovery depth. The mock accepts `--delay-ms` to add
+latency to each store operation during the workload.
+
+The writer holds the volume in RAM. Each wipe disables writes during
+SQLite close, abandons that RAM image and checks the contents of
+`wipe-scratch.mf` before removing the marker and its empty private
+`/tmp/millefeuille-wipe-<24 hex digits>` directory. Only the store and
+the expected rows survive in the process. A new writer takes over,
+reopens SQLite, runs `PRAGMA integrity_check` and compares each ID and
+value. Any discrepancy fails the drill.
+
+Each `cold_us` covers takeover through SQLite open and configuration.
+Verification runs afterward. Commit latency and TPS cover the timed
+autocommit inserts, excluding setup, wipes and verification. The request
+counts include setup, recovery and cleanup. Byte totals count object
+bodies. The mock measures local execution and any requested delay.
+
+On Linux x86_64 with Zig 0.17.1 in safe mode and SQLite 3.55.0, the two
+commands above gave these results with seed 1 and no mock delay. Each
+restart passed integrity and row checks. Timings depend on the host.
+
+| Mode | Rows | Wipes | Lost | Commit batches | Commit p50 / p95 / max (µs) | TPS | Cold start (µs) | PUT / GET / DELETE |
+| --- | ---: | ---: | ---: | ---: | --- | ---: | --- | --- |
+| DELETE + EXTRA | 20 | 4 | 0 | 80 | 4436 / 5148 / 6330 | 216.65 | 1588–1999 | 257 / 20 / 169 |
+| Exclusive WAL + FULL | 30 | 5 | 0 | 30 | 1075 / 2032 / 2216 | 819.29 | 1744–1961 | 111 / 30 / 71 |
+
+For a provider measurement, use a dedicated test bucket and credentials
+that allow GET, PUT and DELETE. Set `R2_ACCESS_KEY_ID` and
+`R2_SECRET_ACCESS_KEY`, optionally `R2_SESSION_TOKEN` and `R2_REGION`.
+
+```sh
+./zig-out/bin/millefeuille-wipe-drill --mode wal --ops 30 --wipes 5 \
+  --s3-endpoint "https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com" \
+  --bucket "$R2_BUCKET" --prefix lab/wipes --timeout-ms 10000
+```
+
+The drill prints a unique subprefix, records keys before PUT and tries
+to delete outstanding objects even when a request fails. Cleanup errors
+fail the run. Check the printed prefix if cleanup fails or the process
+is interrupted. Use `--keep-objects` to skip final cleanup. Normal remote
+compaction still removes obsolete objects.
+
+### Using the VFS
+
+Import the `sqlite` module separately from `millefeuille`. Register a
+stable `var vfs: sqlite = undefined` with
+`try vfs.register(remote, "my-vfs")`. Keep the registration name and VFS
+alive at stable addresses. Give the VFS exclusive use of the remote
+volume. Call `try vfs.open("db", .wal_exclusive)` for exclusive WAL with
+FULL sync or use `.delete_extra` for a rollback journal with EXTRA sync.
+Use one connection and one caller at a time. Leave room for SQLite's
+journal suffixes within the 255-byte filename limit.
+
+Finalize statements before closing. For a clean shutdown call
+`sqlite.close(db)`, `vfs.unregister()` and `try remote.close()` in order.
+After a failed publication, call `vfs.abandon(db)` instead. It consumes
+the connection, registration and remote handle. Recover through takeover
+after the old writer has stopped. A failed COMMIT can have an uncertain
+outcome. Check recovered application state before retrying.
+
+Run `zig build test-sqlite` for the focused recovery and drill tests.
+See [the SQLite file format and commit boundaries](decisions/0016-sqlite-vfs-and-wiped-disk-drill.md).
 
 ## Snapshots
 
@@ -774,3 +858,5 @@ page. Further writes to that private page need no copy.
 [0014. Observe the node from a separate terminal client](decisions/0014-readonly-tui.md)
 
 [0015. Publish remote flushes through one conditional head](decisions/0015-remote-durable-flush-and-head-protocol.md)
+
+[0016. Publish SQLite files and their directory together](decisions/0016-sqlite-vfs-and-wiped-disk-drill.md)

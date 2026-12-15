@@ -21,6 +21,36 @@ pub fn build(b: *std.Build) void {
         .root_module = module,
     }));
 
+    const bindings = b.addTranslateC(.{
+        .root_source_file = b.path("src/sqlite/sqlite.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    bindings.linkSystemLibrary("sqlite3", .{});
+
+    const sqlite = b.addModule("sqlite", .{
+        .root_source_file = b.path("src/sqlite/vfs.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "millefeuille", .module = module },
+            .{ .name = "sqlite3", .module = bindings.createModule() },
+        },
+    });
+    const wipe_options: std.Build.ExecutableOptions = .{
+        .name = "millefeuille-wipe-drill",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/cmd/wipe_drill.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "millefeuille", .module = module },
+                .{ .name = "sqlite", .module = sqlite },
+            },
+        }),
+    };
+    b.installArtifact(b.addExecutable(wipe_options));
+
     const node_options: std.Build.ExecutableOptions = .{
         .name = "millefeuille-node",
         .root_module = b.createModule(.{
@@ -115,6 +145,19 @@ pub fn build(b: *std.Build) void {
     check.dependOn(&b.addTest(.{ .root_module = interop_options.root_module }).step);
     check.dependOn(&b.addExecutable(crash_options).step);
 
+    check.dependOn(&b.addTest(.{ .root_module = sqlite }).step);
+    check.dependOn(&b.addExecutable(wipe_options).step);
+
+    const wipe_tests = b.addTest(.{ .root_module = wipe_options.root_module });
+    check.dependOn(&wipe_tests.step);
+    const wipe_run = b.addRunArtifact(wipe_tests);
+
+    const sqlite_tests = b.addTest(.{ .root_module = sqlite });
+    const sqlite_run = b.addRunArtifact(sqlite_tests);
+    const sqlite_step = b.step("test-sqlite", "Run SQLite recovery and drill tests");
+    sqlite_step.dependOn(&sqlite_run.step);
+    sqlite_step.dependOn(&wipe_run.step);
+
     const tests = b.addTest(.{ .root_module = module });
     const tui_tests = b.addTest(.{ .root_module = tui_options.root_module });
     const interop_tests = b.addTest(.{ .root_module = interop_options.root_module });
@@ -127,6 +170,7 @@ pub fn build(b: *std.Build) void {
     smoke.has_side_effects = true;
 
     const test_step = b.step("test", "Run unit, simulation, node, TUI and Linux process crash tests");
+    test_step.dependOn(sqlite_step);
     test_step.dependOn(&b.addRunArtifact(tests).step);
     test_step.dependOn(&b.addRunArtifact(tui_tests).step);
     test_step.dependOn(&b.addRunArtifact(interop_tests).step);
