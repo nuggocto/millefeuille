@@ -63,6 +63,11 @@ worker: ?std.Io.Future(void) = null,
 compacting: bool = false,
 compaction_error: ?anyerror = null,
 ready_base: ?ReadyBase = null,
+cleaner: ?std.Io.Future(void) = null,
+clean_queue: std.ArrayList(Format.Key) = .empty,
+clean_head: usize = 0,
+deleting: bool = false,
+cleaner_stopping: bool = false,
 stopping: bool = false,
 abandoning: bool = false,
 status: Status = .active,
@@ -269,19 +274,98 @@ fn joinWorker(self: *Remote) void {
     self.worker = null;
 }
 
+fn joinCleaner(self: *Remote) void {
+    if (self.cleaner) |*cleaner| cleaner.await(self.store.io);
+    self.cleaner = null;
+}
+
 fn stopWorker(self: *Remote, abandoning: bool) void {
     const io = self.store.io;
     self.mutex.lockUncancelable(io);
     self.stopping = true;
-    self.abandoning = abandoning;
+    if (abandoning) self.abandoning = true;
     self.changed.broadcast(io);
     self.mutex.unlock(io);
 
     self.joinWorker();
 }
 
+fn stopCleaner(self: *Remote, abandoning: bool) void {
+    const io = self.store.io;
+    self.mutex.lockUncancelable(io);
+    self.cleaner_stopping = true;
+    if (abandoning) self.abandoning = true;
+    self.changed.broadcast(io);
+    self.mutex.unlock(io);
+
+    self.joinCleaner();
+}
+
+pub fn waitForCleanup(self: *Remote) void {
+    const io = self.store.io;
+    self.mutex.lockUncancelable(io);
+    defer self.mutex.unlock(io);
+
+    while (self.clean_head < self.clean_queue.items.len or self.deleting) {
+        if (self.abandoning or self.cleaner == null) break;
+        self.changed.waitUncancelable(io, &self.mutex);
+    }
+}
+
+fn cleanLoop(self: *Remote) void {
+    const io = self.store.io;
+    self.mutex.lockUncancelable(io);
+    defer self.mutex.unlock(io);
+
+    while (true) {
+        while (self.clean_head == self.clean_queue.items.len) {
+            if (self.cleaner_stopping or self.abandoning) return;
+            self.changed.waitUncancelable(io, &self.mutex);
+        }
+        if (self.abandoning) return;
+
+        const key = self.clean_queue.items[self.clean_head];
+        self.clean_head += 1;
+        if (self.clean_head == self.clean_queue.items.len) {
+            self.clean_queue.clearRetainingCapacity();
+            self.clean_head = 0;
+        }
+        self.deleting = true;
+        self.mutex.unlock(io);
+
+        self.store.delete(key.slice()) catch {};
+
+        self.mutex.lockUncancelable(io);
+        self.deleting = false;
+        if (self.clean_head == self.clean_queue.items.len) self.changed.broadcast(io);
+    }
+}
+
+fn enqueueDeletes(self: *Remote, prior: *const Format.Commit, replaced: ?ReadyBase) void {
+    const io = self.store.io;
+    self.mutex.lockUncancelable(io);
+    defer self.mutex.unlock(io);
+
+    if (self.abandoning or self.cleaner_stopping) return;
+
+    self.clean_queue.append(self.allocator, self.head.commit_key) catch {};
+    if (replaced) |info| {
+        if (info.superseded_base) |base| self.clean_queue.append(self.allocator, base.key) catch {};
+        for (prior.deltas[0..info.superseded_deltas]) |delta|
+            self.clean_queue.append(self.allocator, delta.object.key) catch {};
+    }
+
+    if (self.clean_head == self.clean_queue.items.len) return;
+
+    if (self.cleaner == null) {
+        self.cleaner = self.store.io.concurrent(cleanLoop, .{self}) catch null;
+    }
+    self.changed.broadcast(io);
+}
+
 pub fn abandon(self: *Remote) void {
     self.stopWorker(true);
+    self.stopCleaner(true);
     self.destroy();
 }
 
@@ -289,12 +373,14 @@ fn destroy(self: *Remote) void {
     self.allocator.free(self.head_etag);
     self.tree.deinit();
     self.pending.deinit(self.allocator);
+    self.clean_queue.deinit(self.allocator);
     if (self.commit) |*commit| commit.deinit(self.allocator);
     self.allocator.destroy(self);
 }
 
 pub fn close(self: *Remote) !void {
     defer self.destroy();
+    defer self.stopCleaner(true);
     defer if (self.ready_base) |base| self.store.delete(base.base_ref.key.slice()) catch {};
 
     {
@@ -304,6 +390,7 @@ pub fn close(self: *Remote) !void {
     }
 
     if (self.ready_base != null) _ = try self.flushBatch(true);
+    self.stopCleaner(false);
 
     var vacant = self.head;
     vacant.state = .vacant;
@@ -567,12 +654,16 @@ fn publish(self: *Remote, batch: *Batch) ![]u8 {
     };
 
     const etag = try self.replaceHead(&batch.head, staged);
-    if (self.commit) |prior| {
-        self.store.delete(self.head.commit_key.slice()) catch {};
-        if (batch.replaced) |replaced| {
-            if (replaced.superseded_base) |base| self.store.delete(base.key.slice()) catch {};
-            for (prior.deltas[0..replaced.superseded_deltas]) |delta|
-                self.store.delete(delta.object.key.slice()) catch {};
+    if (self.commit) |*prior| {
+        if (self.config.async_compaction) {
+            self.enqueueDeletes(prior, batch.replaced);
+        } else {
+            self.store.delete(self.head.commit_key.slice()) catch {};
+            if (batch.replaced) |replaced| {
+                if (replaced.superseded_base) |base| self.store.delete(base.key.slice()) catch {};
+                for (prior.deltas[0..replaced.superseded_deltas]) |delta|
+                    self.store.delete(delta.object.key.slice()) catch {};
+            }
         }
     }
     return etag;

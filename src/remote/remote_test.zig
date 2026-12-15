@@ -8,6 +8,7 @@ const Mock = RemoteStore.MockRemoteStore;
 const Format = @import("format.zig");
 const BlockTree = @import("block_tree.zig");
 const Reference = @import("../engine/reference.zig");
+const R2 = @import("../backup/r2.zig");
 
 const config = Remote.Config{ .volume_id = 19, .block_count = 16, .owner_id = 17 };
 const a: Remote.Block = @splat('A');
@@ -482,7 +483,6 @@ test "remote lost reply with failed readback leaves the volume closed to new wri
 }
 
 test "remote loopback S3 publishes and recovers with signed conditional headers" {
-    const R2 = @import("../backup/r2.zig");
     const Server = @import("../backup/r2_test.zig").Mock;
     var memory = std.heap.ArenaAllocator.init(allocator);
     defer memory.deinit();
@@ -795,6 +795,7 @@ test "background compaction preserves later deltas and reclaims only after publi
         try testing.expectEqual(1, volume.stats.compactions);
         try testing.expectEqual(3, volume.commit.?.baseSeq());
         try testing.expectEqual(2, volume.commit.?.deltas.len);
+        volume.waitForCleanup();
         try testing.expectEqual(5, mock.count());
 
         _ = try volume.discard(1);
@@ -806,6 +807,7 @@ test "background compaction preserves later deltas and reclaims only after publi
         try testing.expectEqual(2, volume.stats.compactions);
         try testing.expectEqual(6, volume.commit.?.baseSeq());
         try testing.expectEqual(1, volume.commit.?.deltas.len);
+        volume.waitForCleanup();
         try testing.expectEqual(4, mock.count());
     }
 
@@ -829,6 +831,7 @@ test "close publishes a waiting base at the durable sequence and abandon leaves 
         try writeBatch(volume, 1, &a);
         try writeBatch(volume, 2, &b);
         try waitForBase(volume);
+        volume.waitForCleanup();
 
         const before = mock.stats();
         if (abandon) {
@@ -979,4 +982,57 @@ test "takeover before a ready base is published leaves the winning delta chain i
     defer fresh.abandon();
     try expectBlock(fresh, 0, &a);
     try expectBlock(fresh, 1, &b);
+}
+
+test "flush returns without waiting for superseded-object deletes while close drains them" {
+    const BlockingDeleteStore = struct {
+        inner: RemoteStore,
+        gate: Gate = .{},
+
+        fn store(self: *@This()) RemoteStore {
+            return .{
+                .context = self,
+                .io = self.inner.io,
+                .vtable = &.{ .putConditional = put, .getWithEtag = get, .delete = remove },
+            };
+        }
+
+        fn put(ctx: *anyopaque, alloc: std.mem.Allocator, key: []const u8, data: []const u8, condition: R2.Condition) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.inner.putConditional(alloc, key, data, condition);
+        }
+
+        fn get(ctx: *anyopaque, alloc: std.mem.Allocator, key: []const u8) !RemoteStore.Object {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.inner.getWithEtag(alloc, key);
+        }
+
+        fn remove(ctx: *anyopaque, key: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.gate.entered.set(self.inner.io);
+            try self.gate.release.waitTimeout(self.inner.io, Gate.timeout);
+            return self.inner.delete(key);
+        }
+    };
+
+    var mock = Mock.init(allocator, io);
+    defer mock.deinit();
+    var wrapper = BlockingDeleteStore{ .inner = mock.store() };
+    defer wrapper.gate.release.set(io);
+
+    var options = config;
+    options.compact_after_deltas = 2;
+    const volume = try Remote.create(allocator, wrapper.store(), options);
+    errdefer volume.abandon();
+
+    try writeBatch(volume, 0, &a);
+    try writeBatch(volume, 1, &b);
+    try wrapper.gate.entered.waitTimeout(io, Gate.timeout);
+    try writeBatch(volume, 2, &a);
+    try testing.expectEqual(3, volume.durable_seq);
+    try testing.expectEqual(0, mock.stats().deletes);
+
+    wrapper.gate.release.set(io);
+    try volume.close();
+    try testing.expect(mock.stats().deletes >= 2);
 }
