@@ -258,7 +258,7 @@ fn compact(self: *Remote, snapshot: Format.Commit, head: Format.Head) void {
             self.mutex.lockUncancelable(io);
         }
     } else |err| {
-        self.compaction_error = err;
+        if (err != error.Canceled) self.compaction_error = err;
     }
     self.compacting = false;
     self.changed.broadcast(io);
