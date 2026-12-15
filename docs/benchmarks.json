@@ -73,6 +73,27 @@
         "snapshot_cow_p50_us": 36.94,
         "recovery_clean_ms": 27.7,
         "recovery_dirty_ms": 164.07
+      },
+      {
+        "tier": "endurance_100k",
+        "ops": 100000,
+        "seq_write_iops": 30041.2,
+        "seq_write_mib_s": 117.3,
+        "seq_flush_ms": 8.98,
+        "seq_read_iops": 574742.7,
+        "rand_read_iops": 607765.2,
+        "rand_read_p50_us": 1.61,
+        "rand_fua_iops": 143.9,
+        "rand_fua_p50_ms": 6.83,
+        "rand_fua_p99_ms": 8.73,
+        "write_amp": 1.01,
+        "space_amp_before": 394.12,
+        "space_amp_after": 1.03,
+        "compaction_gc_ms": 52.16,
+        "snapshot_create_ms": 8.18,
+        "snapshot_cow_p50_us": 24.42,
+        "recovery_clean_ms": 27.31,
+        "recovery_dirty_ms": 568.73
       }
     ],
     "tmpfs": [
@@ -126,6 +147,18 @@
       }
     ]
   },
+  "deterministic_fault_campaign": {
+    "seeds": 5000,
+    "flushes": 63560,
+    "dropped_after_commit": 7955,
+    "dropped_before_commit": 8036,
+    "get_errors": 7961,
+    "stale_etag_races": 8082,
+    "crash_takeovers": 29522,
+    "corruptions": 0,
+    "lost_acks": 0,
+    "wall_ms": 7567
+  },
   "live_r2_probe_ms": {
     "put_if_absent": 550.6,
     "put_if_absent_conflict_412": 104.3,
@@ -134,10 +167,22 @@
     "put_if_match_cas": 310.2,
     "delete_and_404": 98.0
   },
+  "live_r2_zombie_fencing": {
+    "rounds": 5,
+    "verified_rows": 25,
+    "zombie_attempts": 5,
+    "zombie_rejected": 5,
+    "integrity": "ok",
+    "wall_s": 49.75,
+    "puts": 145,
+    "gets": 173,
+    "deletes": 94
+  },
   "live_r2_sqlite_tiers": [
     {
       "tier": "baseline_delete",
       "mode": "delete_extra",
+      "volume_mib": 64,
       "ops": 10,
       "wipes": 2,
       "payload_bytes": 0,
@@ -151,6 +196,7 @@
       "commit_max_ms": 3678.7,
       "tps": 0.47,
       "live_blocks": 4,
+      "live_mib": 0.02,
       "resident_blocks": 4,
       "cache_evictions": 0,
       "compactions": 2,
@@ -163,6 +209,7 @@
     {
       "tier": "small",
       "mode": "wal_exclusive_full",
+      "volume_mib": 64,
       "ops": 50,
       "wipes": 5,
       "payload_bytes": 0,
@@ -176,6 +223,7 @@
       "commit_max_ms": 3247.0,
       "tps": 1.67,
       "live_blocks": 102,
+      "live_mib": 0.4,
       "resident_blocks": 102,
       "cache_evictions": 0,
       "compactions": 2,
@@ -188,6 +236,7 @@
     {
       "tier": "medium",
       "mode": "wal_exclusive_full",
+      "volume_mib": 64,
       "ops": 200,
       "wipes": 10,
       "payload_bytes": 4096,
@@ -201,6 +250,7 @@
       "commit_max_ms": 4252.4,
       "tps": 1.65,
       "live_blocks": 1235,
+      "live_mib": 4.82,
       "resident_blocks": 1024,
       "cache_hits": 13439,
       "cache_misses": 17,
@@ -215,6 +265,7 @@
     {
       "tier": "huge",
       "mode": "wal_exclusive_full",
+      "volume_mib": 64,
       "ops": 500,
       "wipes": 15,
       "payload_bytes": 8192,
@@ -228,6 +279,7 @@
       "commit_max_ms": 7867.6,
       "tps": 1.59,
       "live_blocks": 2060,
+      "live_mib": 8.05,
       "resident_blocks": 1024,
       "cache_hits": 28855,
       "cache_misses": 4120,
@@ -238,57 +290,134 @@
       "puts": 1575,
       "gets": 1073,
       "deletes": 1045
+    },
+    {
+      "tier": "giga",
+      "mode": "wal_exclusive_full",
+      "volume_mib": 128,
+      "ops": 1500,
+      "wipes": 20,
+      "payload_bytes": 16384,
+      "cache_bytes": 4194304,
+      "acknowledged": 1500,
+      "lost": 0,
+      "commit_batches": 1540,
+      "commit_p50_ms": 792.7,
+      "commit_p95_ms": 1455.0,
+      "commit_p99_ms": 10386.6,
+      "commit_max_ms": 38626.4,
+      "tps": 0.98,
+      "live_blocks": 7119,
+      "live_mib": 27.81,
+      "resident_blocks": 1024,
+      "cache_hits": 83579,
+      "cache_misses": 145437,
+      "cache_evictions": 229514,
+      "compactions": 28,
+      "cold_p50_s": 15.1,
+      "cold_max_s": 23.93,
+      "puts": 4690,
+      "gets": 3021,
+      "deletes": 3124,
+      "uploaded_mib": 672.91,
+      "downloaded_mib": 1246.93
     }
   ],
   "group_commit_scaling": {
     "mock_25ms": [
-      { "workers": 1, "flushes": 128, "wall_s": 12.16, "flushes_per_s": 10.53, "p50_ms": 75.9, "p99_ms": 906.2, "batches": 128, "batch_ratio": 1.0, "puts_per_flush": 3.0234, "uploaded_kib": 1654.3 },
-      { "workers": 4, "flushes": 128, "wall_s": 5.34, "flushes_per_s": 23.97, "p50_ms": 150.2, "p99_ms": 956.0, "batches": 60, "batch_ratio": 2.13, "puts_per_flush": 1.4141, "uploaded_kib": 985.5 },
-      { "workers": 8, "flushes": 128, "wall_s": 2.41, "flushes_per_s": 53.09, "p50_ms": 151.6, "p99_ms": 153.4, "batches": 32, "batch_ratio": 4.0, "puts_per_flush": 0.75, "uploaded_kib": 576.3 },
-      { "workers": 16, "flushes": 128, "wall_s": 1.2, "flushes_per_s": 106.61, "p50_ms": 152.2, "p99_ms": 155.2, "batches": 16, "batch_ratio": 8.0, "puts_per_flush": 0.375, "uploaded_kib": 532.5 },
-      { "workers": 32, "flushes": 128, "wall_s": 0.59, "flushes_per_s": 216.64, "p50_ms": 151.7, "p99_ms": 155.8, "batches": 8, "batch_ratio": 16.0, "puts_per_flush": 0.1875, "uploaded_kib": 520.1 }
+      { "workers": 1, "flushes": 128, "wall_s": 12.16, "flushes_per_s": 10.53, "p50_ms": 75.9, "p99_ms": 906.2, "batches": 128, "batch_ratio": 1.0, "puts_per_flush": 3.0234, "cost_per_100k_usd": 1.36, "uploaded_mib": 1.62 },
+      { "workers": 4, "flushes": 128, "wall_s": 5.34, "flushes_per_s": 23.97, "p50_ms": 150.2, "p99_ms": 956.0, "batches": 60, "batch_ratio": 2.13, "puts_per_flush": 1.4141, "cost_per_100k_usd": 0.64, "uploaded_mib": 0.96 },
+      { "workers": 8, "flushes": 128, "wall_s": 2.41, "flushes_per_s": 53.09, "p50_ms": 151.6, "p99_ms": 153.4, "batches": 32, "batch_ratio": 4.0, "puts_per_flush": 0.75, "cost_per_100k_usd": 0.34, "uploaded_mib": 0.56 },
+      { "workers": 16, "flushes": 128, "wall_s": 1.2, "flushes_per_s": 106.61, "p50_ms": 152.2, "p99_ms": 155.2, "batches": 16, "batch_ratio": 8.0, "puts_per_flush": 0.375, "cost_per_100k_usd": 0.17, "uploaded_mib": 0.52 },
+      { "workers": 32, "flushes": 128, "wall_s": 0.59, "flushes_per_s": 216.64, "p50_ms": 151.7, "p99_ms": 155.8, "batches": 8, "batch_ratio": 16.0, "puts_per_flush": 0.1875, "cost_per_100k_usd": 0.08, "uploaded_mib": 0.51 }
     ],
-    "live_r2_weur": [
-      { "workers": 1, "flushes": 128, "wall_s": 65.47, "flushes_per_s": 1.96, "p50_ms": 439.0, "p99_ms": 3039.3, "batches": 128, "batch_ratio": 1.0, "puts_per_flush": 3.0234, "uploaded_kib": 1632.3 },
-      { "workers": 4, "flushes": 128, "wall_s": 27.86, "flushes_per_s": 4.59, "p50_ms": 797.2, "p99_ms": 3500.9, "batches": 58, "batch_ratio": 2.21, "puts_per_flush": 1.3672, "uploaded_kib": 961.0 },
-      { "workers": 8, "flushes": 128, "wall_s": 16.39, "flushes_per_s": 7.81, "p50_ms": 992.1, "p99_ms": 1248.4, "batches": 32, "batch_ratio": 4.0, "puts_per_flush": 0.75, "uploaded_kib": 576.3 },
-      { "workers": 16, "flushes": 128, "wall_s": 9.21, "flushes_per_s": 13.9, "p50_ms": 999.6, "p99_ms": 2057.8, "batches": 16, "batch_ratio": 8.0, "puts_per_flush": 0.375, "uploaded_kib": 532.5 },
-      { "workers": 32, "flushes": 128, "wall_s": 4.48, "flushes_per_s": 28.6, "p50_ms": 993.3, "p99_ms": 1435.2, "batches": 8, "batch_ratio": 16.0, "puts_per_flush": 0.1875, "uploaded_kib": 520.1 }
-    ]
+    "live_r2_saturation": [
+      { "workers": 1, "flushes": 512, "wall_s": 367.8, "flushes_per_s": 1.39, "p50_ms": 582.0, "p99_ms": 4742.7, "batches": 512, "batch_ratio": 1.0, "puts_per_flush": 3.0293, "cost_per_100k_usd": 1.363, "uploaded_mib": 18.47, "verified_blocks": 512 },
+      { "workers": 4, "flushes": 512, "wall_s": 183.42, "flushes_per_s": 2.79, "p50_ms": 1164.9, "p99_ms": 6732.5, "batches": 231, "batch_ratio": 2.22, "puts_per_flush": 1.3652, "cost_per_100k_usd": 0.614, "uploaded_mib": 9.07, "verified_blocks": 512 },
+      { "workers": 8, "flushes": 512, "wall_s": 83.51, "flushes_per_s": 6.13, "p50_ms": 1109.7, "p99_ms": 5098.7, "batches": 123, "batch_ratio": 4.16, "puts_per_flush": 0.7266, "cost_per_100k_usd": 0.327, "uploaded_mib": 5.59, "verified_blocks": 512 },
+      { "workers": 16, "flushes": 512, "wall_s": 48.09, "flushes_per_s": 10.65, "p50_ms": 1238.9, "p99_ms": 5612.6, "batches": 64, "batch_ratio": 8.0, "puts_per_flush": 0.377, "cost_per_100k_usd": 0.17, "uploaded_mib": 3.2, "verified_blocks": 512 },
+      { "workers": 32, "flushes": 512, "wall_s": 22.27, "flushes_per_s": 22.99, "p50_ms": 1408.3, "p99_ms": 1779.2, "batches": 32, "batch_ratio": 16.0, "puts_per_flush": 0.1875, "cost_per_100k_usd": 0.084, "uploaded_mib": 2.07, "verified_blocks": 512 },
+      { "workers": 64, "flushes": 512, "wall_s": 12.65, "flushes_per_s": 40.48, "p50_ms": 1419.4, "p99_ms": 2398.1, "batches": 16, "batch_ratio": 32.0, "puts_per_flush": 0.0938, "cost_per_100k_usd": 0.042, "uploaded_mib": 2.03, "verified_blocks": 512 },
+      { "workers": 128, "flushes": 512, "wall_s": 5.27, "flushes_per_s": 97.07, "p50_ms": 1257.8, "p99_ms": 1472.8, "batches": 8, "batch_ratio": 64.0, "puts_per_flush": 0.0469, "cost_per_100k_usd": 0.021, "uploaded_mib": 2.01, "verified_blocks": 512 }
+    ],
+    "live_r2_giga_endurance": {
+      "workers": 128,
+      "flushes": 10000,
+      "wall_s": 116.17,
+      "flushes_per_s": 86.08,
+      "p50_ms": 1140.3,
+      "p95_ms": 4325.4,
+      "p99_ms": 6906.8,
+      "batches": 158,
+      "batch_ratio": 63.29,
+      "puts": 478,
+      "gets": 131,
+      "deletes": 288,
+      "puts_per_flush": 0.0478,
+      "cost_per_100k_usd": 0.0215,
+      "uploaded_mib": 55.76,
+      "verified_blocks": 1024
+    }
   },
   "live_r2_container_shootout": [
     {
       "engine": "millefeuille",
-      "mode": "wal_exclusive_full",
+      "mode": "wal_exclusive_full_sync_cas",
       "acknowledged": 40,
       "recovered": 40,
       "lost": 0,
       "wipes": 5,
       "integrity": "ok",
       "commit_p50_ms": 534.8,
-      "cold_p50_s": 2.86
+      "cold_restore_s": 2.86
     },
     {
       "engine": "litestream_v0.5.20",
-      "mode": "async_1s_burst",
+      "mode": "default_1s_burst",
       "acknowledged": 40,
       "recovered": 0,
       "lost": 40,
       "wipes": 5,
       "integrity": "no_replica",
       "commit_p50_ms": null,
-      "cold_restore_s": 3.2
+      "cold_restore_s": 2.31,
+      "ltx_objects": 0
     },
     {
       "engine": "litestream_v0.5.20",
-      "mode": "async_1s_paced_200ms",
+      "mode": "default_1s_paced_200ms",
       "acknowledged": 40,
       "recovered": 29,
       "lost": 11,
       "wipes": 5,
       "integrity": "ok",
       "commit_p50_ms": null,
-      "cold_restore_s": 1.83
+      "cold_restore_s": 1.86,
+      "ltx_objects": 11
+    },
+    {
+      "engine": "litestream_v0.5.20",
+      "mode": "aggressive_100ms_burst",
+      "acknowledged": 40,
+      "recovered": 0,
+      "lost": 40,
+      "wipes": 5,
+      "integrity": "no_replica",
+      "commit_p50_ms": null,
+      "cold_restore_s": 2.36,
+      "ltx_objects": 0
+    },
+    {
+      "engine": "litestream_v0.5.20",
+      "mode": "aggressive_100ms_paced_200ms",
+      "acknowledged": 40,
+      "recovered": 29,
+      "lost": 11,
+      "wipes": 5,
+      "integrity": "ok",
+      "commit_p50_ms": null,
+      "cold_restore_s": 3.06,
+      "ltx_objects": 11
     }
   ]
 }
