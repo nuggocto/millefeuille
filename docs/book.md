@@ -480,11 +480,12 @@ writes, GET timeouts, and mid-run split-brain takeovers:
 #### Remote group-commit saturation (25 ms mock RTT and live Cloudflare R2)
 
 `millefeuille-bench --suite remote` measured concurrent multi-writer group
-commit across `1 → 128` workers (`512` flushes/level = `3,584` flushes) plus a
-sustained **`10,000`-flush endurance storm** at `128` workers on live Cloudflare
-R2 (`weur` bucket, European residential uplink) alongside a `1 → 32` worker
-25 ms mock RTT baseline (`128` flushes/level). Every level verified all
-surviving blocks after a fresh-owner crash takeover:
+commit across `1 → 128` workers (`256` flushes/level with background
+superseded-object deletes enabled) plus a sustained **`10,000`-flush endurance
+storm** at `128` workers on live Cloudflare R2 (`weur` bucket, European
+residential uplink) alongside a `1 → 32` worker 25 ms mock RTT baseline (`128`
+flushes/level). Every level verified all surviving blocks after a fresh-owner
+crash takeover:
 
 | Store | Workers | Flushes | Wall (s) | Flushes/s | Flush p50 / p99 (ms) | Batches | Batch ratio | PUTs / flush | List cost / 100k | Uploaded (MiB) |
 | --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
@@ -493,22 +494,26 @@ surviving blocks after a fresh-owner crash takeover:
 | Mock (25 ms RTT) | 8 | 128 | 2.41 | 53.09 | 151.6 / 153.4 | 32 | 4.00× | 0.750 | $0.34 | 0.56 |
 | Mock (25 ms RTT) | 16 | 128 | 1.20 | 106.61 | 152.2 / 155.2 | 16 | 8.00× | 0.375 | $0.17 | 0.52 |
 | Mock (25 ms RTT) | 32 | 128 | 0.59 | 216.64 | 151.7 / 155.8 | 8 | 16.00× | 0.188 | $0.08 | 0.51 |
-| Live R2 (`weur`) | 1 | 512 | 367.80 | 1.39 | 582.0 / 4,742.7 | 512 | 1.00× | 3.029 | $1.36 | 18.47 |
-| Live R2 (`weur`) | 4 | 512 | 183.42 | 2.79 | 1,164.9 / 6,732.5 | 231 | 2.22× | 1.365 | $0.61 | 9.07 |
-| Live R2 (`weur`) | 8 | 512 | 83.51 | 6.13 | 1,109.7 / 5,098.7 | 123 | 4.16× | 0.727 | $0.33 | 5.59 |
-| Live R2 (`weur`) | 16 | 512 | 48.09 | 10.65 | 1,238.9 / 5,612.6 | 64 | 8.00× | 0.377 | $0.17 | 3.20 |
-| Live R2 (`weur`) | 32 | 512 | 22.27 | 22.99 | 1,408.3 / 1,779.2 | 32 | 16.00× | 0.188 | $0.08 | 2.07 |
-| Live R2 (`weur`) | 64 | 512 | 12.65 | 40.48 | 1,419.4 / 2,398.1 | 16 | 32.00× | 0.094 | $0.04 | 2.03 |
-| Live R2 (`weur`) | 128 | 512 | 5.27 | 97.07 | 1,257.8 / 1,472.8 | 8 | 64.00× | 0.047 | $0.02 | 2.01 |
-| Live R2 (`weur`, Giga) | 128 | 10,000 | 116.17 | 86.08 | 1,140.3 / 6,906.8 | 158 | 63.29× | 0.048 | $0.02 | 55.76 |
+| Live R2 (`weur`) | 1 | 256 | 80.16 | 3.19 | 305.3 / 513.7 | 256 | 1.00× | 3.027 | $1.36 | 5.32 |
+| Live R2 (`weur`) | 4 | 256 | 36.86 | 6.94 | 574.7 / 991.5 | 112 | 2.29× | 1.324 | $0.60 | 3.18 |
+| Live R2 (`weur`) | 8 | 256 | 20.02 | 12.79 | 609.5 / 764.6 | 63 | 4.06× | 0.742 | $0.33 | 1.71 |
+| Live R2 (`weur`) | 16 | 256 | 11.00 | 23.28 | 659.0 / 1,065.9 | 32 | 8.00× | 0.375 | $0.17 | 1.07 |
+| Live R2 (`weur`) | 32 | 256 | 5.48 | 46.70 | 663.7 / 799.6 | 16 | 16.00× | 0.188 | $0.08 | 1.02 |
+| Live R2 (`weur`) | 64 | 256 | 2.92 | 87.58 | 684.7 / 786.5 | 8 | 32.00× | 0.094 | $0.04 | 1.01 |
+| Live R2 (`weur`) | 128 | 256 | 1.42 | 180.33 | 685.5 / 735.2 | 4 | 64.00× | 0.047 | $0.02 | 1.01 |
+| Live R2 (`weur`, Giga) | 128 | 10,000 | 64.43 | 155.20 | 767.7 / 1,661.7 | 158 | 63.29× | 0.048 | $0.02 | 55.87 |
 
-On live Cloudflare R2, scaling from `1` to `128` concurrent writers raised
-durable throughput **69.7×** (`1.39` → `97.07` flushes/s), cut Class A PUTs
-**64.6×** (`3.029` → `0.047` PUTs/flush, or `$1.36` → `$0.021` per 100,000
-flushes at R2 list pricing), and dropped wire uploads **9.2×**. Sustained over
-`10,000` flushes (crossing multiple background compaction cycles), `128` writers
-held **`86.08` durable flushes/s** at `0.0478` PUTs/flush with all `1,024/1,024`
-blocks verified after crash takeover.
+Moving best-effort superseded-object `DELETE`s off the foreground commit path
+into a background queue drained on `close()` dramatically improved live R2
+tail latency and throughput:
+
+| Live R2 workload (before → after async deletes) | Throughput | Commit p50 (ms) | Commit p99 (ms) |
+| --- | ---: | ---: | ---: |
+| SQLite Medium (`200` ops, `4 KiB` + idx, `4 MiB` cache) | 1.65 → **2.50 TPS** (+52%) | 475.9 → **343.0** (-28%) | 3,972.5 → **1,489.4** (-63%) |
+| SQLite Huge (`500` ops, `8 KiB` + idx, `4 MiB` cache) | 1.59 → **2.24 TPS** (+41%) | 491.4 → **366.5** (-25%) | 4,045.9 → **1,436.8** (-65%) |
+| Remote `1` writer (`256`–`512` flushes) | 1.39 → **3.19 /s** (2.3×) | 582.0 → **305.3** (-48%) | 4,742.7 → **513.7** (-89%) |
+| Remote `128` writers peak (`256`–`512` flushes) | 97.07 → **180.33 /s** (1.9×) | 1,257.8 → **685.5** (-46%) | 1,472.8 → **735.2** (-50%) |
+| Remote `128` writers Giga (`10,000` flushes) | 86.08 → **155.20 /s** (+80%) | 1,140.3 → **767.7** (-33%) | 6,906.8 → **1,661.7** (-76%) |
 
 ## SQLite and the wiped-disk drill
 
@@ -613,8 +618,8 @@ acknowledged row and payload byte with zero data loss:
 | --- | --- | ---: | ---: | ---: | --- | ---: | --- | ---: | --- | --- |
 | Baseline (64 MiB) | `DELETE + EXTRA`, 0 B | 10 | 2 | 0 | 4 / 4 (<0.1) | 0 | 1904.9 / 3678.7 / 3678.7 / 3678.7 | 0.47 | 1.87 / 2.40 | 137 / 66 / 91 |
 | Small (64 MiB) | `WAL + FULL`, 0 B | 50 | 5 | 0 | 102 / 102 (0.4) | 0 | 504.0 / 994.6 / 3247.0 / 3247.0 | 1.67 | 2.51 / 3.33 | 173 / 161 / 113 |
-| Medium (64 MiB) | `WAL + FULL`, 4 KiB + idx, 4 MiB cache | 200 | 10 | 0 | 1,235 / 1,024 (4.8) | 459 | 475.9 / 908.7 / 3972.5 / 4252.4 | 1.65 | 4.31 / 6.69 | 646 / 483 / 427 |
-| Huge (64 MiB) | `WAL + FULL`, 8 KiB + idx, 4 MiB cache | 500 | 15 | 0 | 2,060 / 1,024 (8.0) | 12,414 | 491.4 / 906.2 / 4045.9 / 7867.6 | 1.59 | 5.53 / 8.43 | 1,575 / 1,073 / 1,045 |
+| Medium (64 MiB, async del) | `WAL + FULL`, 4 KiB + idx, 4 MiB cache | 200 | 10 | 0 | 1,235 / 1,024 (4.8) | 459 | 343.0 / 562.9 / 1489.4 / 5858.1 | 2.50 | 4.52 / 6.62 | 644 / 558 / 425 |
+| Huge (64 MiB, async del) | `WAL + FULL`, 8 KiB + idx, 4 MiB cache | 500 | 15 | 0 | 2,060 / 1,024 (8.0) | 12,303 | 366.5 / 595.7 / 1436.8 / 10007.2 | 2.24 | 7.44 / 10.98 | 1,573 / 1,269 / 1,043 |
 | Giga (128 MiB) | `WAL + FULL`, 16 KiB + idx, 4 MiB cache | 1,500 | 20 | 0 | 7,119 / 1,024 (27.8) | 229,514 | 792.7 / 1455.0 / 10386.6 / 38626.4 | 0.98 | 15.10 / 23.93 | 4,690 / 3,021 / 3,124 |
 
 Key observations across the live R2 tiers:
@@ -689,7 +694,10 @@ gives `RPO = 0`, at the cost of network latency on unbatched writes.
   by `44.7%–48.9%` whenever the delta threshold or network delay prevented
   backpressure (`compact_after=96` at 0 ms: `8.80 ms → 4.50 ms`; `compact_after=32`
   at 1 ms delay: `78.0 ms → 43.1 ms`), while trading extra GETs for background
-  replay and leaving superseded-object deletes on the foreground path.
+  replay. Moving superseded-object deletes off the foreground commit path into
+  a background cleanup queue (drained on `close()`, skipped on `abandon()`)
+  subsequently cut live R2 `p99` latency by `62%–89%` and boosted `128`-writer
+  sustained endurance throughput from `86.1` to `155.2` flushes/s.
 - **Estimated R2 list-price cost:** At Cloudflare R2 rates beyond the monthly
   free tier (`$4.50`/M Class A PUTs, `$0.36`/M Class B GETs, `$0` DELETEs and
   egress), unbatched exclusive `WAL + FULL` costs `$1.35` per 100k commits
