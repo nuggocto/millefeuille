@@ -15,7 +15,7 @@ fn printMetrics(comptime fmt: []const u8, args: anytype) void {
 const usage =
     \\millefeuille-wipe-drill [--mode delete|wal] [--ops 40] [--wipes 5] [--seed 1]
     \\  [--blocks 1024] [--compact-after 8] [--payload-bytes 0] [--mock] [--delay-ms 0]
-    \\  [--cache-bytes N] [--sync-compaction]
+    \\  [--cache-bytes N] [--sync-compaction] [--fence-s3] [--fault-seeds N]
     \\  [--s3-endpoint URL --bucket B --prefix P [--timeout-ms N] [--keep-objects] [--probe-s3]]
     \\S3 reads R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY, plus optional R2_SESSION_TOKEN and R2_REGION.
     \\
@@ -32,6 +32,8 @@ const Options = struct {
     async_compaction: bool = true,
     payload_bytes: usize = 0,
     probe_s3: bool = false,
+    fence_s3: bool = false,
+    fault_seeds: usize = 0,
     delay_ms: u32 = 0,
     endpoint: ?[]const u8 = null,
     bucket: ?[]const u8 = null,
@@ -54,6 +56,10 @@ const Options = struct {
             }
             if (eql(u8, key, "--probe-s3")) {
                 options.probe_s3 = true;
+                continue;
+            }
+            if (eql(u8, key, "--fence-s3")) {
+                options.fence_s3 = true;
                 continue;
             }
             if (eql(u8, key, "--sync-compaction")) {
@@ -88,6 +94,8 @@ const Options = struct {
                 options.cache_bytes = try number(usize, value, 10);
             } else if (eql(u8, key, "--payload-bytes")) {
                 options.payload_bytes = try number(usize, value, 10);
+            } else if (eql(u8, key, "--fault-seeds")) {
+                options.fault_seeds = try number(usize, value, 10);
             } else if (eql(u8, key, "--delay-ms")) {
                 options.delay_ms = try number(u32, value, 10);
             } else if (eql(u8, key, "--s3-endpoint")) {
@@ -103,6 +111,10 @@ const Options = struct {
 
         if (options.ops == 0 or options.wipes > options.ops or options.compact_after == 0 or options.blocks < 2)
             return error.InvalidSchedule;
+        if (@as(u8, @intFromBool(options.probe_s3)) + @intFromBool(options.fence_s3) + @intFromBool(options.fault_seeds != 0) > 1)
+            return error.InvalidSchedule;
+        if (options.fault_seeds != 0 and options.endpoint != null)
+            return error.InvalidS3Options;
         if (options.endpoint != null) {
             if (mock or options.delay_ms != 0 or options.bucket == null or options.prefix == null or options.timeout_ms == 0)
                 return error.InvalidS3Options;
@@ -188,24 +200,28 @@ fn elapsed(io: Io, start: Io.Timestamp) u64 {
     return @intCast(start.durationTo(.now(io, .awake)).toNanoseconds());
 }
 
-fn openDatabase(vfs: *Vfs, allocator: Allocator, store: Store, options: Options, epoch: usize) !Vfs.Db {
+fn openNamedDatabase(vfs: *Vfs, allocator: Allocator, store: Store, options: Options, owner_id: u64, create: bool, name: [:0]const u8) !Vfs.Db {
     const config = mf.Remote.Config{
         .volume_id = 1,
-        .owner_id = epoch + 1,
+        .owner_id = owner_id,
         .block_count = options.blocks,
         .compact_after_deltas = options.compact_after,
         .cache_bytes = options.cache_bytes,
         .async_compaction = options.async_compaction,
     };
-    const remote = if (epoch == 0)
+    const remote = if (create)
         try mf.Remote.create(allocator, store, config)
     else
         try mf.Remote.takeover(allocator, store, config);
     errdefer remote.abandon();
 
-    try vfs.register(remote, "wipe-drill");
+    try vfs.register(remote, name);
     errdefer vfs.unregister();
     return vfs.open("drill.db", options.mode);
+}
+
+fn openDatabase(vfs: *Vfs, allocator: Allocator, store: Store, options: Options, epoch: usize) !Vfs.Db {
+    return openNamedDatabase(vfs, allocator, store, options, epoch + 1, epoch == 0, "wipe-drill");
 }
 
 fn run(allocator: Allocator, store: Store, options: Options) !void {
@@ -387,13 +403,233 @@ fn probeS3(allocator: Allocator, store: Store) !void {
     });
 }
 
+fn fenceS3(allocator: Allocator, store: Store, options: Options) !void {
+    const io = store.io;
+    const rounds: usize = 5;
+    const per_round: usize = 5;
+    var expected: [rounds * per_round]i64 = undefined;
+    var expected_count: usize = 0;
+    var zombie_rejected: usize = 0;
+    const start = Io.Timestamp.now(io, .awake);
+
+    var owner: u64 = 1;
+    var vfss: [2]Vfs = undefined;
+    var active_slot: u8 = 0;
+    var active_db = try openNamedDatabase(&vfss[active_slot], allocator, store, options, owner, true, "fence-a");
+    errdefer vfss[active_slot].abandon(active_db);
+
+    try Vfs.exec(active_db, "CREATE TABLE acknowledged(id INTEGER PRIMARY KEY, value INTEGER NOT NULL)");
+
+    for (0..rounds) |round| {
+        {
+            const stmt = try Vfs.prepare(active_db, "INSERT INTO acknowledged VALUES(?, ?)");
+            defer _ = c.sqlite3_finalize(stmt);
+
+            for (0..per_round) |_| {
+                const id = expected_count + 1;
+                const val: i64 = @intCast(id * 1000 + round + 1);
+                try bindRow(stmt, id, val, &.{});
+                if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.CommitFailed;
+                if (c.sqlite3_reset(stmt) != c.SQLITE_OK) return error.ResetFailed;
+                expected[expected_count] = val;
+                expected_count += 1;
+            }
+        }
+
+        owner += 1;
+        const next_slot: u8 = 1 - active_slot;
+        const next_name: [:0]const u8 = if (next_slot == 0) "fence-a" else "fence-b";
+        const next_db = try openNamedDatabase(&vfss[next_slot], allocator, store, options, owner, false, next_name);
+        errdefer vfss[next_slot].abandon(next_db);
+
+        try verify(next_db, expected[0..expected_count], &.{});
+
+        const legit_id: usize = 100 + round + 1;
+        {
+            const advance = try Vfs.prepare(next_db, "INSERT INTO acknowledged VALUES(?, ?)");
+            defer _ = c.sqlite3_finalize(advance);
+
+            try bindRow(advance, legit_id, @intCast(legit_id * 7), &.{});
+            if (c.sqlite3_step(advance) != c.SQLITE_DONE) return error.CommitFailed;
+        }
+
+        {
+            const zombie_stmt = try Vfs.prepare(active_db, "INSERT INTO acknowledged VALUES(?, ?)");
+            defer _ = c.sqlite3_finalize(zombie_stmt);
+
+            try bindRow(zombie_stmt, 9000 + round + 1, -1, &.{});
+            if (c.sqlite3_step(zombie_stmt) == c.SQLITE_DONE) return error.ZombieWriteAccepted;
+            const zombie_err = vfss[active_slot].last_error orelse return error.UnexpectedZombieError;
+            if (zombie_err != error.Fenced) return error.UnexpectedZombieError;
+            zombie_rejected += 1;
+        }
+
+        {
+            const cleanup_stmt = try Vfs.prepare(next_db, "DELETE FROM acknowledged WHERE id = ?");
+            defer _ = c.sqlite3_finalize(cleanup_stmt);
+
+            if (c.sqlite3_bind_int64(cleanup_stmt, 1, @intCast(legit_id)) != c.SQLITE_OK) return error.BindFailed;
+            if (c.sqlite3_step(cleanup_stmt) != c.SQLITE_DONE) return error.CommitFailed;
+        }
+
+        vfss[active_slot].abandon(active_db);
+        active_db = next_db;
+        active_slot = next_slot;
+    }
+
+    vfss[active_slot].abandon(active_db);
+
+    var checker_vfs: Vfs = undefined;
+    const checker_db = try openNamedDatabase(&checker_vfs, allocator, store, options, owner + 1, false, "fence-verify");
+    defer checker_vfs.abandon(checker_db);
+    try verify(checker_db, expected[0..expected_count], &.{});
+
+    printMetrics("fence_rounds={d} fence_verified_rows={d} fence_zombie_attempts={d} fence_zombie_rejected={d} fence_integrity=ok fence_us={d}\n", .{
+        rounds, expected_count, rounds, zombie_rejected, elapsed(io, start) / 1000,
+    });
+}
+
+fn fillFaultBlock(block: *mf.types.Block, seed: u64, step: usize, block_id: usize) void {
+    @memset(block, @truncate(seed +% step +% block_id +% 1));
+    std.mem.writeInt(u64, block[0..8], seed, .little);
+    std.mem.writeInt(u64, block[8..16], step, .little);
+    std.mem.writeInt(u64, block[16..24], block_id, .little);
+}
+
+fn runFaultSeeds(allocator: Allocator, io: Io, options: Options) !void {
+    const blocks: u32 = 32;
+    const steps_per_seed: usize = 16;
+    const start = Io.Timestamp.now(io, .awake);
+
+    var total_flushes: u64 = 0;
+    var dropped_after: u64 = 0;
+    var dropped_before: u64 = 0;
+    var get_errors: u64 = 0;
+    var stale_races: u64 = 0;
+    var takeovers: u64 = 0;
+
+    for (0..options.fault_seeds) |offset| {
+        const seed = options.seed + offset;
+        var prng = std.Random.DefaultPrng.init(seed);
+        const random = prng.random();
+
+        var mock = mf.MockRemoteStore.init(allocator, io);
+        defer mock.deinit();
+
+        var expected: [blocks]mf.types.Block = @splat(@splat(0));
+        var owner_id: u64 = 1;
+        const async_compact = (offset % 2) == 0;
+        var remote = try mf.Remote.create(allocator, mock.store(), .{
+            .volume_id = seed + 1,
+            .owner_id = owner_id,
+            .block_count = blocks,
+            .compact_after_deltas = 4,
+            .async_compaction = async_compact,
+        });
+        defer remote.abandon();
+
+        for (0..steps_per_seed) |step| {
+            const id = random.uintLessThan(usize, blocks);
+            var candidate: mf.types.Block = undefined;
+            fillFaultBlock(&candidate, seed, step, id);
+            const prev = expected[id];
+
+            const action = random.uintLessThan(u8, 10);
+            if (action == 0) {
+                mock.inject(.drop_put_reply_after_commit, "head");
+                dropped_after += 1;
+            } else if (action == 1) {
+                mock.inject(.drop_put_reply_before_commit, "head");
+                dropped_before += 1;
+            } else if (action == 2) {
+                mock.inject(.fail_next_get, null);
+                get_errors += 1;
+            } else if (action == 3) {
+                owner_id += 1;
+                const rival = try mf.Remote.takeover(allocator, mock.store(), .{
+                    .volume_id = seed + 1,
+                    .owner_id = owner_id,
+                    .block_count = blocks,
+                    .compact_after_deltas = 4,
+                    .async_compaction = async_compact,
+                });
+                rival.abandon();
+                stale_races += 1;
+                takeovers += 1;
+            }
+
+            _ = try remote.write(id, &candidate);
+            const flushed = remote.flush();
+            mock.mutex.lockUncancelable(io);
+            mock.fault = null;
+            mock.fault_key = null;
+            mock.mutex.unlock(io);
+
+            if (flushed) |_| {
+                expected[id] = candidate;
+                total_flushes += 1;
+            } else |err| {
+                if (action == 3 and err != error.Fenced and err != error.RequestTimeout) return error.ExpectedFenced;
+                if (action == 1 and err != error.OutcomeUnknown and err != error.RequestTimeout) return error.ExpectedOutcomeUnknown;
+
+                remote.abandon();
+                owner_id += 1;
+                remote = try mf.Remote.takeover(allocator, mock.store(), .{
+                    .volume_id = seed + 1,
+                    .owner_id = owner_id,
+                    .block_count = blocks,
+                    .compact_after_deltas = 4,
+                    .async_compaction = async_compact,
+                });
+                takeovers += 1;
+
+                var actual: mf.types.Block = undefined;
+                for (0..blocks) |b| {
+                    try remote.read(b, &actual);
+                    if (b == id and action == 0) {
+                        if (!std.mem.eql(u8, &actual, &candidate) and !std.mem.eql(u8, &actual, &prev))
+                            return error.TornFaultBlock;
+                        expected[b] = actual;
+                    } else if (!std.mem.eql(u8, &actual, &expected[b])) {
+                        return error.FaultInvariantViolation;
+                    }
+                }
+            }
+        }
+
+        remote.abandon();
+        owner_id += 1;
+        remote = try mf.Remote.takeover(allocator, mock.store(), .{
+            .volume_id = seed + 1,
+            .owner_id = owner_id,
+            .block_count = blocks,
+            .compact_after_deltas = 4,
+            .async_compaction = async_compact,
+        });
+        takeovers += 1;
+
+        var actual: mf.types.Block = undefined;
+        for (0..blocks) |b| {
+            try remote.read(b, &actual);
+            if (!std.mem.eql(u8, &actual, &expected[b])) return error.FaultFinalMismatch;
+        }
+    }
+
+    printMetrics("fault_seeds={d} fault_flushes={d} fault_dropped_after={d} fault_dropped_before={d} " ++
+        "fault_get_errors={d} fault_stale_races={d} fault_takeovers={d} fault_corruptions=0 fault_lost_acks=0 fault_ms={d}\n", .{
+        options.fault_seeds, total_flushes, dropped_after, dropped_before, get_errors, stale_races, takeovers, elapsed(io, start) / std.time.ns_per_ms,
+    });
+}
+
 fn execute(allocator: Allocator, inner: Store, options: Options) !void {
     var drill = DrillStore{ .inner = inner, .allocator = allocator, .delay_ms = options.delay_ms };
     const result = if (options.probe_s3)
         probeS3(allocator, drill.store())
+    else if (options.fence_s3)
+        fenceS3(allocator, drill.store(), options)
     else
         run(allocator, drill.store(), options);
-    try drill.finish(options.keep and !options.probe_s3);
+    try drill.finish(options.keep and !options.probe_s3 and !options.fence_s3);
     try result;
 }
 
@@ -409,8 +645,12 @@ pub fn main(init: std.process.Init) !void {
         return err;
     };
 
+    if (options.fault_seeds != 0) {
+        return runFaultSeeds(init.gpa, init.io, options);
+    }
+
     const mode = if (options.mode == .delete_extra) "delete" else "wal";
-    if (!options.probe_s3) print("mode={s} ops={d} wipes={d} seed={d} blocks={d} compact_after={d} payload_bytes={d} cache_bytes={?d} async_compaction={}\n", .{
+    if (!options.probe_s3 and !options.fence_s3) print("mode={s} ops={d} wipes={d} seed={d} blocks={d} compact_after={d} payload_bytes={d} cache_bytes={?d} async_compaction={}\n", .{
         mode, options.ops, options.wipes, options.seed, options.blocks, options.compact_after, options.payload_bytes, options.cache_bytes, options.async_compaction,
     });
 
@@ -424,7 +664,7 @@ pub fn main(init: std.process.Init) !void {
     const namespace = try mf.R2.Namespace.init(options.bucket.?, options.prefix.?);
     const name = try randomName(init.io);
     const prefix = try std.mem.concat(arena, u8, &.{ namespace.prefix, "/", &name });
-    print("S3 prefix {s}/{s}/ keep_objects={}\n", .{ namespace.bucket, prefix, options.keep and !options.probe_s3 });
+    print("S3 prefix {s}/{s}/ keep_objects={}\n", .{ namespace.bucket, prefix, options.keep and !options.probe_s3 and !options.fence_s3 });
     const env = init.environ_map;
     var backend = try mf.R2.S3Store.init(.{
         .allocator = init.gpa,
@@ -513,4 +753,20 @@ test "the S3 probe cleans up after an ambiguous PUT even with keep-objects" {
     const options = Options{ .probe_s3 = true, .keep = true };
     try testing.expectError(error.OutcomeUnknown, execute(testing.allocator, mock.store(), options));
     try testing.expectEqual(0, mock.count());
+}
+
+test "split-brain zombie writers are fenced out without corrupting SQLite state" {
+    const testing = std.testing;
+    var mock = mf.MockRemoteStore.init(testing.allocator, testing.io);
+    defer mock.deinit();
+
+    const options = try Options.parse(&.{ "--fence-s3", "--blocks", "256" });
+    try execute(testing.allocator, mock.store(), options);
+    try testing.expectEqual(0, mock.count());
+}
+
+test "fault-injected deterministic seeds preserve acknowledged blocks" {
+    const testing = std.testing;
+    const options = try Options.parse(&.{ "--fault-seeds", "20" });
+    try runFaultSeeds(testing.allocator, testing.io, options);
 }

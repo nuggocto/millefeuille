@@ -26,7 +26,7 @@ The specification lives in `PROJECT.md` and repository rules live in
 - **Type check:** `zig build check` (or `mise run check`)
 - **Tests:** `zig build test` and `zig build test -Doptimize=safe` (or `mise run test`, `mise run test:safe`)
 - **Build:** `zig build` and `zig build -Doptimize=safe` (or `mise run build`, `mise run build:safe`)
-- **Task runner (`mise.toml`):** run `mise tasks` to list shortcuts (`mise run ci`, `mise run demo`, `mise run node`, `mise run tui`, `mise run tui:once`, `mise run node:reset`, `mise run nbd:interop`, `mise run r2:drill -- ...`). Set `MILLEFEUILLE_LAB` to override the default `/tmp/millefeuille-lab` directory.
+- **Task runner (`mise.toml`):** run `mise tasks` to list shortcuts (`mise run ci`, `mise run bench`, `mise run wipe:drill`, `mise run demo`, `mise run node`, `mise run tui`, `mise run tui:once`, `mise run node:reset`, `mise run nbd:interop`, `mise run r2:drill -- ...`). Set `MILLEFEUILLE_LAB` to override the default `/tmp/millefeuille-lab` directory.
 
 ## Using the package
 
@@ -433,53 +433,82 @@ failed cleanup on stderr with the affected prefix.
 ### Recorded qualification measurements
 
 All runs below used Zig `0.17.1` (`-Doptimize=safe`) on Linux `x86_64` with an
-Intel Core Ultra 9 288V. The local suite ran at three scales — Small (`2,000`
-ops), Medium (`10,000` ops) and Huge (`25,000` ops = `100 MiB` overwritten
-onto a `1 MiB` working set) — on both `/home` (`btrfs` on `/dev/nvme0n1p2`,
-real disk `fdatasync`) and `/tmp` (`tmpfs`, memory-backed):
+Intel Core Ultra 9 288V.
+
+#### Local storage engine (NVMe `btrfs` vs. `tmpfs`)
+
+The local suite ran at four scales — Small (`2,000` ops), Medium (`10,000` ops),
+Huge (`25,000` ops) and Endurance (`100,000` ops = `400 MiB` overwritten onto a
+`1 MiB` working set) — on `/home` (`btrfs` on `/dev/nvme0n1p2`, real disk
+`fdatasync`) and `/tmp` (`tmpfs`, memory-backed):
 
 | Local tier (64 MiB volume) | Backend | Seq write IOPS (MiB/s) | Rand read IOPS (p50 µs) | Rand FUA p50 / p99 (ms) | Write amp | Space amp (before → after GC) | Compact + GC (ms) | Clean / dirty recovery (ms) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Small (`2,000` ops) | NVMe `btrfs` | 31,000 (121.1) | 503,540 (1.78) | 4.88 / 6.11 | 1.08× | 7.91× → 1.03× | 33.58 | 5.23 / 15.31 |
 | Medium (`10,000` ops) | NVMe `btrfs` | 28,872 (112.8) | 404,958 (2.10) | 6.07 / 8.00 | 1.02× | 39.43× → 1.03× | 38.21 | 18.55 / 77.01 |
 | Huge (`25,000` ops) | NVMe `btrfs` | 30,194 (117.9) | 573,087 (1.62) | 6.73 / 9.46 | 1.01× | 98.55× → 1.03× | 47.59 | 27.70 / 164.07 |
+| Endurance (`100,000` ops) | NVMe `btrfs` | 30,041 (117.3) | 607,765 (1.61) | 6.83 / 8.73 | 1.01× | 394.12× → 1.03× | 52.16 | 27.31 / 568.73 |
 | Small (`2,000` ops) | `tmpfs` | 164,224 (641.5) | 630,268 (1.54) | 0.09 / 0.11 | 1.08× | 7.91× → 1.03× | 3.29 | 3.73 / 14.30 |
 | Medium (`10,000` ops) | `tmpfs` | 157,050 (613.5) | 641,215 (1.50) | 0.41 / 0.48 | 1.02× | 39.43× → 1.03× | 4.19 | 14.91 / 69.49 |
 | Huge (`25,000` ops) | `tmpfs` | 170,090 (664.4) | 592,648 (1.65) | 0.65 / 0.74 | 1.01× | 98.55× → 1.03× | 6.88 | 25.90 / 175.91 |
 
-Across all three tiers, write amplification converged toward `1.01×`, compaction
-plus GC collapsed up to `98.55×` dead-segment overhead back to `1.03×`,
+Across all scales, write amplification converged to `1.01×`, compaction plus GC
+collapsed `394.12×` dead-segment overhead back to `1.03×` in `52.2 ms` on NVMe,
 snapshot creation took `8.2–9.6 ms` on NVMe (`33–39 µs` on `tmpfs`) with
 `21–46 µs` first-write CoW p50, and every clean and dirty recovery matched the
-pre-close logical BLAKE3 digest. The NVMe FUA column (`4.88–6.73 ms` p50)
+pre-close logical BLAKE3 digest. The NVMe FUA column (`4.88–6.83 ms` p50)
 reflects real `btrfs` `fdatasync` barriers, while buffered reads hit the OS
 page cache (`1.5–2.1 µs` p50).
 
-Concurrent multi-writer group-commit scaling (`millefeuille-bench --suite remote`,
-`128` flushes per concurrency level) shows how batching amortizes object-store
-latency and Class A PUT counts from `1` up to `32` workers on both the 25 ms
-mock store and live Cloudflare R2 (`weur` bucket, European residential uplink).
-Every level verified all `128` written blocks after a fresh-owner crash takeover:
+#### Deterministic crash-fault campaign (`--fault-seeds 5000`)
 
-| Store | Workers | Flushes | Wall time (s) | Flushes/s | Flush p50 / p99 (ms) | Batches | Batch ratio | PUTs / flush | List cost / 100k | Uploaded (KiB) |
+Running `millefeuille-wipe-drill --fault-seeds 5000 --seed 1` in `ReleaseSafe`
+executed `5,000` distinct PRNG seeds (`16` steps/seed, alternating sync and
+async compaction) with injected post-commit dropped replies, pre-commit dropped
+writes, GET timeouts, and mid-run split-brain takeovers:
+
+- `5,000` seeds completed in `7.57 s` (`63,560` acknowledged flushes, `7,955`
+  post-commit dropped replies, `8,036` pre-commit drops, `7,961` GET errors,
+  `8,082` split-brain stale races, `29,522` crash takeovers).
+- **`0` corruptions, `0` lost acknowledged flushes.**
+- Running this campaign in `ReleaseSafe` also uncovered and fixed a real race
+  in `src/remote/volume.zig`: when lost-reply reconciliation briefly set
+  `status = .recovery_required`, a concurrent background compaction aborted
+  with `error.Canceled` and stored it in `compaction_error`, poisoning a later
+  flush under backpressure even after reconciliation restored `.active`.
+
+#### Remote group-commit saturation (25 ms mock RTT and live Cloudflare R2)
+
+`millefeuille-bench --suite remote` measured concurrent multi-writer group
+commit across `1 → 128` workers (`512` flushes/level = `3,584` flushes) plus a
+sustained **`10,000`-flush endurance storm** at `128` workers on live Cloudflare
+R2 (`weur` bucket, European residential uplink) alongside a `1 → 32` worker
+25 ms mock RTT baseline (`128` flushes/level). Every level verified all
+surviving blocks after a fresh-owner crash takeover:
+
+| Store | Workers | Flushes | Wall (s) | Flushes/s | Flush p50 / p99 (ms) | Batches | Batch ratio | PUTs / flush | List cost / 100k | Uploaded (MiB) |
 | --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| Mock (25 ms RTT) | 1 | 128 | 12.16 | 10.53 | 75.9 / 906.2 | 128 | 1.00× | 3.02 | $1.36 | 1,654.3 |
-| Mock (25 ms RTT) | 4 | 128 | 5.34 | 23.97 | 150.2 / 956.0 | 60 | 2.13× | 1.41 | $0.64 | 985.5 |
-| Mock (25 ms RTT) | 8 | 128 | 2.41 | 53.09 | 151.6 / 153.4 | 32 | 4.00× | 0.75 | $0.34 | 576.3 |
-| Mock (25 ms RTT) | 16 | 128 | 1.20 | 106.61 | 152.2 / 155.2 | 16 | 8.00× | 0.38 | $0.17 | 532.5 |
-| Mock (25 ms RTT) | 32 | 128 | 0.59 | 216.64 | 151.7 / 155.8 | 8 | 16.00× | 0.19 | $0.08 | 520.1 |
-| Live R2 (`weur`) | 1 | 128 | 65.47 | 1.96 | 439.0 / 3,039.3 | 128 | 1.00× | 3.02 | $1.36 | 1,632.3 |
-| Live R2 (`weur`) | 4 | 128 | 27.86 | 4.59 | 797.2 / 3,500.9 | 58 | 2.21× | 1.37 | $0.62 | 961.0 |
-| Live R2 (`weur`) | 8 | 128 | 16.39 | 7.81 | 992.1 / 1,248.4 | 32 | 4.00× | 0.75 | $0.34 | 576.3 |
-| Live R2 (`weur`) | 16 | 128 | 9.21 | 13.90 | 999.6 / 2,057.8 | 16 | 8.00× | 0.38 | $0.17 | 532.5 |
-| Live R2 (`weur`) | 32 | 128 | 4.48 | 28.60 | 993.3 / 1,435.2 | 8 | 16.00× | 0.19 | $0.08 | 520.1 |
+| Mock (25 ms RTT) | 1 | 128 | 12.16 | 10.53 | 75.9 / 906.2 | 128 | 1.00× | 3.023 | $1.36 | 1.62 |
+| Mock (25 ms RTT) | 4 | 128 | 5.34 | 23.97 | 150.2 / 956.0 | 60 | 2.13× | 1.414 | $0.64 | 0.96 |
+| Mock (25 ms RTT) | 8 | 128 | 2.41 | 53.09 | 151.6 / 153.4 | 32 | 4.00× | 0.750 | $0.34 | 0.56 |
+| Mock (25 ms RTT) | 16 | 128 | 1.20 | 106.61 | 152.2 / 155.2 | 16 | 8.00× | 0.375 | $0.17 | 0.52 |
+| Mock (25 ms RTT) | 32 | 128 | 0.59 | 216.64 | 151.7 / 155.8 | 8 | 16.00× | 0.188 | $0.08 | 0.51 |
+| Live R2 (`weur`) | 1 | 512 | 367.80 | 1.39 | 582.0 / 4,742.7 | 512 | 1.00× | 3.029 | $1.36 | 18.47 |
+| Live R2 (`weur`) | 4 | 512 | 183.42 | 2.79 | 1,164.9 / 6,732.5 | 231 | 2.22× | 1.365 | $0.61 | 9.07 |
+| Live R2 (`weur`) | 8 | 512 | 83.51 | 6.13 | 1,109.7 / 5,098.7 | 123 | 4.16× | 0.727 | $0.33 | 5.59 |
+| Live R2 (`weur`) | 16 | 512 | 48.09 | 10.65 | 1,238.9 / 5,612.6 | 64 | 8.00× | 0.377 | $0.17 | 3.20 |
+| Live R2 (`weur`) | 32 | 512 | 22.27 | 22.99 | 1,408.3 / 1,779.2 | 32 | 16.00× | 0.188 | $0.08 | 2.07 |
+| Live R2 (`weur`) | 64 | 512 | 12.65 | 40.48 | 1,419.4 / 2,398.1 | 16 | 32.00× | 0.094 | $0.04 | 2.03 |
+| Live R2 (`weur`) | 128 | 512 | 5.27 | 97.07 | 1,257.8 / 1,472.8 | 8 | 64.00× | 0.047 | $0.02 | 2.01 |
+| Live R2 (`weur`, Giga) | 128 | 10,000 | 116.17 | 86.08 | 1,140.3 / 6,906.8 | 158 | 63.29× | 0.048 | $0.02 | 55.76 |
 
-On live Cloudflare R2, moving from `1` to `32` concurrent writers increased
-durable throughput **14.63×** (`1.96` → `28.60` flushes/s), cut Class A PUTs
-**16.1×** (`3.02` → `0.1875` PUTs/flush, or `$1.36` → `$0.08` per 100,000
-flushes at R2 list pricing), reduced wire uploads **3.14×** (`1,632` → `520`
-KiB), and lowered `p99` latency compared to a single writer (`3,039` → `1,435`
-ms) because fewer batches triggered fewer compaction cycles.
+On live Cloudflare R2, scaling from `1` to `128` concurrent writers raised
+durable throughput **69.7×** (`1.39` → `97.07` flushes/s), cut Class A PUTs
+**64.6×** (`3.029` → `0.047` PUTs/flush, or `$1.36` → `$0.021` per 100,000
+flushes at R2 list pricing), and dropped wire uploads **9.2×**. Sustained over
+`10,000` flushes (crossing multiple background compaction cycles), `128` writers
+held **`86.08` durable flushes/s** at `0.0478` PUTs/flush with all `1,024/1,024`
+blocks verified after crash takeover.
 
 ## SQLite and the wiped-disk drill
 
@@ -515,6 +544,9 @@ indexed 4 KiB rows on a 64 MiB volume, run
 
 Use `--cache-bytes 4194304` for a 4 MiB block cache per tree. Add
 `--sync-compaction` to measure inline compaction with the same schedule.
+Use `--fence-s3` to run a five-round split-brain zombie-writer fencing test
+against either the mock or live S3, and `--fault-seeds N` to run `N` seeded
+deterministic fault-injection rounds on the mock store.
 
 Each wipe disables writes during SQLite close, abandons the local
 image and any spill file, then checks the contents of
@@ -563,60 +595,72 @@ writes (`If-Match` CAS) took ~310 ms, reflecting R2's durable write path from a
 residential link; the initial `If-None-Match: *` create also includes DNS/TLS
 setup.
 
-Next, wiped-disk SQLite drills ran against live Cloudflare R2 on a 64 MiB
-sparse volume (`blocks=16384`, `seed=1`, background compaction enabled) across
-Small, Medium and Huge scales plus a `DELETE + EXTRA` baseline. Every wipe
-deleted the local directory, took over from a fresh owner, passed
-`PRAGMA integrity_check`, and matched every acknowledged row and payload byte
-with zero data loss:
+Next, `millefeuille-wipe-drill --fence-s3` ran five consecutive split-brain
+rounds against live R2: Owner `k` committed `5` rows and paused, Owner `k+1`
+took over and advanced the head, and Owner `k` woke up and attempted a zombie
+SQLite commit. Every zombie commit (`5/5`) was rejected with `error.Fenced`
+via live R2 `If-Match` `412 Precondition Failed`, leaving all `25/25`
+legitimate rows intact and `PRAGMA integrity_check = ok` (`49.8 s`, `145`
+PUTs, `173` GETs, `94` DELETEs).
 
-| Live R2 tier (`weur`, 64 MiB) | Mode & payload | Rows | Wipes | Lost | Live / res. blocks | Cache evictions | Commit p50 / p95 / p99 / max (ms) | TPS | Cold p50 / max (s) | PUT / GET / DELETE |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | --- |
-| Baseline | `DELETE + EXTRA`, 0 B | 10 | 2 | 0 | 4 / 4 | 0 | 1904.9 / 3678.7 / 3678.7 / 3678.7 | 0.47 | 1.87 / 2.40 | 137 / 66 / 91 |
-| Small | `WAL + FULL`, 0 B | 50 | 5 | 0 | 102 / 102 | 0 | 504.0 / 994.6 / 3247.0 / 3247.0 | 1.67 | 2.51 / 3.33 | 173 / 161 / 113 |
-| Medium | `WAL + FULL`, 4 KiB + idx, 4 MiB cache | 200 | 10 | 0 | 1235 / 1024 | 459 | 475.9 / 908.7 / 3972.5 / 4252.4 | 1.65 | 4.31 / 6.69 | 646 / 483 / 427 |
-| Huge | `WAL + FULL`, 8 KiB + idx, 4 MiB cache | 500 | 15 | 0 | 2060 / 1024 | 12,414 | 491.4 / 906.2 / 4045.9 / 7867.6 | 1.59 | 5.53 / 8.43 | 1575 / 1073 / 1045 |
+Wiped-disk SQLite drills then ran against live Cloudflare R2 across Small,
+Medium, Huge and Giga scales plus a `DELETE + EXTRA` baseline (`seed=1`,
+background compaction enabled). Every wipe deleted the local directory, took
+over from a fresh owner, passed `PRAGMA integrity_check`, and matched every
+acknowledged row and payload byte with zero data loss:
 
-Key observations across the Small, Medium and Huge live R2 runs:
+| Live R2 tier (`weur`) | Mode & payload | Rows | Wipes | Lost | Live / res. blocks (~MiB) | Cache evictions | Commit p50 / p95 / p99 / max (ms) | TPS | Cold p50 / max (s) | PUT / GET / DELETE |
+| --- | --- | ---: | ---: | ---: | --- | ---: | --- | ---: | --- | --- |
+| Baseline (64 MiB) | `DELETE + EXTRA`, 0 B | 10 | 2 | 0 | 4 / 4 (<0.1) | 0 | 1904.9 / 3678.7 / 3678.7 / 3678.7 | 0.47 | 1.87 / 2.40 | 137 / 66 / 91 |
+| Small (64 MiB) | `WAL + FULL`, 0 B | 50 | 5 | 0 | 102 / 102 (0.4) | 0 | 504.0 / 994.6 / 3247.0 / 3247.0 | 1.67 | 2.51 / 3.33 | 173 / 161 / 113 |
+| Medium (64 MiB) | `WAL + FULL`, 4 KiB + idx, 4 MiB cache | 200 | 10 | 0 | 1,235 / 1,024 (4.8) | 459 | 475.9 / 908.7 / 3972.5 / 4252.4 | 1.65 | 4.31 / 6.69 | 646 / 483 / 427 |
+| Huge (64 MiB) | `WAL + FULL`, 8 KiB + idx, 4 MiB cache | 500 | 15 | 0 | 2,060 / 1,024 (8.0) | 12,414 | 491.4 / 906.2 / 4045.9 / 7867.6 | 1.59 | 5.53 / 8.43 | 1,575 / 1,073 / 1,045 |
+| Giga (128 MiB) | `WAL + FULL`, 16 KiB + idx, 4 MiB cache | 1,500 | 20 | 0 | 7,119 / 1,024 (27.8) | 229,514 | 792.7 / 1455.0 / 10386.6 / 38626.4 | 0.98 | 15.10 / 23.93 | 4,690 / 3,021 / 3,124 |
+
+Key observations across the live R2 tiers:
 
 - Switching from `DELETE + EXTRA` (`4` remote flushes/commit) to exclusive
   `WAL + FULL` (`1` remote flush/commit) cut live R2 commit p50 by **~4×**.
-- Growing the live database **20×** from `102` blocks (~408 KiB) to `2,060`
-  blocks (~8.0 MiB, twice the `4 MiB` cache cap) with `12,414` evictions and
-  `4,120` spill reloads kept commit `p50` (`476–504 ms`) and `p95`
-  (`906–995 ms`) nearly flat because sparse `BlockTree` delta commits touch
-  only modified pages and network RTT dominates.
-- Cold-start time grows with compacted base size (`2.51 s` p50 at ~408 KiB →
-  `5.53 s` p50 at ~8.0 MiB over a residential uplink), and `p99` latency
-  (`3.2–4.0 s`) reflects commits that overlap background compaction cleanup.
+- Growing the live database from `0.4 MiB` to `8.0 MiB` kept commit `p50` flat
+  (`476–504 ms`) because sparse `BlockTree` delta commits touch only modified
+  pages. At `27.8 MiB` (`7×` larger than the `4 MiB` RAM cap, `229,514`
+  evictions, `145,437` spill reloads, `673 MiB` uploaded and `1.25 GiB`
+  downloaded), larger `16 KiB` deltas and cache spill activity raised `p50` to
+  `792.7 ms` and `p99` to `10.39 s` during compaction cleanup, with `0` lost
+  rows across all `20` full wipes.
+- Cold-start time scales with compacted base size (`2.51 s` at `0.4 MiB`,
+  `5.53 s` at `8.0 MiB`, `15.10 s` p50 at `27.8 MiB` over a residential link)
+  and drops sharply immediately after a compaction (wipe 19 used `96` GETs in
+  `20.67 s`; wipe 20 after compaction dropped to `19` GETs in `10.95 s`).
 
-#### Live Cloudflare R2 ephemeral container shootout (Millefeuille vs. Litestream)
+#### Fair 3-way live Cloudflare R2 container shootout (Millefeuille vs. Litestream)
 
 Running inside ephemeral `archlinux:base` containers (no persistent data
 volume, `docker rm -f` hard kills on the exact `seed=1` 5-wipe schedule at rows
 `9, 10, 20, 37, 40`) against the **same live Cloudflare R2 (`weur`) bucket**
-compares synchronous conditional-PUT durability against default Litestream
-`v0.5.20` (`sync-interval: 1s`, asynchronous by design):
+compares synchronous conditional-PUT durability against Litestream `v0.5.20`
+at both its default `sync-interval: 1s` and an aggressive `sync-interval: 100ms`:
 
 | Engine (ephemeral container → live R2 `weur`) | Schedule | Acknowledged | Recovered | Lost | Integrity | Commit p50 (ms) | Cold restore (s) |
 | --- | --- | ---: | ---: | ---: | --- | ---: | ---: |
-| Millefeuille (`WAL + FULL`, 64 MiB) | 40 ops, 5 wipes | 40 | 40 | **0** | ok | 534.8 | 2.86 (p50) |
-| Default Litestream `v0.5.20` (async `1s`, burst) | 40 ops, 5 wipes | 40 | 0 | **40** | no replica | local disk | 3.20 |
-| Default Litestream `v0.5.20` (async `1s`, 200 ms pace) | 40 ops, 5 wipes | 40 | 29 | **11** | ok | local disk | 1.83 |
+| Millefeuille (`WAL + FULL`, sync CAS) | 40 ops, 5 wipes | 40 | 40 | **0** | ok | 534.8 | 2.86 (p50) |
+| Litestream `v0.5.20` (default `1s`, burst) | 40 ops, 5 wipes | 40 | 0 | **40** | no replica | local disk | 2.31 |
+| Litestream `v0.5.20` (default `1s`, 200 ms pace) | 40 ops, 5 wipes | 40 | 29 | **11** | ok | local disk | 1.86 |
+| Litestream `v0.5.20` (aggressive `100ms`, burst) | 40 ops, 5 wipes | 40 | 0 | **40** | no replica | local disk | 2.36 |
+| Litestream `v0.5.20` (aggressive `100ms`, 200 ms pace) | 40 ops, 5 wipes | 40 | 29 | **11** | ok | local disk | 3.06 |
 
-In the burst run, every short-lived container committed and was killed before
-Litestream's default 1-second async upload window completed. Under 200 ms
-pacing (5 TPS), Litestream recovered 29 rows and lost 11 in-flight rows at the
-kill boundaries (`11/40`, matching the earlier local S3 container test).
-Millefeuille paid ~535 ms per unbatched single-writer commit over the network
-and lost zero acknowledged rows.
+Even tuned down to `100ms`, Litestream remains asynchronous: on WAN R2 (~250–350
+ms per S3 PUT), the upload itself takes longer than `100ms`, so hard kills
+immediately after a commit still terminate while the last transaction is
+in-flight. Only waiting for the conditional PUT before acknowledging the commit
+gives `RPO = 0`, at the cost of network latency on unbatched writes.
 
 #### Positioning and tradeoffs vs. popular alternatives
 
 - **Litestream (`v0.5`):** Wins on single-writer local latency (`< 1 ms` local
-  WAL) when losing the last ~1 s of commits on a hard kill is acceptable;
-  Millefeuille wins when `RPO = 0` and strict conditional-PUT single-writer
-  fencing are required on ephemeral disks.
+  WAL) when losing the last commits on a hard kill is acceptable; Millefeuille
+  wins when `RPO = 0` and strict conditional-PUT single-writer fencing are
+  required on ephemeral disks.
 - **Cloudflare D1 / Durable Objects SQLite:** Faster and simpler inside pure
   Cloudflare Workers (`1–15 ms`, managed storage up to 10 GB per DB/DO), but
   tied to Cloudflare's runtime API. Millefeuille gives standard Linux
@@ -633,159 +677,24 @@ and lost zero acknowledged rows.
 - **R2 FUSE mounts (`s3fs` / Sandbox mount):** Useful for files and artifacts,
   but unsafe and slow for SQLite random page writes and `fsync` barriers.
 
-### Background compaction on a 64 MiB volume
+#### Design evolution notes (format v1 → v2 and async compaction)
 
-This comparison used Zig 0.17.1 in safe mode on Linux x86_64 with an
-Intel Core Ultra 9 288V. Each run committed 2,500 indexed rows in
-exclusive WAL mode. All eight restarts passed integrity and byte checks.
-No acknowledged rows were lost. The final image held 6,199 live blocks.
-
-```sh
-./zig-out/bin/millefeuille-wipe-drill --mock --mode wal --ops 2500 --wipes 8 \
-  --seed 1 --blocks 16384 --payload-bytes 8192 --compact-after 32
-```
-
-The delay column gives the mock delay per operation in milliseconds.
-Only the 4 MiB run set a cache limit.
-
-| Mode | Threshold | Delay | Commit p50 / p95 / p99 / max (µs) | TPS | Cold p50 / max (µs) | Bases published | PUT / GET / DELETE |
-| --- | ---: | ---: | --- | ---: | --- | ---: | --- |
-| Inline | 32 | 0 | 175 / 617 / 20870 / 28095 | 1336.67 | 21993 / 28696 | 79 | 7662 / 120 / 5103 |
-| Async | 32 | 0 | 210 / 2336 / 32846 / 53711 | 901.23 | 24095 / 52134 | 74 | 7736 / 2980 / 5177 |
-| Async (4 MiB) | 32 | 0 | 224 / 2320 / 38069 / 62832 | 796.34 | 24536 / 33731 | 74 | 7736 / 2980 / 5177 |
-| Inline | 96 | 0 | 194 / 413 / 8804 / 29569 | 2275.17 | 25817 / 31648 | 26 | 7662 / 440 / 5103 |
-| Async | 96 | 0 | 238 / 386 / 4503 / 57374 | 1952.56 | 33515 / 38387 | 22 | 7684 / 3683 / 5125 |
-| Inline | 32 | 1 | 3927 / 4641 / 78023 / 90261 | 160.27 | 47293 / 67561 | 79 | 7662 / 120 / 5103 |
-| Async | 32 | 1 | 3837 / 10280 / 43135 / 212889 | 179.47 | 82415 / 125952 | 75 | 7739 / 3102 / 5180 |
-
-At 32 deltas without delay, the writer can reach the 64-delta limit
-before the worker finishes replay. Background compaction raised p99
-in that run. With a 1 ms delay or a threshold of 96, p99 fell. Each
-rebuild still costs extra GETs, and deleting superseded objects after
-publication still takes time in the foreground.
-
-The 4 MiB run ended with 1,024 resident blocks, 65,402 hits,
-51,455 misses and 82,734 evictions. This host used tmpfs for
-`/tmp`. The drill verified the slot limit and recovery with spill. It did
-not measure physical disk performance or total process memory.
-
-### Earlier inline compaction measurements on a 64 MiB sparse volume
-
-Both runs used the in-memory mock with no delay, 16,384 blocks, five
-wipes, seed 1 and compaction every eight batches. Each restart passed
-integrity and row checks. The host ran Linux x86_64 on an Intel Core
-Ultra 9 288V with Zig 0.17.1 in safe mode and SQLite 3.55.0.
-
-| Rows | Payload bytes | Lost | Live blocks | Commit batches | Commit p50 / p95 / p99 / max (µs) | TPS | Cold p50 / max (µs) | PUT / GET / DELETE |
-| ---: | ---: | ---: | ---: | ---: | --- | ---: | --- | --- |
-| 40 | 0 | 0 | 82 | 40 | 351 / 729 / 890 / 890 | 2393.80 | 1442 / 2884 | 141 / 36 / 91 |
-| 200 | 4096 | 0 | 1234 | 203 | 409 / 4120 / 5057 / 5824 | 1083.81 | 8164 / 10606 | 633 / 25 / 419 |
-
-The second run also maintained the index on `value`. SQLite can issue
-extra syncs during a WAL checkpoint, so commit batches can exceed the
-row count.
-
-#### Sparse scaling, larger indexed DBs, and simulated R2 RTT (format v2)
-
-Varying `--blocks` on the local mock (exclusive WAL, 40 inserts, 5 wipes,
-seed 1, `compact_after=8`) shows that sparse `BlockTree` + incremental
-Merkle hashing removes the dense volume-size penalty (at 64 MiB, commit
-p50 dropped from 15.1 ms in format v1 to 0.21 ms in format v2):
-
-| Volume size | Blocks | Lost | Live blocks | Commit p50 / p95 / p99 (µs) | TPS | Cold p50 / max (µs) | Cold GETs |
-| --- | ---: | ---: | ---: | --- | ---: | --- | --- |
-| 1 MiB | 256 | 0 | 81 | 102 / 367 / 469 | 6902.52 | 487 / 876 | 4–10 |
-| 4 MiB | 1024 | 0 | 82 | 129 / 385 / 660 | 5696.58 | 799 / 1262 | 4–10 |
-| 16 MiB | 4096 | 0 | 82 | 153 / 375 / 652 | 5206.45 | 762 / 1149 | 4–10 |
-| 64 MiB | 16384 | 0 | 82 | 210 / 413 / 567 | 4118.31 | 968 / 1363 | 4–10 |
-
-Larger indexed workloads on 64 MiB and 128 MiB sparse volumes (`PRAGMA
-integrity_check = ok` and exact payload verification on every restart).
-With `compact_after=32`, compaction fires on ~3% of batches, keeping both
-p50 and p95 below 0.65 ms while isolating base-encoding cost to p99:
-
-| Volume | Rows | Payload | Compact after | Wipes | Live blocks (~MiB) | Lost | Commit p50 / p95 / p99 / max (µs) | TPS | Cold p50 / max (µs) | PUT / GET / DELETE |
-| --- | ---: | ---: | ---: | ---: | --- | ---: | --- | ---: | --- | --- |
-| 64 MiB | 250 | 4096 | 16 | 5 | 1242 (~5.0 MiB) | 0 | 291 / 2927 / 6218 / 6732 | 1674.83 | 8707 / 10793 | 789 / 60 / 523 |
-| 64 MiB | 1000 | 4096 | 16 | 5 | 2109 (~8.4 MiB) | 0 | 170 / 5708 / 8200 / 11231 | 1541.45 | 13708 / 15947 | 3069 / 62 / 2043 |
-| 64 MiB | 1000 | 8192 | 16 | 5 | 3094 (~12.4 MiB) | 0 | 222 / 9978 / 12852 / 20485 | 1057.03 | 17752 / 18635 | 3078 / 42 / 2049 |
-| 64 MiB | 5000 | 0 | 32 | 10 | 1032 (~4.1 MiB) | 0 | 90 / 233 / 5525 / 10829 | 3550.28 | 8908 / 11632 | 15116 / 154 / 10071 |
-| 64 MiB | 2500 | 8192 | 32 | 8 | 6192 (~24.8 MiB) | 0 | 185 / 513 / 20975 / 28997 | 1279.56 | 29717 / 36662 | 7662 / 123 / 5103 |
-| 128 MiB | 2000 | 8192 | 32 | 8 | 5164 (~20.7 MiB) | 0 | 186 / 635 / 18155 / 26458 | 1381.47 | 19686 / 32162 | 6135 / 183 / 4085 |
-
-Adding `--delay-ms 25` on a 64 MiB sparse volume (`compact_after=8`) shows
-that network RTT dominates over local hashing:
-
-| Mode (64 MiB, 25 ms mock RTT) | Rows | Payload | Wipes | Lost | Batches | Commit p50 / p95 / p99 (ms) | TPS | Cold p50 / max (ms) | PUT / GET / DELETE |
-| --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | --- | --- |
-| DELETE + EXTRA | 10 | 0 | 2 | 0 | 40 | 307.5 / 508.6 / 508.6 | 2.47 | 101.7 / 204.1 | 135 / 10 / 89 |
-| Exclusive WAL + FULL | 20 | 0 | 3 | 0 | 20 | 77.1 / 278.7 / 279.0 | 9.42 | 231.3 / 256.3 | 79 / 21 / 51 |
-| Exclusive WAL + FULL | 20 | 4096 | 3 | 0 | 20 | 77.3 / 278.9 / 280.5 | 9.39 | 258.3 / 285.6 | 82 / 24 / 53 |
-
-#### Estimated R2 request cost per 100,000 commits
-
-These estimates cover inline compaction. Each published batch issues
-3 Class A PUTs (payload, commit record and conditional `head` update).
-Background compaction adds a PUT per uploaded base and GETs for the
-previous base and each input delta. Publishing a ready base during
-close without pending writes adds two PUTs for the commit and head.
-At Cloudflare R2 list pricing beyond the monthly free tier (1M Class A PUTs
-at $4.50/M, 10M Class B GETs at $0.36/M, DELETEs and egress $0):
-
-- **Exclusive WAL + FULL (1 batch/commit):** 300,000 PUTs per 100k single-writer
-  commits ($0 within free tier, $1.35 at list price). Group-committing `N`
-  concurrent callers divides PUTs by `N`.
-- **DELETE + EXTRA (4 batches/commit):** 1,200,000 PUTs per 100k single-writer
-  commits ($5.40 at list price).
-- **Cold starts (`4–17` GETs each):** 10,000 restarts use 40k–170k GETs
-  ($0 within free tier, $0.01–$0.06 at list price).
-
-### Earlier measurements with remote format version 1
-
-The following measurements used the original full-image digest on Linux
-x86_64 with Zig 0.17.1 in safe mode and SQLite 3.55.0. The first two runs
-used the default 4 MiB volume, seed 1 and no mock delay. Each
-restart passed integrity and row checks. Timings depend on the host.
-
-| Mode | Rows | Wipes | Lost | Commit batches | Commit p50 / p95 / max (µs) | TPS | Cold start (µs) | PUT / GET / DELETE |
-| --- | ---: | ---: | ---: | ---: | --- | ---: | --- | --- |
-| DELETE + EXTRA | 20 | 4 | 0 | 80 | 4436 / 5148 / 6330 | 216.65 | 1588–1999 | 257 / 20 / 169 |
-| Exclusive WAL + FULL | 30 | 5 | 0 | 30 | 1075 / 2032 / 2216 | 819.29 | 1744–1961 | 111 / 30 / 71 |
-
-#### Cold-start scaling, simulated R2 RTT, and container comparison
-
-Varying `--blocks` on the local mock (exclusive WAL, 40 inserts, 5 wipes,
-seed 1, `compact_after=8`) shows full-image BLAKE3 hashing scaling with
-volume size while cold-start GET count stays bounded (`4–10` GETs):
-
-| Volume size | Blocks | Lost | Commit p50 / p95 (µs) | TPS | Cold start (µs) | Cold GETs | PUT / GET / DELETE |
-| --- | ---: | ---: | --- | ---: | --- | --- | --- |
-| 1 MiB | 256 | 0 | 487 / 1321 | 1702.81 | 858–1461 | 4–10 | 141 / 36 / 91 |
-| 4 MiB | 1024 | 0 | 1050 / 2082 | 830.46 | 1871–2012 | 4–10 | 141 / 36 / 91 |
-| 16 MiB | 4096 | 0 | 4057 / 7654 | 216.06 | 5239–5733 | 4–10 | 141 / 36 / 91 |
-
-Adding `--delay-ms 25` to model a 25 ms per-request R2 round trip on a
-4 MiB volume highlights the cost of SQLite's four sequential syncs in
-DELETE mode versus one sync in exclusive WAL:
-
-| Mode (25 ms mock RTT) | Rows | Wipes | Lost | Commit batches | Commit p50 / p95 (ms) | TPS | Cold start (ms) | PUT / GET / DELETE |
-| --- | ---: | ---: | ---: | ---: | --- | ---: | --- | --- |
-| DELETE + EXTRA | 10 | 2 | 0 | 40 | 335.5 / 541.6 | 2.36 | 108.2–214.4 | 135 / 10 / 89 |
-| Exclusive WAL + FULL | 20 | 3 | 0 | 20 | 80.2 / 284.8 | 9.12 | 134.2–260.6 | 79 / 21 / 51 |
-
-Repeating the drill inside ephemeral Docker containers (`archlinux:base`,
-`--rm`, no persistent data mount) over a precondition-enforcing HTTP SigV4
-S3 endpoint, and running default Litestream v0.5.20 (`sync-interval: 1s`,
-asynchronous by design) inside ephemeral containers across the exact same
-`seed=1` wipe points (`9, 10, 20, 37, 40`) with `docker rm -f` hard kills
-and fresh-container `litestream restore`:
-
-| Engine (ephemeral container) | Schedule | Acknowledged | Recovered | Lost | Integrity | Commit p50 (ms) | TPS |
-| --- | --- | ---: | ---: | ---: | --- | ---: | ---: |
-| Millefeuille (`DELETE + EXTRA`, HTTP S3) | 20 ops, 4 wipes | 20 | 20 | **0** | ok | 29.00 | 33.74 |
-| Millefeuille (`WAL + FULL`, HTTP S3) | 40 ops, 5 wipes | 40 | 40 | **0** | ok | 7.22 | 114.35 |
-| Default Litestream v0.5.20 (async `1s`, burst) | 40 ops, 5 wipes | 40 | 4 | **36** | ok | local disk | — |
-| Default Litestream v0.5.20 (async `1s`, 200 ms pace) | 40 ops, 5 wipes | 40 | 29 | **11** | ok | local disk | — |
+- **Sparse Merkle `BlockTree` (format v1 → v2):** Replacing dense full-image
+  BLAKE3 hashing with sparse nonzero page storage and incremental page-tree
+  hashing cut 64 MiB mock commit `p50` **72×** (`15.1 ms → 0.21 ms`), raised
+  single-writer mock throughput from `58` to `4,118 TPS`, and reduced idle RAM
+  from `64 MiB` to `~328 KiB`.
+- **Inline vs. background compaction:** On a 64 MiB mock volume (`2,500` indexed
+  `8 KiB` rows, `6,199` live blocks), background compaction cut `p99` latency
+  by `44.7%–48.9%` whenever the delta threshold or network delay prevented
+  backpressure (`compact_after=96` at 0 ms: `8.80 ms → 4.50 ms`; `compact_after=32`
+  at 1 ms delay: `78.0 ms → 43.1 ms`), while trading extra GETs for background
+  replay and leaving superseded-object deletes on the foreground path.
+- **Estimated R2 list-price cost:** At Cloudflare R2 rates beyond the monthly
+  free tier (`$4.50`/M Class A PUTs, `$0.36`/M Class B GETs, `$0` DELETEs and
+  egress), unbatched exclusive `WAL + FULL` costs `$1.35` per 100k commits
+  (`3` PUTs/commit), while `128`-writer group commit drops measured Class A
+  cost to **`$0.021` per 100k flushes** (`0.0478` PUTs/flush).
 
 ### Target container limits (Cloudflare Containers)
 
