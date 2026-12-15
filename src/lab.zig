@@ -22,7 +22,7 @@ pub const Geometry = struct {
     segment_max_bytes: u64 = types.default_specimen_segment_bytes,
     capacity_bytes: u64 = 0,
 
-    fn valid(self: Geometry) bool {
+    pub fn valid(self: Geometry) bool {
         return self.block_count > 0 and self.block_count <= std.math.maxInt(u64) / types.block_size and
             self.segment_max_bytes >= Record.write_size + Record.seal_size and
             self.segment_max_bytes <= std.math.maxInt(i64) and

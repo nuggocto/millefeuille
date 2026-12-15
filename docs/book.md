@@ -5,7 +5,7 @@ Updated whenever behavior, layout, setup, or operation changes.
 
 ## Status
 
-Millefeuille supports replication and online migration between lab volumes.
+Millefeuille supports replication, online migration and verified backups.
 The synchronous Zig API supports writes, discards, durable flush, FUA,
 checkpoints, COW snapshots, incremental compaction, reader pins, GC and
 capacity limits. The same engine runs on Linux files and the seeded
@@ -153,6 +153,44 @@ before serving writes. If the destination owns the lease, reopen the
 target volume with the follower server stopped and call
 `Migration.completePromotion(allocator, volume, &authority, target_owner, mode, link)`.
 See [cutover recovery](decisions/0011-online-migration.md).
+
+## Online backup and restore
+
+Initialize a separate empty object directory with
+`LocalObjectStore.init(allocator, storage)`. On subsequent runs use
+`LocalObjectStore.open(storage)`. Keep the instance at a stable address
+and call `close()` when done. Its `store()` method returns the same
+`ObjectStore` interface used by backup and restore. The caller owns
+buffers returned by `get`. Keys are flat names. Put refuses overwrites
+and deleting a missing key succeeds.
+
+1. Choose a fresh positive `Backup.BackupId`. Call
+   `Backup.begin(allocator, volume, local.store(), id, epoch)` with
+   the current write epoch, or `null` for an unfenced volume. Reserve
+   one free snapshot slot. Record `job.baseline` for cleanup if the
+   process exits during upload.
+2. Call `job.step()` until it returns `.committed`, or use `job.run()`.
+   Between steps, the source can accept writes, discard blocks, change
+   snapshots, compact and collect garbage. The backup retains exactly
+   the live image and user snapshots from the start. GC can reclaim
+   their old segments once the job releases its read pin.
+3. Call `job.abort()` on cancellation or error before closing the
+   source or changing epochs. It is safe after completion. A failed
+   publication can leave reusable objects. After a lost reply check
+   `Backup.readManifest(allocator, store, id)`. A source crash or
+   cleanup error can leave the temporary snapshot for the owner to
+   delete after recovery.
+4. Call `Backup.restore(allocator, fresh_storage, store, id)` in a
+   fresh empty lab directory. Close the returned volume normally.
+   Restore verifies every image and preserves geometry, volume ID,
+   epoch, snapshot IDs and the highest user snapshot ID, including
+   deleted IDs. The new log has independent sequence numbers.
+
+Missing objects return `BackupIncomplete`. Damaged data returns
+`CorruptBackup`. A failed restore can leave staged files in the
+destination. Use a new empty directory for a retry. The ordinary volume
+manifest only appears after verification. See the
+[format and publication rules](decisions/0012-online-backup-and-restore.md).
 
 ## Snapshots
 
@@ -393,6 +431,11 @@ Run `zig test src/migration_test.zig --test-filter migration_test.test`
 for the Unix socket migration and reverse replication test, 16 seeded
 workloads and crashes at each authority and target I/O during commit.
 
+Backup tests cover writes and snapshot deletion during upload, GC,
+deduplication and restore on both storage backends. They interrupt each
+manifest publication and restore I/O, remove and corrupt referenced
+objects and inject allocation failures during capture and restore.
+
 ### Linux crash lab
 
 The runner uses private directories under `/tmp`. It kills children after
@@ -535,3 +578,5 @@ page. Further writes to that private page need no copy.
 [0010. Replicate an ordered prefix and bound resync](decisions/0010-replication-and-resync.md)
 
 [0011. Verify the live image and fence the source before promotion](decisions/0011-online-migration.md)
+
+[0012. Pin backup images and publish verified restores last](decisions/0012-online-backup-and-restore.md)

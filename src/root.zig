@@ -1,3 +1,6 @@
+pub const ObjectStore = @import("object_store.zig");
+pub const LocalObjectStore = ObjectStore.LocalObjectStore;
+pub const Backup = @import("backup.zig");
 pub const Migration = @import("migration.zig");
 pub const ReplTransport = @import("repl_transport.zig");
 pub const Replication = @import("replication.zig");
@@ -22,6 +25,9 @@ pub const SimStorage = @import("storage_sim.zig");
 pub const Manifest = @import("manifest.zig");
 
 test {
+    _ = ObjectStore;
+    _ = Backup;
+    _ = @import("backup_test.zig");
     _ = Migration;
     _ = @import("migration_test.zig");
     _ = ReplTransport;

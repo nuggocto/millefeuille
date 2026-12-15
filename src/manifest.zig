@@ -6,6 +6,7 @@ const Manifest = @This();
 const types = @import("types.zig");
 
 const path = "manifest.mf";
+const staging = "restore.tmp";
 const magic = "MILLEMF1";
 const version = 2;
 const Slot = [4096]u8;
@@ -100,6 +101,7 @@ storage: Storage,
 file: Storage.File,
 record: Record,
 copies: Copies,
+staged: bool = false,
 state: enum { recovered, ready, recovery_required },
 
 fn select(copies: Copies) !Record {
@@ -132,10 +134,14 @@ fn select(copies: Copies) !Record {
 }
 
 pub fn create(storage: Storage, initial: Record) !Manifest {
+    return createInitial(storage, initial, false);
+}
+
+pub fn createInitial(storage: Storage, initial: Record, staged: bool) !Manifest {
     if (!initial.valid() or initial.generation.value != 0 or initial.durable_seq.value != 0)
         return error.InvalidRecord;
 
-    const file = try storage.createFile(path);
+    const file = try storage.createFile(if (staged) staging else path);
     errdefer storage.closeFile(file) catch {};
 
     try storage.ftruncate(file, file_size);
@@ -150,8 +156,16 @@ pub fn create(storage: Storage, initial: Record) !Manifest {
         .file = file,
         .record = initial,
         .copies = @splat(initial),
+        .staged = staged,
         .state = .ready,
     };
+}
+
+pub fn finishRestore(self: *Manifest) !void {
+    if (!self.staged or self.state != .ready) return error.InvalidRestore;
+    try self.storage.rename(staging, path);
+    try Storage.requireSync(self.storage.fsyncDir());
+    self.staged = false;
 }
 
 pub fn open(storage: Storage, volume_id: VolumeId) !Manifest {
