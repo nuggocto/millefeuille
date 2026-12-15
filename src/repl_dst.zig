@@ -45,7 +45,7 @@ const Machine = struct {
     }
 };
 
-const SimNetwork = struct {
+pub const SimNetwork = struct {
     const Fault = enum { online, partition, drop, lose_ack, duplicate, delay };
 
     follower: *Follower,
@@ -56,7 +56,7 @@ const SimNetwork = struct {
     reordered: bool = false,
     duplicated: bool = false,
 
-    fn link(self: *SimNetwork) Repl.Link {
+    pub fn link(self: *SimNetwork) Repl.Link {
         return .{ .context = self, .exchange = exchange };
     }
 

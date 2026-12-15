@@ -52,8 +52,12 @@ pub const Server = struct {
     thread: ?std.Thread = null,
 
     pub fn start(self: *Server, io: std.Io, follower: *Repl.Follower, path: []const u8) !void {
+        if (follower.serving) return error.TargetBusy;
+
         self.* = .{ .io = io, .follower = follower, .listener = try Socket.Listener.listen(path, 1) };
         errdefer self.listener.deinit() catch {};
+        follower.serving = true;
+        errdefer follower.serving = false;
         self.thread = try std.Thread.spawn(.{}, run, .{self});
     }
 
@@ -66,6 +70,7 @@ pub const Server = struct {
         self.mutex.unlock(self.io);
 
         thread.join();
+        self.follower.serving = false;
         self.thread = null;
         try self.listener.deinit();
     }

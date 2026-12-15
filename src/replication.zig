@@ -27,6 +27,7 @@ pub const Follower = struct {
     durable_seq: u64,
     needs_resync: bool,
     failed: bool = false,
+    serving: bool = false,
     session: ?Wire.Begin = null,
     next_block: u64 = 0,
 
@@ -206,6 +207,7 @@ pub const Primary = struct {
     replica_received_seq: u64 = 0,
     replica_durable_seq: u64 = 0,
     fenced: bool = false,
+    cutover_pending: bool = false,
     snapshot: ?Snapshot = null,
     repairs: usize = 0,
     resyncs: usize = 0,
@@ -251,6 +253,7 @@ pub const Primary = struct {
             return error.Fenced;
         }
         if (self.volume.state != .healthy) return error.RecoveryRequired;
+        if (self.cutover_pending) return error.CutoverInProgress;
     }
 
     pub fn frontiers(self: *const Primary) Frontiers {
