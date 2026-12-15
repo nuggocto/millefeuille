@@ -1,3 +1,7 @@
+pub const Remote = @import("remote/volume.zig");
+pub const RemoteStore = @import("remote/remote_store.zig");
+pub const RemoteFormat = @import("remote/format.zig");
+pub const MockRemoteStore = RemoteStore.MockRemoteStore;
 pub const R2 = @import("backup/r2.zig");
 pub const CfR2Store = @import("backup/cf_r2.zig");
 pub const ObjectStore = @import("backup/object_store.zig");
@@ -27,6 +31,11 @@ pub const SimStorage = @import("engine/storage_sim.zig");
 pub const Manifest = @import("engine/manifest.zig");
 
 test {
+    _ = Remote;
+    _ = RemoteStore;
+    _ = RemoteFormat;
+    _ = MockRemoteStore;
+    _ = @import("remote/remote_test.zig");
     _ = R2.SigV4;
     _ = CfR2Store;
     _ = @import("backup/r2_test.zig");

@@ -1,0 +1,523 @@
+const std = @import("std");
+const testing = std.testing;
+const allocator = testing.allocator;
+const io = testing.io;
+const Remote = @import("volume.zig");
+const RemoteStore = @import("remote_store.zig");
+const Mock = RemoteStore.MockRemoteStore;
+const Format = @import("format.zig");
+const Reference = @import("../engine/reference.zig");
+
+const config = Remote.Config{ .volume_id = 19, .block_count = 16, .owner_id = 17 };
+const a: Remote.Block = @splat('A');
+const b: Remote.Block = @splat('B');
+
+fn expectBlock(volume: *Remote, id: u64, expected: *const Remote.Block) !void {
+    var data: Remote.Block = undefined;
+    try volume.read(id, &data);
+    try testing.expectEqualSlices(u8, expected, &data);
+}
+
+test "remote flush, discard and close recover the same blocks as the reference model" {
+    var mock = Mock.init(allocator, io);
+    defer mock.deinit();
+    const store = mock.store();
+    var model = try Reference.init(allocator, config.block_count);
+    defer model.deinit();
+
+    {
+        const volume = try Remote.create(allocator, store, config);
+
+        try testing.expectError(error.ObjectAlreadyExists, Remote.create(allocator, store, config));
+        try testing.expectEqual(try model.write(5, &a), try volume.write(5, &a));
+        try expectBlock(volume, 5, &a);
+        try testing.expectEqual(model.flush(), try volume.flush());
+        try testing.expectEqual(try model.write(4, &b), try volume.write(4, &b));
+        try testing.expectEqual(try model.discard(5), try volume.discard(5));
+        try testing.expectEqual(model.logicalDigest(), volume.logicalDigest());
+        try volume.close();
+    }
+
+    const fresh = try Remote.open(allocator, store, config);
+    defer fresh.abandon();
+
+    try testing.expectEqual(3, fresh.durable_seq);
+    try testing.expectEqual(model.logicalDigest(), fresh.logicalDigest());
+    try expectBlock(fresh, 4, &b);
+    try expectBlock(fresh, 5, &Format.zero);
+    try expectBlock(fresh, 0, &Format.zero);
+}
+
+test "remote mock changes opaque tags even on identical overwrites" {
+    var mock = Mock.init(allocator, io);
+    defer mock.deinit();
+    const store = mock.store();
+
+    const first = try store.putConditional(allocator, "key", "x", .if_absent);
+    defer allocator.free(first);
+    const second = try store.putConditional(allocator, "key", "x", .{ .if_match = first });
+    defer allocator.free(second);
+
+    try testing.expect(!std.mem.eql(u8, first, second));
+    try testing.expectError(error.PreconditionFailed, store.putConditional(allocator, "key", "x", .{ .if_match = first }));
+    try testing.expectError(error.ObjectAlreadyExists, store.putConditional(allocator, "key", "x", .if_absent));
+    try testing.expectEqual(2, mock.stats().precondition_failures);
+}
+
+test "remote occupied head refuses open and takeover fences the previous epoch even with the same owner" {
+    var mock = Mock.init(allocator, io);
+    defer mock.deinit();
+    const store = mock.store();
+
+    const old = try Remote.create(allocator, store, config);
+    _ = try old.write(1, &a);
+    _ = try old.flush();
+    try testing.expectError(error.HeadOccupied, Remote.open(allocator, store, config));
+
+    const winner = try Remote.takeover(allocator, store, config);
+    defer winner.abandon();
+    try testing.expectEqual(2, winner.head.write_epoch);
+    try expectBlock(winner, 1, &a);
+
+    _ = try old.write(1, &b);
+    try testing.expectError(error.Fenced, old.flush());
+    try testing.expectError(error.Fenced, old.write(2, &b));
+    try testing.expectError(error.Fenced, old.discard(1));
+    try testing.expectError(error.Fenced, old.flush());
+    const puts = mock.stats().puts;
+    try old.close();
+    try testing.expectEqual(puts, mock.stats().puts);
+    try expectBlock(winner, 1, &a);
+}
+
+test "remote lost head reply after publication verifies the record and resumes without replay" {
+    var mock = Mock.init(allocator, io);
+    defer mock.deinit();
+    const store = mock.store();
+
+    {
+        const volume = try Remote.create(allocator, store, config);
+        defer volume.abandon();
+        _ = try volume.write(1, &a);
+        mock.inject(.drop_put_reply_after_commit, "head");
+
+        try testing.expectEqual(1, try volume.flush());
+        try testing.expectEqual(1, volume.stats.reconciliations);
+        try testing.expectEqual(4, mock.stats().puts);
+        try testing.expectEqual(2, mock.stats().gets);
+
+        _ = try volume.write(2, &b);
+        try testing.expectEqual(2, try volume.flush());
+    }
+
+    const fresh = try Remote.takeover(allocator, store, config);
+    defer fresh.abandon();
+    try expectBlock(fresh, 1, &a);
+    try expectBlock(fresh, 2, &b);
+}
+
+test "remote lost head reply before publication preserves the prior frontier and closes admission" {
+    var mock = Mock.init(allocator, io);
+    defer mock.deinit();
+    const store = mock.store();
+    var options = config;
+    options.compact_after_deltas = 2;
+
+    const volume = try Remote.create(allocator, store, options);
+    _ = try volume.write(1, &a);
+    _ = try volume.flush();
+
+    _ = try volume.write(1, &b);
+    mock.inject(.drop_put_reply_before_commit, "head");
+    try testing.expectError(error.OutcomeUnknown, volume.flush());
+    try testing.expectEqual(1, volume.durable_seq);
+    try testing.expectError(error.RecoveryRequired, volume.flush());
+    try testing.expectError(error.RecoveryRequired, volume.write(1, &b));
+    try testing.expectError(error.RecoveryRequired, volume.discard(1));
+    try volume.close();
+    try testing.expectEqual(7, mock.stats().puts);
+    try testing.expectEqual(0, mock.stats().deletes);
+    try testing.expectError(error.HeadOccupied, Remote.open(allocator, store, options));
+
+    const fresh = try Remote.takeover(allocator, store, options);
+    defer fresh.abandon();
+    try testing.expectEqual(1, fresh.durable_seq);
+    try expectBlock(fresh, 1, &a);
+}
+
+const Competitor = struct {
+    store: RemoteStore,
+
+    fn claim(ctx: *anyopaque) !void {
+        const self: *Competitor = @ptrCast(@alignCast(ctx));
+        var options = config;
+        options.owner_id += 1;
+
+        const winner = try Remote.takeover(allocator, self.store, options);
+        defer winner.abandon();
+        _ = try winner.write(1, &b);
+        _ = try winner.flush();
+    }
+};
+
+test "remote takeover immediately before head CAS preserves the winning commit" {
+    var mock = Mock.init(allocator, io);
+    defer mock.deinit();
+    const store = mock.store();
+    const volume = try Remote.create(allocator, store, config);
+    defer volume.abandon();
+
+    var competitor = Competitor{ .store = store };
+    mock.beforeHeadCas(.{ .context = &competitor, .run = Competitor.claim });
+    _ = try volume.write(1, &a);
+    try testing.expectError(error.Fenced, volume.flush());
+    try testing.expectEqual(1, mock.stats().precondition_failures);
+
+    const fresh = try Remote.takeover(allocator, store, config);
+    defer fresh.abandon();
+    try expectBlock(fresh, 1, &b);
+}
+
+const Gate = struct {
+    entered: std.Io.Event = .unset,
+    release: std.Io.Event = .unset,
+
+    const timeout = std.Io.Timeout{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } };
+
+    fn pause(ctx: *anyopaque) !void {
+        const self: *Gate = @ptrCast(@alignCast(ctx));
+        self.entered.set(io);
+        try self.release.waitTimeout(io, timeout);
+    }
+};
+
+const Writer = struct {
+    volume: *Remote,
+    id: u64,
+    accepted: std.Io.Event = .unset,
+    failure: ?anyerror = null,
+
+    fn run(self: *Writer) void {
+        self.writeAndFlush() catch |err| {
+            self.failure = err;
+            self.accepted.set(io);
+        };
+    }
+
+    fn writeAndFlush(self: *Writer) !void {
+        const block: Remote.Block = @splat(@intCast(self.id + 1));
+        const seq = try self.volume.write(self.id, &block);
+        self.accepted.set(io);
+        if (try self.volume.flush() < seq) return error.PrematureAck;
+    }
+};
+
+test "remote concurrent flushes share one next batch and recover every acknowledged block" {
+    var mock = Mock.init(allocator, io);
+    defer mock.deinit();
+    const store = mock.store();
+    var options = config;
+    options.max_unacked_bytes = 8 * @sizeOf(Remote.Block);
+
+    {
+        const volume = try Remote.create(allocator, store, options);
+        defer volume.abandon();
+        var gate: Gate = .{};
+        mock.beforeHeadCas(.{ .context = &gate, .run = Gate.pause });
+
+        var writers: [8]Writer = undefined;
+        var threads: [8]std.Thread = undefined;
+        {
+            var started: usize = 0;
+            defer for (threads[0..started]) |thread| thread.join();
+            defer gate.release.set(io);
+
+            for (&writers, 0..) |*writer, i| {
+                writer.* = .{ .volume = volume, .id = i };
+                threads[i] = try std.Thread.spawn(.{}, Writer.run, .{writer});
+                started += 1;
+                if (i == 0) try gate.entered.waitTimeout(io, Gate.timeout);
+            }
+            for (&writers) |*writer| try writer.accepted.waitTimeout(io, Gate.timeout);
+            try testing.expectError(error.UnackedLimitExceeded, volume.discard(0));
+        }
+
+        for (&writers) |*writer| {
+            if (writer.failure) |err| return err;
+        }
+        try testing.expectEqual(8, volume.stats.flushes);
+        try testing.expectEqual(2, volume.stats.batches);
+        try testing.expectEqual(7, mock.stats().puts);
+    }
+
+    const fresh = try Remote.takeover(allocator, store, options);
+    defer fresh.abandon();
+    try testing.expectEqual(8, fresh.durable_seq);
+    for (0..8) |i| {
+        const block: Remote.Block = @splat(@intCast(i + 1));
+        try expectBlock(fresh, i, &block);
+    }
+}
+
+test "remote periodic compaction keeps cold reads bounded and removes superseded objects" {
+    var mock = Mock.init(allocator, io);
+    defer mock.deinit();
+    const store = mock.store();
+    var options = config;
+    options.compact_after_deltas = 3;
+    options.max_in_flight_uploads = 1;
+
+    {
+        const volume = try Remote.create(allocator, store, options);
+        defer volume.abandon();
+        for (0..7) |i| {
+            if (i == 3) {
+                _ = try volume.discard(0);
+            } else {
+                _ = try volume.write(i, &a);
+            }
+            _ = try volume.flush();
+        }
+        try testing.expectEqual(2, volume.stats.compactions);
+        try testing.expectEqual(4, mock.count());
+    }
+
+    const before = mock.stats().gets;
+    const fresh = try Remote.takeover(allocator, store, options);
+    defer fresh.abandon();
+
+    try testing.expectEqual(mock.stats().gets - before, fresh.stats.cold_start_gets);
+    try testing.expect(fresh.stats.cold_start_gets <= 3 + options.compact_after_deltas);
+    try expectBlock(fresh, 0, &Format.zero);
+    try expectBlock(fresh, 2, &a);
+    try expectBlock(fresh, 6, &a);
+}
+
+test "remote bounds and admission budget protect the visible and durable frontiers" {
+    var mock = Mock.init(allocator, io);
+    defer mock.deinit();
+    var options = config;
+    options.max_unacked_bytes = @sizeOf(Remote.Block);
+
+    const volume = try Remote.create(allocator, mock.store(), options);
+    defer volume.abandon();
+
+    var block: Remote.Block = undefined;
+    try testing.expectError(error.OutOfBounds, volume.read(config.block_count, &block));
+    try testing.expectError(error.OutOfBounds, volume.write(config.block_count, &a));
+    try testing.expectError(error.OutOfBounds, volume.discard(config.block_count));
+    _ = try volume.write(1, &b);
+    try testing.expectError(error.UnackedLimitExceeded, volume.write(1, &a));
+    try expectBlock(volume, 1, &b);
+    try testing.expectEqual(1, try volume.flush());
+
+    _ = try volume.discard(1);
+    try expectBlock(volume, 1, &Format.zero);
+    try testing.expectEqual(2, try volume.flush());
+}
+
+fn overwrite(store: RemoteStore, key: []const u8, data: []const u8) !void {
+    const tag = try store.putConditional(allocator, key, data, .any);
+    allocator.free(tag);
+}
+
+fn damage(store: RemoteStore, key: []const u8) !void {
+    const object = try store.getWithEtag(allocator, key);
+    defer object.deinit(allocator);
+
+    object.data[object.data.len / 2] ^= 1;
+    try overwrite(store, key, object.data);
+}
+
+fn replaceLogicalDigest(volume: *Remote) !void {
+    var head = volume.head;
+    var commit = volume.commit.?;
+    head.logical_digest[0] ^= 1;
+    commit.logical_digest = head.logical_digest;
+    const record = try commit.encode(allocator);
+    defer allocator.free(record);
+
+    head.commit_digest = Format.digest(record);
+    head.commit_key = .commit(head.commit_seq, head.commit_digest);
+    try overwrite(volume.store, head.commit_key.slice(), record);
+
+    const data = try head.encode(allocator);
+    defer allocator.free(data);
+    try overwrite(volume.store, "head", data);
+}
+
+test "remote cold recovery fails closed on damaged or missing objects and an inconsistent logical digest" {
+    const Damage = enum { head, commit, delta, base, missing_commit, missing_delta, missing_base, logical };
+    for (std.enums.values(Damage)) |fault| {
+        var mock = Mock.init(allocator, io);
+        defer mock.deinit();
+        const store = mock.store();
+        var options = config;
+        options.compact_after_deltas = 2;
+
+        {
+            const volume = try Remote.create(allocator, store, options);
+            defer volume.abandon();
+            for (0..3) |id| {
+                _ = try volume.write(id, &a);
+                _ = try volume.flush();
+            }
+
+            const commit = volume.head.commit_key.slice();
+            const base = volume.commit.?.base_ref.?.key.slice();
+            const delta = volume.commit.?.deltas[0].object.key.slice();
+            switch (fault) {
+                .head => try damage(store, "head"),
+                .commit => try damage(store, commit),
+                .base => try damage(store, base),
+                .delta => try damage(store, delta),
+                .missing_commit => try store.delete(commit),
+                .missing_base => try store.delete(base),
+                .missing_delta => try store.delete(delta),
+                .logical => try replaceLogicalDigest(volume),
+            }
+        }
+        try testing.expectError(error.Corrupt, Remote.takeover(allocator, store, options));
+    }
+}
+
+test "remote malformed frames fail even with a valid outer digest" {
+    var mock = Mock.init(allocator, io);
+    defer mock.deinit();
+    const volume = try Remote.create(allocator, mock.store(), config);
+    defer volume.abandon();
+    _ = try volume.write(0, &a);
+    _ = try volume.discard(1);
+    _ = try volume.flush();
+
+    const commit = &volume.commit.?;
+    var delta = commit.deltas[0];
+    const object = try volume.store.getWithEtag(allocator, delta.object.key.slice());
+    defer object.deinit(allocator);
+    try testing.expect(object.data.len < 2 * a.len);
+
+    var blocks: [config.block_count]Remote.Block = @splat(Format.zero);
+    const Fault = enum { magic, version, crc, bounds, order, op, trailing, truncated };
+    for (std.enums.values(Fault)) |fault| {
+        const bytes = try allocator.alloc(u8, object.data.len + 1);
+        defer allocator.free(bytes);
+        @memcpy(bytes[0..object.data.len], object.data);
+        var data = bytes[0..object.data.len];
+        const header_size = 6 + 5 * 8;
+        const second = header_size + 17 + a.len;
+        switch (fault) {
+            .magic => data[0] ^= 1,
+            .version => data[4] ^= 1,
+            .crc => data[data.len - 1] ^= 1,
+            .bounds => std.mem.writeInt(u64, data[header_size + 1 ..][0..8], config.block_count, .little),
+            .order => std.mem.writeInt(u64, data[second + 9 ..][0..8], 1, .little),
+            .op => data[second] = 3,
+            .trailing => data = bytes,
+            .truncated => data = data[0 .. data.len - 1],
+        }
+        if (fault != .crc) {
+            const end = data.len - 4;
+            const crc = std.hash.crc.@"CRC-32/ISCSI".hash(data[0..end]);
+            std.mem.writeInt(u32, data[end..][0..4], crc, .little);
+        }
+        delta.object.digest = Format.digest(data);
+        delta.object.byte_len = data.len;
+        try testing.expectError(error.Corrupt, Format.applyDelta(data, commit, &delta, 0, &blocks));
+    }
+}
+
+test "remote lost reply with failed readback leaves the volume closed to new writes" {
+    var mock = Mock.init(allocator, io);
+    defer mock.deinit();
+    const store = mock.store();
+    const volume = try Remote.create(allocator, store, config);
+    defer volume.abandon();
+
+    const Drop = struct {
+        fn run(ctx: *anyopaque) !void {
+            const target: *Mock = @ptrCast(@alignCast(ctx));
+            target.inject(.fail_next_get, "head");
+            return error.OutcomeUnknown;
+        }
+    };
+    mock.beforeHeadCas(.{ .context = &mock, .run = Drop.run });
+    _ = try volume.write(0, &a);
+    try testing.expectError(error.RequestTimeout, volume.flush());
+    try testing.expectError(error.RecoveryRequired, volume.write(0, &b));
+}
+
+test "remote loopback S3 publishes and recovers with signed conditional headers" {
+    const R2 = @import("../backup/r2.zig");
+    const Server = @import("../backup/r2_test.zig").Mock;
+    var memory = std.heap.ArenaAllocator.init(allocator);
+    defer memory.deinit();
+    var server: Server = undefined;
+    var s3 = try server.start(memory.allocator());
+    defer server.listener.deinit(io);
+    defer server.stop();
+    defer s3.deinit();
+
+    s3.namespace = try R2.Namespace.init("test-bucket", "lab/drill/remote");
+    s3.timeout_ms = 5000;
+    const store = s3.remoteStore();
+    const volume = try Remote.create(allocator, store, config);
+    _ = try volume.write(3, &b);
+    _ = try volume.flush();
+    try testing.expectEqual(1, volume.stats.reconciliations);
+    try volume.close();
+
+    const fresh = try Remote.open(allocator, store, config);
+    defer fresh.abandon();
+    try expectBlock(fresh, 3, &b);
+    try testing.expectEqual(1, fresh.durable_seq);
+
+    server.stop();
+    if (server.failure) |err| return err;
+}
+
+test "remote seeded wipes replay acknowledged prefixes across epochs and compactions" {
+    var mock = Mock.init(allocator, io);
+    defer mock.deinit();
+    const store = mock.store();
+    var model = try Reference.init(allocator, config.block_count);
+    defer model.deinit();
+
+    var prng = std.Random.DefaultPrng.init(0x43ac_9801);
+    const random = prng.random();
+    var options = config;
+    options.compact_after_deltas = 4;
+    options.max_in_flight_uploads = 1;
+
+    var volume = try Remote.create(allocator, store, options);
+    for (0..24) |_| {
+        for (0..1 + random.uintLessThan(usize, 8)) |_| {
+            const id = random.uintLessThan(u64, options.block_count);
+            if (random.uintLessThan(u8, 3) == 0) {
+                try testing.expectEqual(try model.discard(id), try volume.discard(id));
+            } else {
+                const block: Remote.Block = @splat(random.int(u8));
+                try testing.expectEqual(try model.write(id, &block), try volume.write(id, &block));
+            }
+        }
+
+        switch (random.uintLessThan(u8, 4)) {
+            0 => {},
+            1 => {
+                mock.inject(.drop_put_reply_before_commit, "head");
+                try testing.expectError(error.OutcomeUnknown, volume.flush());
+            },
+            else => |mode| {
+                if (mode == 2) mock.inject(.drop_put_reply_after_commit, "head");
+                try testing.expectEqual(model.flush(), try volume.flush());
+            },
+        }
+
+        volume.abandon();
+        model.crash();
+        options.owner_id += 1;
+        volume = try Remote.takeover(allocator, store, options);
+        try testing.expectEqual(model.durable_seq, volume.durable_seq);
+        try testing.expectEqual(model.logicalDigest(), volume.logicalDigest());
+    }
+    try volume.close();
+}

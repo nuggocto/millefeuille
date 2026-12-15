@@ -7,14 +7,36 @@ const R2 = @import("r2.zig");
 const CfR2Store = @import("cf_r2.zig");
 const Drill = @import("r2_workload.zig");
 
-const Mock = struct {
+pub const Mock = struct {
     listener: net.Server,
     host: []const u8,
     objects: std.StringHashMapUnmanaged([]const u8) = .empty,
     failure: ?anyerror = null,
+    dropped_reply: bool = false,
     thread: ?std.Thread = null,
 
-    fn stop(self: *Mock) void {
+    pub fn start(self: *Mock, arena: std.mem.Allocator) !R2.S3Store {
+        const address: net.IpAddress = .{ .ip4 = .loopback(0) };
+        self.* = .{ .listener = try address.listen(io, .{}), .host = undefined };
+        errdefer self.listener.deinit(io);
+        self.host = try std.fmt.allocPrint(arena, "127.0.0.1:{d}", .{self.listener.socket.address.getPort()});
+        const endpoint = try std.mem.concat(arena, u8, &.{ "http:/", "/", self.host });
+        var s3 = try R2.S3Store.init(.{
+            .allocator = allocator,
+            .io = io,
+            .endpoint = endpoint,
+            .bucket = "test-bucket",
+            .prefix = "lab/drill/",
+            .access_key_id = "test",
+            .secret_access_key = "secret",
+            .session_token = "session",
+        });
+        errdefer s3.deinit();
+        self.thread = try std.Thread.spawn(.{}, Mock.serve, .{ self, arena });
+        return s3;
+    }
+
+    pub fn stop(self: *Mock) void {
         const thread = self.thread orelse return;
         _ = std.os.linux.shutdown(self.listener.socket.handle, std.os.linux.SHUT.RDWR);
         thread.join();
@@ -77,6 +99,13 @@ const Mock = struct {
         var result: []const u8 = "";
         switch (method) {
             .PUT => {
+                if (std.mem.endsWith(u8, key, "/remote/head")) {
+                    if (prior == null) {
+                        try testing.expect(condition == .if_absent);
+                    } else {
+                        try testing.expect(condition == .if_match);
+                    }
+                }
                 if (condition == .if_absent and prior != null) {
                     status = .precondition_failed;
                 } else if (condition == .if_match and !std.mem.eql(u8, condition.if_match, etag)) {
@@ -86,6 +115,10 @@ const Mock = struct {
                 } else {
                     if (!std.mem.endsWith(u8, key, "/head")) try testing.expect(condition == .if_absent);
                     try self.objects.put(arena, key, body);
+                    if (std.mem.endsWith(u8, key, "/remote/head") and prior != null and !self.dropped_reply) {
+                        self.dropped_reply = true;
+                        return;
+                    }
                     if (std.mem.startsWith(u8, key, "/test-bucket/lab/drill/lost/")) status = .internal_server_error;
                 }
             },
@@ -111,22 +144,9 @@ test "loopback S3 enforces conditional headers, opaque ETags and the online back
     var memory = std.heap.ArenaAllocator.init(allocator);
     defer memory.deinit();
     const arena = memory.allocator();
-    const address: net.IpAddress = .{ .ip4 = .loopback(0) };
-    var mock: Mock = .{ .listener = try address.listen(io, .{}), .host = undefined };
+    var mock: Mock = undefined;
+    var s3 = try mock.start(arena);
     defer mock.listener.deinit(io);
-    mock.host = try std.fmt.allocPrint(arena, "127.0.0.1:{d}", .{mock.listener.socket.address.getPort()});
-    const endpoint = try std.mem.concat(arena, u8, &.{ "http:/", "/", mock.host });
-    var s3 = try R2.S3Store.init(.{
-        .allocator = allocator,
-        .io = io,
-        .endpoint = endpoint,
-        .bucket = "test-bucket",
-        .prefix = "lab/drill/",
-        .access_key_id = "test",
-        .secret_access_key = "secret",
-        .session_token = "session",
-    });
-    mock.thread = try std.Thread.spawn(.{}, Mock.serve, .{ &mock, arena });
     defer mock.stop();
     defer s3.deinit();
 
@@ -137,8 +157,10 @@ test "loopback S3 enforces conditional headers, opaque ETags and the online back
     defer allocator.free(etag);
     try testing.expect(try store.exists("head"));
     try testing.expectError(error.ObjectAlreadyExists, store.put("head", "xyz"));
+    s3.timeout_ms = 5000;
     try testing.expectError(error.ObjectAlreadyExists, store.put("conflict", "x"));
     try testing.expectError(error.PreconditionFailed, s3.putConditional("head", "new", .{ .if_match = "\"wrong\"" }));
+    s3.timeout_ms = null;
     const current = try s3.getWithEtag(allocator, "head");
     defer current.deinit(allocator);
     try testing.expectEqualStrings("abc", current.data);
@@ -255,4 +277,43 @@ test "R2 rejects unsafe prefixes and buckets" {
     for ([_][]const u8{ "/lab", "lab/../escape", "-flag", "a b", "a/./b", "a\x00b" }) |prefix| {
         try testing.expectError(error.InvalidPrefix, R2.Namespace.init("test", prefix));
     }
+}
+
+test "stalled loopback S3 replies time out with distinct PUT outcomes" {
+    const address: net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+
+    const endpoint = try std.fmt.allocPrint(allocator, "http:/" ++ "/127.0.0.1:{d}", .{listener.socket.address.getPort()});
+    defer allocator.free(endpoint);
+
+    var s3 = try R2.S3Store.init(.{
+        .allocator = allocator,
+        .io = io,
+        .endpoint = endpoint,
+        .bucket = "test-bucket",
+        .access_key_id = "test",
+        .secret_access_key = "secret",
+        .timeout_ms = 50,
+    });
+    defer s3.deinit();
+
+    const Watchdog = struct {
+        fn run(server: *net.Server, done: *std.Io.Event) void {
+            done.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } }) catch {
+                _ = std.os.linux.shutdown(server.socket.handle, std.os.linux.SHUT.RDWR);
+            };
+        }
+    };
+    var done: std.Io.Event = .unset;
+    const thread = try std.Thread.spawn(.{}, Watchdog.run, .{ &listener, &done });
+    defer thread.join();
+    defer done.set(io);
+
+    const start = std.Io.Timestamp.now(io, .awake);
+    try testing.expectError(error.OutcomeUnknown, s3.putConditional("head", "abc", .if_absent));
+    try testing.expectError(error.RequestTimeout, s3.getWithEtag(allocator, "head"));
+    try testing.expectError(error.RequestTimeout, s3.store().exists("head"));
+    try testing.expectError(error.RequestTimeout, s3.store().delete("head"));
+    try testing.expect(start.durationTo(.now(io, .awake)).toMilliseconds() < 4000);
 }
