@@ -1,21 +1,26 @@
 const std = @import("std");
+const linux = std.os.linux;
 const mf = @import("millefeuille");
 const vaxis = @import("vaxis");
 const Model = @import("model.zig");
+const View = @import("view.zig");
+const Palette = @import("palette.zig");
 
 pub const std_options: std.Options = .{ .log_level = .err };
 
 const help =
-    \\Usage: millefeuille-tui --socket PATH [--interval-ms N] [--once]
+    \\Usage: millefeuille-tui --socket PATH [--interval-ms N] [--theme auto|dark|light] [--no-motion] [--once]
     \\       millefeuille-tui --help
     \\
-    \\Read node status and snapshot IDs every 250 ms by default (minimum 50 ms).
-    \\Use --once for a plain text report. Press r to refresh or q to quit.
+    \\Read node status and snapshot IDs every 100 ms by default (minimum 25 ms).
+    \\Auto theme uses Kanagawa Dragon on dark terminals and Rose Pine Dawn on light terminals.
+    \\Use --once for a plain text report. Press r to refresh, m for motion, t for theme, q to quit.
     \\
 ;
 
 const Options = struct {
     model: Model,
+    theme: Palette.Preference = .auto,
     once: bool = false,
 
     fn parse(args: []const [:0]const u8) !Options {
@@ -29,6 +34,11 @@ const Options = struct {
                 continue;
             }
 
+            if (std.mem.eql(u8, flag, "--no-motion")) {
+                options.model.motion = false;
+                continue;
+            }
+
             if (index == args.len) return error.MissingValue;
             const value = args[index];
             index += 1;
@@ -36,7 +46,9 @@ const Options = struct {
                 options.model.socket = value;
             } else if (std.mem.eql(u8, flag, "--interval-ms")) {
                 options.model.interval_ms = try std.fmt.parseUnsigned(u32, value, 10);
-                if (options.model.interval_ms < 50) return error.IntervalTooShort;
+                if (options.model.interval_ms < 25) return error.IntervalTooShort;
+            } else if (std.mem.eql(u8, flag, "--theme")) {
+                options.theme = try Palette.parsePreference(value);
             } else return error.UnknownOption;
         }
 
@@ -57,6 +69,8 @@ fn sample(io: std.Io, path: []const u8) !Model.Sample {
     defer client.close();
 
     const status = try client.status();
+    if (status.snapshot_count == 0) return .{ .status = status, .snapshots = .{} };
+
     const remaining = deadline - now(io);
     if (remaining <= 0) return error.OutcomeUnknown;
     client.timeout_ns = @as(u64, @intCast(remaining)) * std.time.ns_per_ms;
@@ -70,12 +84,88 @@ fn poll(io: std.Io, model: *Model) void {
 }
 
 const Event = union(enum) {
+    quit,
+    tick,
     key_press: vaxis.Key,
     winsize: vaxis.Winsize,
+    color_scheme: vaxis.Color.Scheme,
+    color_report: vaxis.Color.Report,
+    observation: struct { result: anyerror!Model.Sample, time: i64 },
 };
 
-fn interactive(init: std.process.Init, model: *Model) !void {
+fn watch(loop: *vaxis.Loop(Event), refresh: *std.Io.Event, socket: []const u8, interval: u32) void {
+    while (true) {
+        const result = sample(loop.io, socket);
+        loop.postEvent(.{ .observation = .{ .result = result, .time = now(loop.io) } }) catch return;
+
+        refresh.waitTimeout(loop.io, .{
+            .duration = .{ .clock = .awake, .raw = .fromMilliseconds(interval) },
+        }) catch |err| switch (err) {
+            error.Timeout => continue,
+            error.Canceled => return,
+        };
+        refresh.reset();
+    }
+}
+
+const Ticker = struct {
+    enabled: bool,
+    mutex: std.Io.Mutex = .init,
+    changed: std.Io.Condition = .init,
+
+    fn setEnabled(self: *Ticker, io: std.Io, enabled: bool) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+
+        self.enabled = enabled;
+        self.changed.signal(io);
+    }
+
+    fn run(self: *Ticker, loop: *vaxis.Loop(Event)) void {
+        const io = loop.io;
+        self.mutex.lock(io) catch return;
+        defer self.mutex.unlock(io);
+
+        while (true) {
+            const timeout: std.Io.Timeout = if (self.enabled)
+                .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(100) } }
+            else
+                .none;
+
+            self.changed.waitTimeout(io, &self.mutex, timeout) catch |err| switch (err) {
+                error.Canceled => return,
+                error.Timeout => if (self.enabled) {
+                    _ = loop.tryPostEvent(.tick) catch return;
+                },
+            };
+        }
+    }
+};
+
+fn watchSignals(loop: *vaxis.Loop(Event), signals: std.Io.File) void {
+    var info: linux.signalfd_siginfo = undefined;
+    _ = signals.readStreaming(loop.io, &.{std.mem.asBytes(&info)}) catch |err| {
+        if (err == error.Canceled) return;
+        std.log.err("signal read failed: {t}", .{err});
+    };
+    loop.postEvent(.quit) catch return;
+}
+
+fn interactive(init: std.process.Init, model: *Model, theme: Palette.Preference) !void {
     const io = init.io;
+    var mask = linux.sigemptyset();
+    linux.sigaddset(&mask, .INT);
+    linux.sigaddset(&mask, .TERM);
+    var previous: linux.sigset_t = undefined;
+    std.posix.sigprocmask(linux.SIG.BLOCK, &mask, &previous);
+    defer std.posix.sigprocmask(linux.SIG.SETMASK, &previous, null);
+
+    const signals: std.Io.File = .{
+        .handle = try std.posix.signalfd(-1, &mask, linux.SFD.CLOEXEC),
+        .flags = .{ .nonblocking = false },
+    };
+    defer signals.close(io);
+
     var output: [4096]u8 = undefined;
     var tty = try vaxis.Tty.init(io, &output);
     defer tty.deinit();
@@ -90,40 +180,97 @@ fn interactive(init: std.process.Init, model: *Model) !void {
     try loop.installResizeHandler();
     defer loop.uninstallResizeHandler();
 
+    var signal_watcher = try io.concurrent(watchSignals, .{ &loop, signals });
+    defer signal_watcher.cancel(io);
+
     try vx.enterAltScreen(writer);
     try vx.queryTerminal(writer, .fromMilliseconds(500));
 
-    var buffer: Model.Buffer = undefined;
-    var next_poll = now(io);
+    const rgb = vx.caps.rgb or Palette.isTruecolor(init.environ_map.get("COLORTERM"));
+    var follow_terminal = theme == .auto;
+    var scheme: Palette.Scheme = switch (theme) {
+        .dark => .dark,
+        .light => .light,
+        .auto => Palette.schemeFromEnv(init.environ_map.get("COLORFGBG")),
+    };
+    if (follow_terminal) {
+        if (vx.caps.color_scheme_updates) {
+            try vx.subscribeToColorSchemeUpdates(writer);
+        } else {
+            try vx.queryColor(writer, .bg);
+        }
+    }
+
+    var refresh: std.Io.Event = .unset;
+    var watcher = try io.concurrent(watch, .{ &loop, &refresh, model.socket, model.interval_ms });
+    defer watcher.cancel(io);
+
+    var ticker: Ticker = .{ .enabled = model.motion };
+    var clock = try io.concurrent(Ticker.run, .{ &ticker, &loop });
+    defer clock.cancel(io);
+
+    var view: View = .{ .palette = Palette.init(scheme, rgb) };
+    var tick: u64 = 0;
     while (true) {
         var redraw = false;
-        while (try loop.tryEvent()) |event| {
+        var event = try loop.nextEvent();
+        while (true) {
             switch (event) {
+                .quit => return,
+                .tick => if (model.motion) {
+                    tick +%= 1;
+                    redraw = true;
+                },
                 .key_press => |key| {
                     if (key.matches('q', .{}) or key.matches('c', .{ .ctrl = true })) return;
-                    if (key.matches('r', .{})) next_poll = now(io);
+                    if (key.matches('r', .{})) refresh.set(io);
+                    if (key.matches('m', .{})) {
+                        model.motion = !model.motion;
+                        ticker.setEnabled(io, model.motion);
+                        redraw = true;
+                    }
+                    if (key.matches('t', .{})) {
+                        follow_terminal = false;
+                        scheme = if (scheme == .dark) .light else .dark;
+                        view.palette = Palette.init(scheme, rgb);
+                        redraw = true;
+                    }
                 },
                 .winsize => |size| {
                     try vx.resize(init.gpa, writer, size);
                     redraw = true;
                 },
+                .color_scheme => |detected| {
+                    if (follow_terminal and scheme != detected) {
+                        scheme = detected;
+                        view.palette = Palette.init(scheme, rgb);
+                        redraw = true;
+                    }
+                },
+                .color_report => |report| {
+                    if (follow_terminal and report.kind == .bg) {
+                        const detected = Palette.schemeFromRgb(report.value);
+                        if (scheme != detected) {
+                            scheme = detected;
+                            view.palette = Palette.init(scheme, rgb);
+                            redraw = true;
+                        }
+                    }
+                },
+                .observation => |update| {
+                    model.observe(update.result, update.time);
+                    redraw = true;
+                },
             }
-        }
 
-        if (now(io) >= next_poll) {
-            poll(io, model);
-            next_poll = now(io) + model.interval_ms;
-            redraw = true;
+            event = try loop.tryEvent() orelse break;
         }
 
         if (redraw) {
-            try model.draw(vx.window(), &buffer);
+            view.draw(vx.window(), model, tick);
             try vx.render(writer);
             try writer.flush();
         }
-
-        const wait = @min(20, next_poll - now(io));
-        if (wait > 0) try io.sleep(.fromMilliseconds(wait), .awake);
     }
 }
 
@@ -147,20 +294,25 @@ pub fn main(init: std.process.Init) !u8 {
         return @intFromBool(options.model.observation == .disconnected);
     }
 
-    try interactive(init, &options.model);
+    try interactive(init, &options.model, options.theme);
     return 0;
 }
 
 test "poll options require a socket and enforce the minimum interval" {
     const testing = std.testing;
     try testing.expectError(error.MissingSocket, Options.parse(&.{"--once"}));
-    try testing.expectError(error.IntervalTooShort, Options.parse(&.{ "--socket", "a", "--interval-ms", "49" }));
-    const options = try Options.parse(&.{ "--once", "--socket", "b", "--interval-ms", "50" });
-    try testing.expect(options.once);
-    try testing.expectEqual(50, options.model.interval_ms);
-    try testing.expectEqual(250, (try Options.parse(&.{ "--socket", "c" })).model.interval_ms);
+    try testing.expectError(error.IntervalTooShort, Options.parse(&.{ "--socket", "a", "--interval-ms", "24" }));
+    try testing.expectError(error.InvalidTheme, Options.parse(&.{ "--socket", "a", "--theme", "sepia" }));
+    const options = try Options.parse(&.{ "--once", "--no-motion", "--theme", "light", "--socket", "b", "--interval-ms", "25" });
+    try testing.expect(options.once and !options.model.motion);
+    try testing.expectEqual(.light, options.theme);
+    try testing.expectEqual(25, options.model.interval_ms);
+    const defaults = try Options.parse(&.{ "--socket", "c" });
+    try testing.expectEqual(100, defaults.model.interval_ms);
+    try testing.expectEqual(.auto, defaults.theme);
 }
 
 test {
     _ = Model;
+    _ = View;
 }

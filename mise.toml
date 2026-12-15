@@ -81,50 +81,19 @@ depends = ["build:safe"]
 run = './zig-out/bin/millefeuille-tui --socket "$MILLEFEUILLE_LAB/node.sock" --once'
 
 [tasks.demo]
-description = "Start a throwaway node and open the TUI in one command (stops cleanly on quit)"
+description = "Open the TUI on a throwaway node"
 depends = ["build:safe"]
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-work=$(mktemp -d /tmp/millefeuille-demo-XXXXXXXX)
-mkdir "$work/lab"
-mkfifo "$work/ready"
-pid=
+run = "./zig-out/bin/millefeuille-demo"
 
-cleanup() {
-    local status=$?
-    trap - EXIT INT TERM
-    if [[ -n $pid ]]; then
-        kill -TERM "$pid" 2>/dev/null || true
-        wait "$pid" 2>/dev/null || true
-    fi
-    rm -rf -- "$work"
-    exit "$status"
-}
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-
-exec 3<>"$work/ready"
-./zig-out/bin/millefeuille-node \
-    --dir "$work/lab" --init \
-    --socket "$work/node.sock" \
-    --nbd-socket "$work/nbd.sock" \
-    --ready-fd 3 &
-pid=$!
-
-ready=
-IFS= read -r -t 10 -N 1 -u 3 ready || { echo "node readiness timed out" >&2; exit 1; }
-exec 3>&-
-[[ $ready == R ]] || { echo "node did not become ready" >&2; exit 1; }
-
-./zig-out/bin/millefeuille-tui --socket "$work/node.sock" "$@"
-'''
+[tasks."demo:live"]
+description = "Watch synthetic writes, flushes and snapshots in the TUI"
+depends = ["build:safe"]
+run = "./zig-out/bin/millefeuille-demo --live"
 
 [tasks."nbd:interop"]
 description = "Run the non-root fio/libnbd interoperability harness"
 depends = ["build:safe"]
-run = "./tests/nbd_interop.sh ./zig-out/bin/millefeuille-node"
+run = "./zig-out/bin/millefeuille-nbd-interop ./zig-out/bin/millefeuille-node"
 
 [tasks."r2:drill"]
 description = "Run the opt-in R2 backup/restore drill (pass --cf-bucket or --s3-endpoint flags)"

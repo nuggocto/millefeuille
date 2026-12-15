@@ -49,6 +49,17 @@ pub fn build(b: *std.Build) void {
     const tui = b.addExecutable(tui_options);
     b.installArtifact(tui);
 
+    const demo_options: std.Build.ExecutableOptions = .{
+        .name = "millefeuille-demo",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/cmd/demo.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "millefeuille", .module = module }},
+        }),
+    };
+    b.installArtifact(b.addExecutable(demo_options));
+
     const drill_options: std.Build.ExecutableOptions = .{
         .name = "millefeuille-r2-drill",
         .root_module = b.createModule(.{
@@ -59,6 +70,17 @@ pub fn build(b: *std.Build) void {
         }),
     };
     b.installArtifact(b.addExecutable(drill_options));
+
+    const interop_options: std.Build.ExecutableOptions = .{
+        .name = "millefeuille-nbd-interop",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/cmd/nbd_interop.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "millefeuille", .module = module }},
+        }),
+    };
+    b.installArtifact(b.addExecutable(interop_options));
 
     const crash_module = b.createModule(.{
         .root_source_file = b.path("src/cmd/crash_lab.zig"),
@@ -87,11 +109,15 @@ pub fn build(b: *std.Build) void {
     check.dependOn(&b.addExecutable(node_options).step);
     check.dependOn(&b.addExecutable(tui_options).step);
     check.dependOn(&b.addTest(.{ .root_module = tui_options.root_module }).step);
+    check.dependOn(&b.addExecutable(demo_options).step);
     check.dependOn(&b.addExecutable(drill_options).step);
+    check.dependOn(&b.addExecutable(interop_options).step);
+    check.dependOn(&b.addTest(.{ .root_module = interop_options.root_module }).step);
     check.dependOn(&b.addExecutable(crash_options).step);
 
     const tests = b.addTest(.{ .root_module = module });
     const tui_tests = b.addTest(.{ .root_module = tui_options.root_module });
+    const interop_tests = b.addTest(.{ .root_module = interop_options.root_module });
     const crash_lab = b.addRunArtifact(b.addExecutable(crash_options));
     crash_lab.has_side_effects = true;
 
@@ -103,6 +129,7 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run unit, simulation, node, TUI and Linux process crash tests");
     test_step.dependOn(&b.addRunArtifact(tests).step);
     test_step.dependOn(&b.addRunArtifact(tui_tests).step);
+    test_step.dependOn(&b.addRunArtifact(interop_tests).step);
     test_step.dependOn(&crash_lab.step);
     test_step.dependOn(&smoke.step);
 }

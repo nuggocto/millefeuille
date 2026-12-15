@@ -1,6 +1,5 @@
 const std = @import("std");
 const mf = @import("millefeuille");
-const vaxis = @import("vaxis");
 const Model = @This();
 
 pub const Sample = struct {
@@ -10,8 +9,31 @@ pub const Sample = struct {
 
 pub const Buffer = [2048]u8;
 
+pub const Delta = struct {
+    accepted: u64 = 0,
+    durable: u64 = 0,
+};
+
+pub const History = struct {
+    pub const capacity = 64;
+
+    samples: [capacity]Delta = @splat(.{}),
+    next: usize = 0,
+
+    fn push(self: *History, delta: Delta) void {
+        self.samples[self.next] = delta;
+        self.next = (self.next + 1) % capacity;
+    }
+
+    pub fn ago(self: *const History, age: usize) Delta {
+        return self.samples[(self.next + capacity - 1 - age) % capacity];
+    }
+};
+
 socket: []const u8,
-interval_ms: u32 = 250,
+motion: bool = true,
+history: History = .{},
+interval_ms: u32 = 100,
 poll_count: u64 = 0,
 last_updated_ms: ?i64 = null,
 observation: union(enum) {
@@ -23,9 +45,23 @@ pub fn observe(self: *Model, result: anyerror!Sample, now_ms: i64) void {
     self.poll_count += 1;
 
     if (result) |sample| {
+        if (self.observation == .connected) {
+            const old = self.observation.connected.status;
+            const current = sample.status;
+            if (current.accepted_seq < old.accepted_seq or current.durable_seq < old.durable_seq) {
+                self.history = .{};
+            } else {
+                self.history.push(.{
+                    .accepted = current.accepted_seq - old.accepted_seq,
+                    .durable = current.durable_seq - old.durable_seq,
+                });
+            }
+        }
+
         self.observation = .{ .connected = sample };
         self.last_updated_ms = now_ms;
     } else |err| {
+        self.history = .{};
         self.observation = .{ .disconnected = err };
     }
 }
@@ -92,28 +128,9 @@ pub fn report(self: *const Model, buffer: *Buffer) ![]const u8 {
     return out.buffered();
 }
 
-pub fn draw(self: *const Model, window: vaxis.Window, buffer: *Buffer) !void {
-    window.clear();
-    var lines = std.mem.splitScalar(u8, try self.report(buffer), '\n');
-    var row: u16 = 0;
-    while (lines.next()) |line| {
-        if (row >= window.height) break;
-
-        const style: vaxis.Style = if (row == 0)
-            .{ .bold = true, .reverse = true }
-        else if (line.len > 0 and line[0] != ' ')
-            .{ .bold = true, .fg = .{ .index = 6 } }
-        else
-            .{};
-
-        const end = window.printSegment(.{ .text = line, .style = style }, .{ .row_offset = row });
-        row = if (line.len > 0 and end.col == 0) end.row else end.row +| 1;
-    }
-}
-
 const testing = std.testing;
 
-fn example() Sample {
+pub fn example() Sample {
     var sample: Sample = .{
         .status = .{
             .block_count = 16384,
@@ -158,7 +175,7 @@ test "reports the last complete observation and recovers after a disconnect" {
     var buffer: Buffer = undefined;
     model.observe(sample, 120);
     try expectText(try model.report(&buffer), &.{
-        "HEALTHY",     "node.sock",   "Poll 1",    "250 ms",                "16384 blocks (64MiB)", "Write epoch 8",
+        "HEALTHY",     "node.sock",   "Poll 1",    "100 ms",                "16384 blocks (64MiB)", "Write epoch 8",
         "In flight 3", "Read pins 2", "6..9",      "Checkpoint 4 (seq 28)", "accepted 35",          "os_written 34",
         "durable 30",  "unflushed 5", "unbounded", "normal",                "IDLE",                 "2/16",
         "IDs 7 19",
@@ -182,37 +199,25 @@ test "reports the last complete observation and recovers after a disconnect" {
     try expectText(try model.report(&buffer), &.{"SHUTTING DOWN"});
 }
 
-test "terminal cells show compaction progress and clear stale content on disconnect" {
-    var screen = try vaxis.Screen.init(testing.allocator, .{ .cols = 80, .rows = 24, .x_pixel = 0, .y_pixel = 0 });
-    defer screen.deinit(testing.allocator);
-    const window: vaxis.Window = .{
-        .x_off = 0,
-        .y_off = 0,
-        .parent_x_off = 0,
-        .parent_y_off = 0,
-        .width = screen.width,
-        .height = screen.height,
-        .screen = &screen,
-    };
-
+test "frontier deltas wrap, reset after a restart and never bridge a disconnect" {
     var model: Model = .{ .socket = "node.sock" };
     var sample = example();
-    sample.status.compaction_active = true;
-    sample.status.compaction_source_segment = 3;
-    sample.status.compaction_cursor = 22;
-    sample.status.compaction_candidates = 83;
-    sample.status.pressure = .low_space;
-    model.observe(sample, 1);
+    model.observe(sample, 0);
+    for (1..History.capacity + 4) |i| {
+        sample.status.accepted_seq += i;
+        sample.status.os_written_seq += i;
+        sample.status.durable_seq += 1;
+        model.observe(sample, @intCast(i));
+    }
 
-    var buffer: Buffer = undefined;
-    var cells: [80 * 24]u8 = undefined;
-    try model.draw(window, &buffer);
-    for (screen.buf, &cells) |cell, *byte| byte.* = cell.char.grapheme[0];
-    try expectText(&cells, &.{ "ACTIVE seg 3 (22/83)", "low_space", "IDs 7 19" });
+    try testing.expectEqual(History.capacity + 3, model.history.ago(0).accepted);
+    try testing.expectEqual(4, model.history.ago(History.capacity - 1).accepted);
+    try testing.expectEqual(1, model.history.ago(0).durable);
 
-    model.observe(error.ConnectionClosed, 2);
-    try model.draw(window, &buffer);
-    for (screen.buf, &cells) |cell, *byte| byte.* = cell.char.grapheme[0];
-    try expectText(&cells, &.{"DISCONNECTED"});
-    try testing.expect(std.mem.find(u8, &cells, "ACTIVE") == null);
+    model.observe(example(), 70);
+    try testing.expectEqual(Delta{}, model.history.ago(0));
+    model.observe(sample, 80);
+    model.observe(error.ConnectionClosed, 90);
+    model.observe(sample, 100);
+    try testing.expectEqual(Delta{}, model.history.ago(0));
 }

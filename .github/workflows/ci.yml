@@ -35,4 +35,4 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y fio libnbd-bin
       - run: zig build -Doptimize=safe
-      - run: ./tests/nbd_interop.sh ./zig-out/bin/millefeuille-node
+      - run: ./zig-out/bin/millefeuille-nbd-interop ./zig-out/bin/millefeuille-node

@@ -389,24 +389,51 @@ all three shutdown paths. See [the NBD decision](decisions/0008-nbd-frontend.md)
 
 ## Observing a running node
 
+Try `mise run demo` for a fresh, empty volume or `mise run demo:live`
+to watch writes, flushes and rotating snapshots. Both start a private
+node with a 4 MiB capacity limit and remove its directory on exit.
+The live demo's writer waits 350 ms after each batch before flushing,
+then waits 450 ms before the next batch. Watch the unflushed count rise
+and return to zero. The writer stops when the volume refuses new writes.
+Add `-- --once` to either task for a single text report.
+
 Run `zig build` to install `millefeuille-tui`. Zig fetches libvaxis and
 uucode on the first build. Use the node's binary socket from a second
 terminal, substituting the path passed to `--socket`.
 
 ```sh
 zig-out/bin/millefeuille-tui --socket "$lab/node.sock"
-zig-out/bin/millefeuille-tui --socket "$lab/node.sock" --interval-ms 1000
+zig-out/bin/millefeuille-tui --socket "$lab/node.sock" --interval-ms 1000 --no-motion
+zig-out/bin/millefeuille-tui --socket "$lab/node.sock" --theme light
 zig-out/bin/millefeuille-tui --socket "$lab/node.sock" --once
 ```
 
 The display shows health, write epoch, segments, checkpoint, in-flight
 requests, read pins, capacity pressure, compaction progress and retained
 snapshot IDs. Unflushed lag is the difference between the accepted and
-durable sequences. The display never flushes writes.
+durable sequences. The sparklines show how far each sequence advanced
+over the last 64 polls, or fewer in a narrow window. Shading at the right
+of the capacity bar marks the reserve. It can cause pressure before the
+80% and 90% marks.
 
-Press `r` to refresh or `q` or Ctrl-C to quit. The default interval is
-250 ms and the minimum is 50 ms. A failed poll shows `DISCONNECTED`
-and retries on the next interval. Each poll allows 500 ms for replies.
+By default (`--theme auto`), the TUI selects Kanagawa Dragon on dark
+terminals and Rosé Pine Dawn on light terminals using libvaxis color
+scheme updates, OSC 11 background queries, or `COLORFGBG`. Pass
+`--theme dark` or `--theme light` to force a palette. Both `mise run demo`
+and `mise run demo:live` forward `--theme` (for example,
+`mise run demo:live -- --theme light`).
+
+Press `r` to refresh, `m` to toggle motion, `t` to switch between
+Kanagawa Dragon and Rosé Pine Dawn, and `q` or Ctrl-C to quit.
+Use `--no-motion` to start with animation off. The display waits for
+events and draws once per batch. Turning motion off stops the 100 ms
+animation clock. Polling and keyboard input continue.
+
+The default poll interval is 100 ms. Set `--interval-ms` to 25 or more.
+Each poll opens a Unix socket, requests `status` and asks for
+`list_snapshots` only if the node reports snapshots. The TUI allows
+500 ms for the whole poll and closes the socket before waiting again.
+A failed poll shows `DISCONNECTED` and retries on the next interval.
 Use `--once` without a terminal to print one report. It exits with 0 on
 a complete observation, 1 on a failed poll and 2 for invalid arguments.
 
@@ -415,23 +442,28 @@ Upgrade the node and clients that request status together. The
 
 ## Checking NBD interoperability
 
-Install `fio` with its NBD engine, `nbdinfo`, `nbdcopy`, Python 3 and
-GNU coreutils. On Ubuntu, the storage tools come from `fio` and
-`libnbd-bin`. Check that `fio --enghelp` lists `nbd`. Run the following
+Install `fio` with its NBD engine and the `nbdinfo` and `nbdcopy` tools.
+On Ubuntu, install the `fio` and `libnbd-bin` packages. Run the harness
 as an ordinary user from the repository root.
 
 ```sh
 zig build -Doptimize=safe
-./tests/nbd_interop.sh
+./zig-out/bin/millefeuille-nbd-interop
 ```
 
-The script accepts an optional path to the node executable. It creates a
-private 4 MiB export, checks the negotiated limits and compares SHA-256
-hashes across restarts. It runs sequential and random CRC32C verification,
-then verifies the random data again on reopen. A trim-only job gets an
-explicit libnbd flush before restart. The final read checks every trimmed
-block for zeroes and the remaining bytes for unexpected changes.
-The `nbd-interop` CI job runs the same script on Ubuntu.
+The optional first argument selects the node executable. It defaults to
+`./zig-out/bin/millefeuille-node`. The `mise run nbd:interop` task builds
+and runs both programs. The `nbd-interop` CI job does the same on Ubuntu.
+
+The Zig harness creates a private 4 MiB export, checks negotiated limits
+and compares SHA-256 hashes across restarts. It verifies sequential and
+random writes with CRC32C, then verifies the random data again on reopen.
+After random trims, the Zig NBD client flushes and disconnects. The final
+restart checks that each trimmed block reads as zero and every byte
+outside the trimmed range stayed unchanged.
+
+`zig build test` checks the JSON parsers and trim verification without
+invoking the external tools.
 
 `zig build test` also runs binary and NBD writers concurrently on separate
 ranges and on the same four blocks. Binary replies give the sequence
