@@ -29,6 +29,14 @@ pub fn delete(self: ObjectStore, key: []const u8) !void {
     return self.vtable.delete(self.context, key);
 }
 
+pub fn validateKey(key: []const u8) !void {
+    if (key.len == 0 or key.len > 255 or key[0] == '.' or std.mem.find(u8, key, "..") != null or
+        std.mem.eql(u8, key, LocalObjectStore.marker) or std.mem.eql(u8, key, LocalObjectStore.staging)) return error.InvalidKey;
+    for (key) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != '.') return error.InvalidKey;
+    }
+}
+
 pub const LocalObjectStore = struct {
     const marker = "objects.mf";
     const magic = "MILLEOBJ\x01";
@@ -87,11 +95,7 @@ pub const LocalObjectStore = struct {
     }
 
     fn name(key: []const u8) !Storage.Name {
-        if (key.len == 0 or key.len > 255 or key[0] == '.' or std.mem.find(u8, key, "..") != null or
-            std.mem.eql(u8, key, marker) or std.mem.eql(u8, key, staging)) return error.InvalidKey;
-        for (key) |c| {
-            if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != '.') return error.InvalidKey;
-        }
+        try validateKey(key);
         return Storage.Name.init(key);
     }
 

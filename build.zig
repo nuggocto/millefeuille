@@ -33,6 +33,16 @@ pub fn build(b: *std.Build) void {
     const node = b.addExecutable(node_options);
     b.installArtifact(node);
 
+    const drill_options: std.Build.ExecutableOptions = .{
+        .name = "millefeuille-r2-drill",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/r2_drill.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    };
+    b.installArtifact(b.addExecutable(drill_options));
+
     const crash_module = b.createModule(.{
         .root_source_file = b.path("src/crash_lab.zig"),
         .target = target,
@@ -57,6 +67,7 @@ pub fn build(b: *std.Build) void {
     check.dependOn(&b.addTest(.{ .root_module = module }).step);
     check.dependOn(&b.addExecutable(smoke_options).step);
     check.dependOn(&b.addExecutable(node_options).step);
+    check.dependOn(&b.addExecutable(drill_options).step);
     check.dependOn(&b.addExecutable(crash_options).step);
 
     const tests = b.addTest(.{ .root_module = module });
