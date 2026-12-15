@@ -192,6 +192,64 @@ destination. Use a new empty directory for a retry. The ordinary volume
 manifest only appears after verification. See the
 [format and publication rules](decisions/0012-online-backup-and-restore.md).
 
+## R2 object stores
+
+Pass either adapter's `store()` to `Backup.begin`, `Backup.readManifest`
+or `Backup.restore`. Keep the adapter and its configuration strings alive
+until the job finishes. Use a relative prefix such as `lab/backups`.
+The adapters insert a single slash before each flat key.
+
+- Initialize `R2.S3Store` with `allocator`, `io`, an HTTPS endpoint
+  without a bucket or path, `bucket`, `prefix`, `access_key_id` and
+  `secret_access_key`. The optional fields are `session_token` and
+  `region` (default `auto`). Call `deinit()` when done. An immutable
+  put uses a conditional request.
+- Initialize `CfR2Store` with `allocator`, `io`, `bucket`, `prefix` and
+  a writable `scratch_dir`. The default `cf_bin` is `cf`. Configure
+  CLI authentication and account selection first. The CLI checks a
+  listing before uploading, so use one writer per prefix.
+
+For conditional updates use `s3.getWithEtag(allocator, key)` and pass
+the returned ETag unchanged to
+`s3.putConditional(key, bytes, .{ .if_match = object.etag })`.
+Other conditions are `.if_absent` and `.any`. Call
+`object.deinit(allocator)` and free the returned PUT ETag with the
+store allocator. See [R2 storage decisions](decisions/0013-r2-object-store.md).
+
+### Opt-in R2 drill
+
+Build with `zig build`. Use an existing test bucket with read, write
+and delete access. The CLI adapter also needs listing access. Choose
+one command. Both write synthetic data and delete the run's objects.
+
+```sh
+./zig-out/bin/millefeuille-r2-drill --cf-bucket "$R2_BUCKET" --prefix lab/drills
+```
+
+Pass `--cf-bin PATH` to select another executable. For native S3, supply
+`R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` through the environment.
+Set `R2_SESSION_TOKEN` and `R2_REGION` when needed.
+
+```sh
+./zig-out/bin/millefeuille-r2-drill \
+  --s3-endpoint "https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com" \
+  --bucket "$R2_BUCKET" --prefix lab/drills
+```
+
+The drill prints its random subprefix before uploading. It backs up
+eight blocks at epoch 3, changes the live source during upload and checks
+the restored image and snapshots 1 and 3 after reopen. It rejects a
+partial backup and a corrupt manifest. A successful run uploads and
+deletes seven objects. If interrupted, inspect the printed subprefix
+for leftovers.
+
+The counters cover PUT, GET, HEAD and DELETE attempts. CLI list calls
+count as HEADs. Byte counts cover object payloads, excluding headers,
+error bodies and listings. Native uploads count sent bytes even on
+a failed condition. CLI uploads count successful puts. `zig build test`
+uses loopback HTTP and a mock CLI that requires Python 3. It needs no
+cloud credentials and never launches the live drill.
+
 ## Snapshots
 
 `createSnapshot()` flushes writes, seals the active segment, rotates and
@@ -580,3 +638,5 @@ page. Further writes to that private page need no copy.
 [0011. Verify the live image and fence the source before promotion](decisions/0011-online-migration.md)
 
 [0012. Pin backup images and publish verified restores last](decisions/0012-online-backup-and-restore.md)
+
+[0013. Use the same backup contract for native S3 and the cf CLI](decisions/0013-r2-object-store.md)

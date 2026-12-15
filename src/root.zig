@@ -1,3 +1,5 @@
+pub const R2 = @import("r2.zig");
+pub const CfR2Store = @import("cf_r2.zig");
 pub const ObjectStore = @import("object_store.zig");
 pub const LocalObjectStore = ObjectStore.LocalObjectStore;
 pub const Backup = @import("backup.zig");
@@ -25,6 +27,9 @@ pub const SimStorage = @import("storage_sim.zig");
 pub const Manifest = @import("manifest.zig");
 
 test {
+    _ = R2.SigV4;
+    _ = CfR2Store;
+    _ = @import("r2_test.zig");
     _ = ObjectStore;
     _ = Backup;
     _ = @import("backup_test.zig");
