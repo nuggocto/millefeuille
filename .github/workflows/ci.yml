@@ -17,6 +17,7 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
+      - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
       - run: zig fmt --check .
       - run: zig build check
       - run: zig build test
@@ -33,6 +34,6 @@ jobs:
           version: 0.17.1
       - run: |
           sudo apt-get update
-          sudo apt-get install -y fio libnbd-bin
+          sudo apt-get install -y fio libnbd-bin libsqlite3-dev
       - run: zig build -Doptimize=safe
       - run: ./zig-out/bin/millefeuille-nbd-interop ./zig-out/bin/millefeuille-node

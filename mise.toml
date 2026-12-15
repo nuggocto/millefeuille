@@ -103,3 +103,8 @@ run = "./zig-out/bin/millefeuille-r2-drill"
 [tasks.clean]
 description = "Remove build artifacts and the default MILLEFEUILLE_LAB directory"
 run = 'rm -rf .zig-cache zig-out "$MILLEFEUILLE_LAB"'
+
+[tasks."wipe:drill"]
+description = "Wipe and recover a SQLite database on the mock or S3 store"
+depends = ["build:safe"]
+run = "./zig-out/bin/millefeuille-wipe-drill"
