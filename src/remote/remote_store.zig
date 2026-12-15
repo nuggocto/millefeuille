@@ -59,6 +59,7 @@ pub const MockRemoteStore = struct {
     fault: ?Fault = null,
     fault_key: ?[]const u8 = null,
     before_head: ?Hook = null,
+    before_base: ?Hook = null,
 
     pub fn init(allocator: Allocator, io: std.Io) Self {
         return .{ .allocator = allocator, .io = io };
@@ -121,21 +122,31 @@ pub const MockRemoteStore = struct {
         self.before_head = hook;
     }
 
-    fn takeHook(self: *Self) ?Hook {
+    pub fn beforeBasePut(self: *Self, hook: Hook) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
-        const hook = self.before_head;
-        self.before_head = null;
+        self.before_base = hook;
+    }
+
+    fn takeHook(self: *Self, slot: *?Hook) ?Hook {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const hook = slot.*;
+        slot.* = null;
         return hook;
     }
 
     fn put(ctx: *anyopaque, allocator: Allocator, key: []const u8, data: []const u8, condition: R2.Condition) ![]u8 {
         const self: *Self = @ptrCast(@alignCast(ctx));
         if (condition == .if_match and std.mem.eql(u8, key, "head")) {
-            if (self.takeHook()) |hook| try hook.run(hook.context);
+            if (self.takeHook(&self.before_head)) |hook| try hook.run(hook.context);
+        } else if (std.mem.startsWith(u8, key, "base-")) {
+            if (self.takeHook(&self.before_base)) |hook| try hook.run(hook.context);
         }
 
+        const hash = R2.SigV4.shaHex(data);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -154,7 +165,7 @@ pub const MockRemoteStore = struct {
 
         if (self.consume(.drop_put_reply_before_commit, key)) return error.OutcomeUnknown;
 
-        const tag = try std.fmt.allocPrint(allocator, "\"{s}-{d}\"", .{ R2.SigV4.shaHex(data), self.version + 1 });
+        const tag = try std.fmt.allocPrint(allocator, "\"{s}-{d}\"", .{ hash, self.version + 1 });
         errdefer allocator.free(tag);
 
         try self.persist(key, data, tag);

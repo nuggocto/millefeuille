@@ -14,6 +14,7 @@ fn printMetrics(comptime fmt: []const u8, args: anytype) void {
 const usage =
     \\millefeuille-wipe-drill [--mode delete|wal] [--ops 40] [--wipes 5] [--seed 1]
     \\  [--blocks 1024] [--compact-after 8] [--payload-bytes 0] [--mock] [--delay-ms 0]
+    \\  [--cache-bytes N] [--sync-compaction]
     \\  [--s3-endpoint URL --bucket B --prefix P [--timeout-ms N] [--keep-objects] [--probe-s3]]
     \\S3 reads R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY, plus optional R2_SESSION_TOKEN and R2_REGION.
     \\
@@ -26,6 +27,8 @@ const Options = struct {
     seed: u64 = 1,
     blocks: u32 = 1024,
     compact_after: usize = 8,
+    cache_bytes: ?usize = null,
+    async_compaction: bool = true,
     payload_bytes: usize = 0,
     probe_s3: bool = false,
     delay_ms: u32 = 0,
@@ -52,6 +55,10 @@ const Options = struct {
                 options.probe_s3 = true;
                 continue;
             }
+            if (eql(u8, key, "--sync-compaction")) {
+                options.async_compaction = false;
+                continue;
+            }
             if (eql(u8, key, "--mock")) {
                 mock = true;
                 continue;
@@ -76,6 +83,8 @@ const Options = struct {
                 options.blocks = try number(u32, value, 10);
             } else if (eql(u8, key, "--compact-after")) {
                 options.compact_after = try number(usize, value, 10);
+            } else if (eql(u8, key, "--cache-bytes")) {
+                options.cache_bytes = try number(usize, value, 10);
             } else if (eql(u8, key, "--payload-bytes")) {
                 options.payload_bytes = try number(usize, value, 10);
             } else if (eql(u8, key, "--delay-ms")) {
@@ -251,6 +260,8 @@ fn openDatabase(vfs: *Vfs, allocator: Allocator, store: Store, options: Options,
         .owner_id = epoch + 1,
         .block_count = options.blocks,
         .compact_after_deltas = options.compact_after,
+        .cache_bytes = options.cache_bytes,
+        .async_compaction = options.async_compaction,
     };
     const remote = if (epoch == 0)
         try mf.Remote.create(allocator, store, config)
@@ -285,6 +296,8 @@ fn run(allocator: Allocator, store: Store, options: Options) !void {
     var total_ns: u64 = 0;
     var batches: u64 = 0;
     var live_blocks: usize = 0;
+    var resident_blocks: usize = 0;
+    var totals: mf.Remote.Stats = .{};
 
     for (0..options.wipes + 1) |epoch| {
         const scratch = try Scratch.create(io, tmp);
@@ -338,6 +351,12 @@ fn run(allocator: Allocator, store: Store, options: Options) !void {
             batches += remote.stats.batches - before;
             live_blocks = remote.liveBlocks();
             if (options.wipes == 0) try verify(db, values, payload);
+
+            resident_blocks = remote.residentBlocks();
+            totals.cache_hits += remote.stats.cache_hits;
+            totals.cache_misses += remote.stats.cache_misses;
+            totals.cache_evictions += remote.stats.cache_evictions;
+            totals.compactions += remote.stats.compactions;
         }
         wiping = true;
         try scratch.wipe(io);
@@ -353,7 +372,8 @@ fn run(allocator: Allocator, store: Store, options: Options) !void {
     const cold_max = if (cold.len == 0) 0 else cold[cold.len - 1];
 
     printMetrics("acknowledged={d} lost=0 integrity=ok commit_batches={d} commit_us_p50={d} p95={d} p99={d} max={d} " ++
-        "tps={d:.2} live_blocks={d} cold_us_p50={d} cold_us_max={d}\n", .{
+        "tps={d:.2} live_blocks={d} resident_blocks={d} cache_hits={d} cache_misses={d} cache_evictions={d} " ++
+        "compactions={d} cold_us_p50={d} cold_us_max={d}\n", .{
         acknowledged,
         batches,
         p50 / 1000,
@@ -362,6 +382,11 @@ fn run(allocator: Allocator, store: Store, options: Options) !void {
         latency[latency.len - 1] / 1000,
         tps,
         live_blocks,
+        resident_blocks,
+        totals.cache_hits,
+        totals.cache_misses,
+        totals.cache_evictions,
+        totals.compactions,
         cold_p50 / 1000,
         cold_max / 1000,
     });
@@ -451,8 +476,8 @@ pub fn main(init: std.process.Init) !void {
     };
 
     const mode = if (options.mode == .delete_extra) "delete" else "wal";
-    if (!options.probe_s3) print("mode={s} ops={d} wipes={d} seed={d} blocks={d} compact_after={d} payload_bytes={d}\n", .{
-        mode, options.ops, options.wipes, options.seed, options.blocks, options.compact_after, options.payload_bytes,
+    if (!options.probe_s3) print("mode={s} ops={d} wipes={d} seed={d} blocks={d} compact_after={d} payload_bytes={d} cache_bytes={?d} async_compaction={}\n", .{
+        mode, options.ops, options.wipes, options.seed, options.blocks, options.compact_after, options.payload_bytes, options.cache_bytes, options.async_compaction,
     });
 
     const endpoint = options.endpoint orelse {

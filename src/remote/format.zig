@@ -389,7 +389,8 @@ pub fn encodeBase(allocator: Allocator, head: *const Head, tree: *const BlockTre
 
     for (ids) |id| {
         try frame.int(u64, id);
-        try frame.add(tree.blocks.getPtr(id).?);
+        const block = try frame.bytes.addManyAsArray(allocator, @sizeOf(Block));
+        try tree.readNoPromote(id, block);
     }
     return frame.finish();
 }
@@ -403,7 +404,9 @@ pub fn applyBase(data: []const u8, commit: *const Commit, tree: *BlockTree) !u64
         tree.block_count != commit.block_count) return error.Corrupt;
 
     const count = try reader.int(u64);
-    if (count > tree.block_count) return error.Corrupt;
+    if (count > tree.block_count or count != reader.rest.len / (8 + @sizeOf(Block))) return error.Corrupt;
+    try tree.reserveLive(count);
+
     var next: u64 = 0;
     for (0..count) |_| {
         const id = try reader.int(u64);

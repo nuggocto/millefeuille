@@ -324,3 +324,39 @@ test "an exhausted write budget fails the SQL statement and blocks later publica
     try testing.expectError(error.RecoveryRequired, session.vfs.files.sync());
     try testing.expectEqual(0, session.vfs.files.remote.durable_seq);
 }
+
+test "exclusive WAL recovers every acknowledged row after wipes with a two-block cache" {
+    var mock = mf.MockRemoteStore.init(allocator, io);
+    defer mock.deinit();
+    var options = config;
+    options.cache_bytes = 2 * 4096;
+    options.async_compaction = true;
+    options.compact_after_deltas = 2;
+    options.block_count = 256;
+
+    var session: Session = undefined;
+    for (0..4) |epoch| {
+        const remote = if (epoch == 0)
+            try mf.Remote.create(allocator, mock.store(), options)
+        else
+            try mf.Remote.takeover(allocator, mock.store(), options);
+        try session.start(remote, .wal_exclusive, "bounded");
+        defer session.wipe();
+
+        if (epoch == 0) try Vfs.exec(session.db, "CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB NOT NULL)");
+        try Vfs.expectText(session.db, "PRAGMA integrity_check", "ok");
+        var buf: [16]u8 = undefined;
+        const count = try std.fmt.bufPrint(&buf, "{d}", .{epoch * 6});
+        try Vfs.expectText(session.db, "SELECT count(*) FROM t WHERE v = zeroblob(8192)", count);
+        try testing.expect(remote.residentBlocks() <= 2);
+
+        if (epoch == 3) break;
+        for (0..6) |_| {
+            try Vfs.exec(session.db, "INSERT INTO t(v) VALUES(zeroblob(8192))");
+            try testing.expect(remote.residentBlocks() <= 2);
+        }
+        try testing.expect(remote.liveBlocks() > 2);
+        try testing.expect(remote.stats.cache_evictions > 0);
+        try testing.expect(remote.stats.compactions > 0);
+    }
+}
