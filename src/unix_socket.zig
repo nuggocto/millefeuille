@@ -89,7 +89,7 @@ pub fn sendAll(fd: File, bytes: []const u8, nonblocking: bool) !void {
     }
 }
 
-fn now() !u64 {
+pub fn now() !u64 {
     var ts: linux.timespec = undefined;
     if (linux.clock_gettime(.MONOTONIC, &ts) != 0) return error.ClockFailed;
     return @intCast(ts.sec * std.time.ns_per_s + ts.nsec);

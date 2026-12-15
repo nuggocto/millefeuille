@@ -67,7 +67,7 @@ pub fn status(allocator: std.mem.Allocator, lab: *const Lab) !CapacityStatus {
         } else if (Storage.parseNumberedName("chk", path) != null or
             Storage.parseNumberedName("snp", path) != null or
             std.mem.eql(u8, path, "volume.mf") or std.mem.eql(u8, path, "lock.mf") or
-            std.mem.eql(u8, path, "manifest.mf"))
+            std.mem.eql(u8, path, "manifest.mf") or std.mem.eql(u8, path, "replica.mf"))
         {
             result.metadata_bytes += stat.size;
         } else {

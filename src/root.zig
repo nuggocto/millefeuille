@@ -1,3 +1,5 @@
+pub const ReplTransport = @import("repl_transport.zig");
+pub const Replication = @import("replication.zig");
 pub const Authority = @import("authority.zig");
 pub const Nbd = @import("nbd.zig");
 pub const Protocol = @import("protocol.zig");
@@ -19,12 +21,15 @@ pub const SimStorage = @import("storage_sim.zig");
 pub const Manifest = @import("manifest.zig");
 
 test {
+    _ = ReplTransport;
+    _ = Replication;
     _ = Authority;
     _ = Nbd;
     _ = Protocol;
     _ = Node;
     _ = NodeClient;
     _ = @import("dst.zig");
+    _ = @import("repl_dst.zig");
     _ = @import("node_test.zig");
     _ = @import("nbd_test.zig");
     _ = @import("interop_test.zig");
