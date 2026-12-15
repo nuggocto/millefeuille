@@ -287,12 +287,12 @@ shutdown drains all in-flight work cleanly.
 
 ### Phase 4 (post-`0.1.0`) — Replication, fencing, and optional online migration
 
-- [ ] Implement `Local` and `LocalPlusOne` durability with ordered log shipping,
+- [x] Implement `Local` and `LocalPlusOne` durability with ordered log shipping,
       separate receive/durable ACKs, gap repair, and finite resync (no silent
       downgrade when a follower dies).
-- [ ] Persist write epochs from a simple lab authority and reject stale-epoch
+- [x] Persist write epochs from a simple lab authority and reject stale-epoch
       writes across restarts.
-- [ ] Optional: online migration (copy sealed snapshot, catch up delta, verify
+- [x] Optional: online migration (copy sealed snapshot, catch up delta, verify
       logical digest at cutover, fence old source, promote target).
 
 **Done when:** durable frontiers agree, only one writer owns a volume, and
