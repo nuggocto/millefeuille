@@ -43,6 +43,14 @@ progress: types.Frontiers,
 state: enum { healthy, recovery_required },
 
 pub fn init(allocator: std.mem.Allocator, storage: Storage, geometry: Lab.Geometry) !*Volume {
+    return initialize(allocator, storage, geometry, false);
+}
+
+pub fn initRestore(allocator: std.mem.Allocator, storage: Storage, geometry: Lab.Geometry) !*Volume {
+    return initialize(allocator, storage, geometry, true);
+}
+
+fn initialize(allocator: std.mem.Allocator, storage: Storage, geometry: Lab.Geometry, staged: bool) !*Volume {
     const self = try allocator.create(Volume);
     errdefer allocator.destroy(self);
     self.allocator = allocator;
@@ -60,7 +68,7 @@ pub fn init(allocator: std.mem.Allocator, storage: Storage, geometry: Lab.Geomet
     errdefer self.active.close() catch {};
     try self.active.sync();
 
-    self.manifest = try Manifest.create(storage, .{
+    self.manifest = try Manifest.createInitial(storage, .{
         .volume_id = geometry.volume_id,
         .generation = .{ .value = 0 },
         .durable_seq = .{ .value = 0 },
@@ -70,7 +78,7 @@ pub fn init(allocator: std.mem.Allocator, storage: Storage, geometry: Lab.Geomet
         .last_segment_id = self.active.id,
         .last_segment_end = 0,
         .root_digest = self.map.digest(),
-    });
+    }, staged);
 
     self.progress = .{};
     self.state = .healthy;
@@ -341,7 +349,7 @@ pub fn read(self: *const Volume, block_id: types.BlockId, out: *types.Block) !vo
     return self.readMap(&self.map, block_id, out);
 }
 
-fn readMap(self: *const Volume, map: *const CowMap, block_id: types.BlockId, out: *types.Block) !void {
+pub fn readMap(self: *const Volume, map: *const CowMap, block_id: types.BlockId, out: *types.Block) !void {
     const location = try map.get(block_id) orelse {
         @memset(out, 0);
         return;
@@ -559,12 +567,24 @@ pub fn createSnapshotWithEpoch(self: *Volume, epoch: WriteEpoch) !types.Snapshot
     if (self.snapshot_count == types.max_snapshots) return error.TooManySnapshots;
     if (self.last_snapshot_id.value == std.math.maxInt(u64)) return error.SnapshotIdExhausted;
 
+    const id: types.SnapshotId = .{ .value = self.last_snapshot_id.value + 1 };
+    try self.snapshotAt(id);
+    return id;
+}
+
+pub fn restoreSnapshot(self: *Volume, id: types.SnapshotId) !void {
+    try self.requireEpoch(.{ .value = 0 });
+    if (!self.manifest.staged or id.value <= self.last_snapshot_id.value) return error.InvalidRestore;
+    if (self.snapshot_count == types.max_snapshots) return error.TooManySnapshots;
+    try self.snapshotAt(id);
+}
+
+fn snapshotAt(self: *Volume, id: types.SnapshotId) !void {
     const checkpoint_id = try self.prepareCheckpoint(self.snapshot_count + 1);
     errdefer self.state = .recovery_required;
     var map = try self.map.clone(self.allocator);
     errdefer map.deinit();
 
-    const id: types.SnapshotId = .{ .value = self.last_snapshot_id.value + 1 };
     const descriptor: Checkpoint.Descriptor = .{
         .id = id,
         .created_seq = self.progress.durable,
@@ -581,7 +601,21 @@ pub fn createSnapshotWithEpoch(self: *Volume, epoch: WriteEpoch) !types.Snapshot
     self.snapshots[self.snapshot_count] = .{ .descriptor = descriptor, .map = map };
     self.snapshot_count += 1;
     self.last_snapshot_id = id;
-    return id;
+}
+
+pub fn finishRestore(self: *Volume, last: types.SnapshotId, epoch: WriteEpoch) !void {
+    try self.requireEpoch(.{ .value = 0 });
+    if (!self.manifest.staged or last.value < self.last_snapshot_id.value) return error.InvalidRestore;
+
+    const checkpoint_id = try self.prepareCheckpoint(self.snapshot_count);
+    var table = self.catalog();
+    table.last_snapshot_id = last;
+    try self.publishCheckpoint(checkpoint_id, &table);
+    self.last_snapshot_id = last;
+
+    try self.adoptEpoch(epoch);
+    errdefer self.state = .recovery_required;
+    try self.manifest.finishRestore();
 }
 
 pub fn deleteSnapshot(self: *Volume, id: types.SnapshotId) !void {
