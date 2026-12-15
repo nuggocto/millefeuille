@@ -53,12 +53,12 @@ the live view on reads.
 | 6 | Create snapshot | Empty | Snapshot ID |
 | 7 | Delete snapshot | Snapshot ID | Empty |
 | 8 | List snapshots | Empty | 32-bit count, ascending IDs |
-| 9 | Status | Empty | 67 bytes |
+| 9 | Status | Empty | [128 bytes](0014-readonly-tui.md) |
 | 10 | Shutdown | Empty | Empty |
 
-Status carries four 64-bit values (block count and accepted, OS-written
+The first 67 bytes of status carry four 64-bit values (block count and accepted, OS-written
 and durable sequences), a 32-bit snapshot count and three 64-bit byte
-counts (used, capacity, reserve). The remaining fields are pressure
+counts (used, capacity, reserve). This prefix ends with pressure
 (0 normal, 1 low, 2 hard refusal), healthy, 32-bit in-flight count and
 shutting down. Pressure and booleans occupy one byte each. In-flight
 counts other occupied slots.

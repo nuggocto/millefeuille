@@ -423,3 +423,57 @@ test "failed starts release allocations and leave an existing socket untouched" 
     try testing.checkAllAllocationFailures(allocator, startNode, .{ volume, path });
     try testing.expectError(error.FileNotFound, posix.storage().statPath("node.sock"));
 }
+
+test "a bounded observer stops waiting for a silent Unix socket" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [108]u8 = undefined;
+    const path = try socketPath(&tmp, &buffer);
+    const listener = try Socket.Listener.listen(path, 1);
+    defer listener.deinit() catch @panic("listener cleanup failed");
+
+    var client = try Client.connectBounded(path, std.time.ns_per_ms);
+    defer client.close();
+    try testing.expectError(error.OutcomeUnknown, client.status());
+    try testing.expectError(error.ConnectionClosed, client.listSnapshots());
+}
+
+test "status observes an active relocation, a read pin and the sealed checkpoint" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var posix: PosixStorage = .{ .dir = tmp.dir };
+    const volume = try Volume.init(allocator, posix.storage(), geometry);
+    defer volume.close() catch @panic("close failed");
+
+    _ = try volume.write(seven, &a);
+    _ = try volume.write(other, &b);
+    const checkpoint = try volume.checkpoint();
+    try volume.adoptEpoch(.{ .value = 7 });
+    const pin = try volume.acquireReadPin();
+    defer volume.releaseReadPin(pin);
+
+    try testing.expect(try volume.beginCompactionWithEpoch(.{ .value = 7 }, .{ .value = 1 }));
+    try testing.expectEqual(.copied, try volume.stepCompactionWithEpoch(.{ .value = 7 }));
+    try testing.expectEqual(.relocated, try volume.stepCompactionWithEpoch(.{ .value = 7 }));
+
+    var buffer: [108]u8 = undefined;
+    const path = try socketPath(&tmp, &buffer);
+    const node = try Node.init(allocator, testing.io, volume, .{ .socket_path = path });
+    defer node.deinit() catch @panic("node cleanup failed");
+    var client = try Client.connect(path);
+    defer client.close();
+
+    const status = try client.status();
+    try testing.expectEqual(7, status.write_epoch);
+    try testing.expectEqual(checkpoint.value, status.checkpoint_id);
+    try testing.expectEqual(2, status.checkpoint_seq);
+    try testing.expectEqual(2, status.first_segment_id);
+    try testing.expectEqual(2, status.last_segment_id);
+    try testing.expectEqual(1, status.read_pins);
+    try testing.expect(status.compaction_active);
+    try testing.expectEqual(1, status.compaction_source_segment);
+    try testing.expectEqual(1, status.compaction_cursor);
+    try testing.expectEqual(2, status.compaction_candidates);
+    try testing.expectEqual(3, status.accepted_seq);
+    try testing.expectEqual(2, status.durable_seq);
+}

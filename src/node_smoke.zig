@@ -28,7 +28,37 @@ fn reap(pid: linux.pid_t) !u32 {
     }
 }
 
-fn run(binary: [:0]const u8, path: [:0]const u8, stop: Stop) !void {
+fn checkObserver(init: std.process.Init, tui: []const u8, socket: []const u8, client: *Client) !void {
+    const snapshot = try client.createSnapshot();
+    try testing.expectEqual(1, snapshot.value);
+    const data: types.Block = @splat(0x7f);
+    _ = try client.write(.{ .value = 2 }, &data);
+    const before = try client.status();
+
+    const result = try std.process.run(init.gpa, init.io, .{
+        .argv = &.{ tui, "--socket", socket, "--once" },
+        .stdout_limit = .limited(4096),
+        .stderr_limit = .limited(4096),
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+    });
+    defer init.gpa.free(result.stdout);
+    defer init.gpa.free(result.stderr);
+
+    try testing.expect(result.term == .exited and result.term.exited == 0);
+    for ([_][]const u8{
+        "HEALTHY", "accepted 3", "os_written 3", "durable 2", "unflushed 1",
+        "/ 1MiB",  "IDLE",       "1/16",         "IDs 1",
+    }) |fragment| try testing.expect(std.mem.find(u8, result.stdout, fragment) != null);
+
+    try testing.expectEqualDeep(before, try client.status());
+    const list = try client.listSnapshots();
+    try testing.expectEqualSlices(types.SnapshotId, &.{snapshot}, list.items());
+    var out: types.Block = undefined;
+    try client.read(.{ .value = 2 }, &out);
+    try testing.expectEqualSlices(u8, &data, &out);
+}
+
+fn run(init: std.process.Init, binary: [:0]const u8, tui: []const u8, path: [:0]const u8, stop: Stop) !void {
     var bin_buf: [108]u8 = undefined;
     const socket = try std.fmt.bufPrintSentinel(&bin_buf, "{s}/node.sock", .{path}, 0);
     var nbd_buf: [108]u8 = undefined;
@@ -111,6 +141,7 @@ fn run(binary: [:0]const u8, path: [:0]const u8, stop: Stop) !void {
             _ = try client.fuaWrite(.{ .value = 1 }, &b);
             try disk.read(types.block_size, &out);
             try testing.expectEqualSlices(u8, &b, &out);
+            try checkObserver(init, tui, socket, &client);
             if (linux.kill(pid, .TERM) != 0) return error.KillFailed;
         } else try client.shutdown();
     }
@@ -135,7 +166,7 @@ pub fn main(init: std.process.Init) !void {
     var posix: PosixStorage = .{ .dir = try PosixStorage.openLabDir(path) };
     defer posix.dir.close(io);
     for ([_]Stop{ .term, .interrupt, .wire }) |stop| {
-        try run(args[1], path, stop);
+        try run(init, args[1], args[2], path, stop);
         try testing.expectError(error.FileNotFound, posix.storage().statPath("node.sock"));
         try testing.expectError(error.FileNotFound, posix.storage().statPath("nbd.sock"));
     }

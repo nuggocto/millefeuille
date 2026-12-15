@@ -127,7 +127,19 @@ pub const Status = struct {
     in_flight: u32,
     shutting_down: bool,
 
-    const size = 67;
+    write_epoch: u64,
+    checkpoint_id: u64,
+    checkpoint_seq: u64,
+    first_segment_id: u64,
+    last_segment_id: u64,
+
+    compaction_active: bool,
+    compaction_source_segment: u64,
+    compaction_cursor: u32,
+    compaction_candidates: u32,
+    read_pins: u32,
+
+    const size = 128;
 
     fn encode(self: Status, out: *[size]u8) void {
         put64(out[0..8], self.block_count);
@@ -142,10 +154,22 @@ pub const Status = struct {
         out[61] = @intFromBool(self.healthy);
         put32(out[62..66], self.in_flight);
         out[66] = @intFromBool(self.shutting_down);
+
+        put64(out[67..75], self.write_epoch);
+        put64(out[75..83], self.checkpoint_id);
+        put64(out[83..91], self.checkpoint_seq);
+        put64(out[91..99], self.first_segment_id);
+        put64(out[99..107], self.last_segment_id);
+
+        out[107] = @intFromBool(self.compaction_active);
+        put64(out[108..116], self.compaction_source_segment);
+        put32(out[116..120], self.compaction_cursor);
+        put32(out[120..124], self.compaction_candidates);
+        put32(out[124..128], self.read_pins);
     }
 
     fn decode(bytes: *const [size]u8) !Status {
-        if (bytes[61] > 1 or bytes[66] > 1) return error.InvalidFrame;
+        if (bytes[61] > 1 or bytes[66] > 1 or bytes[107] > 1) return error.InvalidFrame;
         const result: Status = .{
             .block_count = get64(bytes[0..8]),
             .accepted_seq = get64(bytes[8..16]),
@@ -159,10 +183,34 @@ pub const Status = struct {
             .healthy = bytes[61] == 1,
             .in_flight = get32(bytes[62..66]),
             .shutting_down = bytes[66] == 1,
+
+            .write_epoch = get64(bytes[67..75]),
+            .checkpoint_id = get64(bytes[75..83]),
+            .checkpoint_seq = get64(bytes[83..91]),
+            .first_segment_id = get64(bytes[91..99]),
+            .last_segment_id = get64(bytes[99..107]),
+
+            .compaction_active = bytes[107] == 1,
+            .compaction_source_segment = get64(bytes[108..116]),
+            .compaction_cursor = get32(bytes[116..120]),
+            .compaction_candidates = get32(bytes[120..124]),
+            .read_pins = get32(bytes[124..128]),
         };
 
         if (result.snapshot_count > types.max_snapshots or result.durable_seq > result.os_written_seq or
-            result.os_written_seq > result.accepted_seq) return error.InvalidFrame;
+            result.os_written_seq > result.accepted_seq or result.checkpoint_seq > result.durable_seq or
+            (result.checkpoint_id == 0 and result.checkpoint_seq != 0)) return error.InvalidFrame;
+
+        if (result.block_count == 0 or result.block_count > std.math.maxInt(u64) / types.block_size or
+            result.first_segment_id > result.last_segment_id or result.last_segment_id == 0) return error.InvalidFrame;
+
+        if (result.compaction_cursor > result.compaction_candidates or result.compaction_candidates > result.block_count)
+            return error.InvalidFrame;
+        if (result.compaction_active) {
+            if (result.compaction_source_segment == 0 or result.compaction_source_segment >= result.last_segment_id or
+                result.compaction_candidates == 0) return error.InvalidFrame;
+        } else if (result.compaction_source_segment != 0 or result.compaction_candidates != 0) return error.InvalidFrame;
+
         return result;
     }
 };
@@ -376,6 +424,18 @@ test "every operation and success payload round trips with exact request identit
         .healthy = true,
         .in_flight = 3,
         .shutting_down = false,
+
+        .write_epoch = 14,
+        .checkpoint_id = 2,
+        .checkpoint_seq = 4,
+        .first_segment_id = 3,
+        .last_segment_id = 5,
+
+        .compaction_active = true,
+        .compaction_source_segment = 1,
+        .compaction_cursor = 6,
+        .compaction_candidates = 17,
+        .read_pins = 8,
     };
 
     const Case = struct { Operation, Result };
@@ -458,4 +518,30 @@ test "valid checksums cannot authorize unknown fields, oversized lengths or malf
     try testing.expectError(error.InvalidFrame, decodeResponse(bytes, .list_snapshots));
     put32(buffer[header_size..][0..4], std.math.maxInt(u32));
     try testing.expectError(error.InvalidFrame, decodeResponse(frame(&buffer, 0, 0, 20), .list_snapshots));
+}
+
+test "status rejects inconsistent checkpoint, segment and compaction fields" {
+    var bytes: [Status.size]u8 = @splat(0);
+    put64(bytes[0..8], 8);
+    put64(bytes[91..99], 2);
+    put64(bytes[99..107], 2);
+    _ = try Status.decode(&bytes);
+
+    put64(bytes[83..91], 1);
+    try testing.expectError(error.InvalidFrame, Status.decode(&bytes));
+    put64(bytes[83..91], 0);
+    put64(bytes[91..99], 3);
+    try testing.expectError(error.InvalidFrame, Status.decode(&bytes));
+    put64(bytes[91..99], 2);
+
+    put64(bytes[108..116], 1);
+    try testing.expectError(error.InvalidFrame, Status.decode(&bytes));
+    bytes[107] = 1;
+    put32(bytes[120..124], 2);
+    put32(bytes[116..120], 3);
+    try testing.expectError(error.InvalidFrame, Status.decode(&bytes));
+    put32(bytes[116..120], 2);
+    _ = try Status.decode(&bytes);
+    bytes[107] = 2;
+    try testing.expectError(error.InvalidFrame, Status.decode(&bytes));
 }
