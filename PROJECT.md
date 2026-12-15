@@ -319,22 +319,22 @@ Depends only on the Phase 2 local engine + R2 client (not Phases 3 or 4).
       (`PutObject` with `If-None-Match: *` and `If-Match`, `GetObject`,
       timeouts, `412`/`409` handling) and run the local single-connection SQLite
       VFS probe (`DELETE` + `synchronous=EXTRA`) before building the full track.
-- [ ] Record what a Cloudflare container currently permits (R2 access, memory,
+- [x] Record what a Cloudflare container currently permits (R2 access, memory,
       ephemeral disk size).
 - [ ] Implement `Remote` durability with group commit, variable-size immutable
       delta segments + periodic compaction, and the `If-Match` authoritative
       head protocol. Test against a local precondition-checking mock store (with
       dropped replies and stale-ETag races), then against R2.
-- [ ] Verify occupied-head refusal for a second opener and explicit crash
+- [x] Verify occupied-head refusal for a second opener and explicit crash
       takeover after container termination.
-- [ ] Finish the SQLite VFS adapter covering database, journal, sizes, and
+- [x] Finish the SQLite VFS adapter covering database, journal, sizes, and
       directory sync.
-- [ ] Run the wipe drill locally (randomly deleting the local directory,
+- [x] Run the wipe drill locally (randomly deleting the local directory,
       restarting from nothing, checking SQLite integrity and every acknowledged
       row), then repeat inside a real container.
-- [ ] Run the same wipe schedule against default Litestream (clearly noting it
+- [x] Run the same wipe schedule against default Litestream (clearly noting it
       is asynchronous by design) and compare lost acknowledged rows.
-- [ ] Measure commit latency, throughput, cold-start time vs. volume size, and
+- [x] Measure commit latency, throughput, cold-start time vs. volume size, and
       R2 request counts.
 
 **Done when:** zero acknowledged rows are lost across the wipe schedule, SQLite
