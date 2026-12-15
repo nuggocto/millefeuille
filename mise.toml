@@ -1,0 +1,136 @@
+[env]
+MILLEFEUILLE_LAB = "/tmp/millefeuille-lab"
+
+[tasks.fmt]
+description = "Format all Zig files"
+run = "zig fmt ."
+
+[tasks."fmt:check"]
+description = "Check Zig formatting"
+run = "zig fmt --check ."
+
+[tasks.check]
+description = "Type-check library, node, TUI, drills, and tests"
+run = "zig build check"
+
+[tasks.build]
+description = "Build debug binaries"
+run = "zig build"
+
+[tasks."build:safe"]
+description = "Build release-safe binaries"
+run = "zig build -Doptimize=safe"
+
+[tasks.test]
+description = "Run full test suite (debug)"
+run = "zig build test --summary all"
+
+[tasks."test:safe"]
+description = "Run full test suite (release-safe)"
+run = "zig build test -Doptimize=safe --summary all"
+
+[tasks.ci]
+description = "Run the full local CI matrix"
+depends = ["fmt:check", "check", "test", "test:safe", "build", "build:safe"]
+
+[tasks.node]
+description = "Start millefeuille-node (auto-inits empty MILLEFEUILLE_LAB, reopens existing)"
+depends = ["build:safe"]
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+lab="${MILLEFEUILLE_LAB}"
+mkdir -p "$lab"
+init_flag=()
+if [ -z "$(ls -A "$lab")" ]; then
+    init_flag=(--init)
+fi
+echo "Starting millefeuille-node in $lab"
+echo "  binary socket: $lab/node.sock"
+echo "  NBD socket:    $lab/nbd.sock"
+exec ./zig-out/bin/millefeuille-node \
+    --dir "$lab" \
+    "${init_flag[@]}" \
+    --socket "$lab/node.sock" \
+    --nbd-socket "$lab/nbd.sock" \
+    "$@"
+'''
+
+[tasks."node:reset"]
+description = "Delete the default MILLEFEUILLE_LAB directory"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+lab="${MILLEFEUILLE_LAB}"
+if [ -e "$lab/node.sock" ] || [ -e "$lab/nbd.sock" ]; then
+    echo "Stop millefeuille-node before resetting $lab" >&2
+    exit 1
+fi
+rm -rf -- "$lab"
+echo "Removed $lab"
+'''
+
+[tasks.tui]
+description = "Launch the read-only TUI against MILLEFEUILLE_LAB/node.sock"
+depends = ["build:safe"]
+run = './zig-out/bin/millefeuille-tui --socket "$MILLEFEUILLE_LAB/node.sock"'
+
+[tasks."tui:once"]
+description = "Print one status snapshot from MILLEFEUILLE_LAB/node.sock"
+depends = ["build:safe"]
+run = './zig-out/bin/millefeuille-tui --socket "$MILLEFEUILLE_LAB/node.sock" --once'
+
+[tasks.demo]
+description = "Start a throwaway node and open the TUI in one command (stops cleanly on quit)"
+depends = ["build:safe"]
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+work=$(mktemp -d /tmp/millefeuille-demo-XXXXXXXX)
+mkdir "$work/lab"
+mkfifo "$work/ready"
+pid=
+
+cleanup() {
+    local status=$?
+    trap - EXIT INT TERM
+    if [[ -n $pid ]]; then
+        kill -TERM "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+    fi
+    rm -rf -- "$work"
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+exec 3<>"$work/ready"
+./zig-out/bin/millefeuille-node \
+    --dir "$work/lab" --init \
+    --socket "$work/node.sock" \
+    --nbd-socket "$work/nbd.sock" \
+    --ready-fd 3 &
+pid=$!
+
+ready=
+IFS= read -r -t 10 -N 1 -u 3 ready || { echo "node readiness timed out" >&2; exit 1; }
+exec 3>&-
+[[ $ready == R ]] || { echo "node did not become ready" >&2; exit 1; }
+
+./zig-out/bin/millefeuille-tui --socket "$work/node.sock" "$@"
+'''
+
+[tasks."nbd:interop"]
+description = "Run the non-root fio/libnbd interoperability harness"
+depends = ["build:safe"]
+run = "./tests/nbd_interop.sh ./zig-out/bin/millefeuille-node"
+
+[tasks."r2:drill"]
+description = "Run the opt-in R2 backup/restore drill (pass --cf-bucket or --s3-endpoint flags)"
+depends = ["build:safe"]
+run = "./zig-out/bin/millefeuille-r2-drill"
+
+[tasks.clean]
+description = "Remove build artifacts and the default MILLEFEUILLE_LAB directory"
+run = 'rm -rf .zig-cache zig-out "$MILLEFEUILLE_LAB"'

@@ -17,10 +17,11 @@ The specification lives in `PROJECT.md` and repository rules live in
 ## Toolchain and checks
 
 - **Compiler:** Zig `0.17.1` on Linux `x86_64`
-- **Format check:** `zig fmt --check .`
-- **Type check:** `zig build check`
-- **Tests:** `zig build test` and `zig build test -Doptimize=safe`
-- **Build:** `zig build` and `zig build -Doptimize=safe`
+- **Format check:** `zig fmt --check .` (or `mise run fmt:check`)
+- **Type check:** `zig build check` (or `mise run check`)
+- **Tests:** `zig build test` and `zig build test -Doptimize=safe` (or `mise run test`, `mise run test:safe`)
+- **Build:** `zig build` and `zig build -Doptimize=safe` (or `mise run build`, `mise run build:safe`)
+- **Task runner (`mise.toml`):** run `mise tasks` to list shortcuts (`mise run ci`, `mise run demo`, `mise run node`, `mise run tui`, `mise run tui:once`, `mise run node:reset`, `mise run nbd:interop`, `mise run r2:drill -- ...`). Set `MILLEFEUILLE_LAB` to override the default `/tmp/millefeuille-lab` directory.
 
 ## Using the package
 
