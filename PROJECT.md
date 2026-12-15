@@ -300,12 +300,12 @@ fenced sources cannot publish stale writes.
 
 ### Phase 5 (post-`0.1.0`) — Online backup/restore and optional R2 / TUI
 
-- [ ] Implement content-addressed backup to a local object directory (pinned
+- [x] Implement content-addressed backup to a local object directory (pinned
       sealed baseline, manifest-last commit) and verified restore into a fresh
       directory. Test backing up before the first segment fills while writes
       continue.
-- [ ] Optional: run the same backup/restore contract against an R2 test prefix.
-- [ ] Optional: add a small read-only `libvaxis` TUI showing volume state,
+- [x] Optional: run the same backup/restore contract against an R2 test prefix.
+- [x] Optional: add a small read-only `libvaxis` TUI showing volume state,
       frontiers, and compaction status.
 
 **Done when:** restored live and snapshot data matches the baseline exactly and
