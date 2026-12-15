@@ -6,11 +6,41 @@ const Remote = @import("volume.zig");
 const RemoteStore = @import("remote_store.zig");
 const Mock = RemoteStore.MockRemoteStore;
 const Format = @import("format.zig");
+const BlockTree = @import("block_tree.zig");
 const Reference = @import("../engine/reference.zig");
 
 const config = Remote.Config{ .volume_id = 19, .block_count = 16, .owner_id = 17 };
 const a: Remote.Block = @splat('A');
 const b: Remote.Block = @splat('B');
+
+const SparseImage = std.AutoHashMapUnmanaged(u64, *const Remote.Block);
+
+fn referenceDigest(gpa: std.mem.Allocator, block_count: u64, blocks: *const SparseImage) !Format.Digest {
+    const pages = (block_count + 63) / 64;
+    const root = try gpa.alloc(u8, 12 + pages * 32);
+    defer gpa.free(root);
+    @memcpy(root[0..4], "MFRT");
+    std.mem.writeInt(u64, root[4..12], block_count, .little);
+
+    const zero = Format.digest(&Format.zero);
+    for (0..pages) |page| {
+        var hash = std.crypto.hash.Blake3.init(.{});
+        for (page * 64..@min((page + 1) * 64, block_count)) |id| {
+            const leaf = if (blocks.get(id)) |block| Format.digest(block) else zero;
+            hash.update(&leaf);
+        }
+        hash.final(root[12 + page * 32 ..][0..32]);
+    }
+    return Format.digest(root);
+}
+
+fn fromReference(model: *const Reference) !Format.Digest {
+    var image: SparseImage = .empty;
+    defer image.deinit(allocator);
+
+    for (model.visible, 0..) |*block, id| try image.put(allocator, id, block);
+    return referenceDigest(allocator, model.visible.len, &image);
+}
 
 fn expectBlock(volume: *Remote, id: u64, expected: *const Remote.Block) !void {
     var data: Remote.Block = undefined;
@@ -34,7 +64,7 @@ test "remote flush, discard and close recover the same blocks as the reference m
         try testing.expectEqual(model.flush(), try volume.flush());
         try testing.expectEqual(try model.write(4, &b), try volume.write(4, &b));
         try testing.expectEqual(try model.discard(5), try volume.discard(5));
-        try testing.expectEqual(model.logicalDigest(), volume.logicalDigest());
+        try testing.expectEqual(try fromReference(&model), volume.logicalDigest());
         try volume.close();
     }
 
@@ -42,7 +72,7 @@ test "remote flush, discard and close recover the same blocks as the reference m
     defer fresh.abandon();
 
     try testing.expectEqual(3, fresh.durable_seq);
-    try testing.expectEqual(model.logicalDigest(), fresh.logicalDigest());
+    try testing.expectEqual(try fromReference(&model), fresh.logicalDigest());
     try expectBlock(fresh, 4, &b);
     try expectBlock(fresh, 5, &Format.zero);
     try expectBlock(fresh, 0, &Format.zero);
@@ -396,7 +426,9 @@ test "remote malformed frames fail even with a valid outer digest" {
     defer object.deinit(allocator);
     try testing.expect(object.data.len < 2 * a.len);
 
-    var blocks: [config.block_count]Remote.Block = @splat(Format.zero);
+    var tree = try BlockTree.init(allocator, config.block_count);
+    defer tree.deinit();
+
     const Fault = enum { magic, version, crc, bounds, order, op, trailing, truncated };
     for (std.enums.values(Fault)) |fault| {
         const bytes = try allocator.alloc(u8, object.data.len + 1);
@@ -422,7 +454,7 @@ test "remote malformed frames fail even with a valid outer digest" {
         }
         delta.object.digest = Format.digest(data);
         delta.object.byte_len = data.len;
-        try testing.expectError(error.Corrupt, Format.applyDelta(data, commit, &delta, 0, &blocks));
+        try testing.expectError(error.Corrupt, Format.applyDelta(data, commit, &delta, 0, &tree));
     }
 }
 
@@ -517,7 +549,103 @@ test "remote seeded wipes replay acknowledged prefixes across epochs and compact
         options.owner_id += 1;
         volume = try Remote.takeover(allocator, store, options);
         try testing.expectEqual(model.durable_seq, volume.durable_seq);
-        try testing.expectEqual(model.logicalDigest(), volume.logicalDigest());
+        try testing.expectEqual(try fromReference(&model), volume.logicalDigest());
     }
     try volume.close();
+}
+
+test "remote sparse 64 MiB image matches a full tree after edits, compactions and cold replay" {
+    var mock = Mock.init(allocator, io);
+    defer mock.deinit();
+    var options = config;
+    options.block_count = 16_384;
+    options.compact_after_deltas = 3;
+
+    var image: SparseImage = .empty;
+    defer image.deinit(allocator);
+
+    {
+        const volume = try Remote.create(allocator, mock.store(), options);
+        defer volume.abandon();
+        try testing.expectEqual(0, volume.liveBlocks());
+        try testing.expectEqual(try referenceDigest(allocator, options.block_count, &image), volume.logicalDigest());
+
+        const Edit = struct { id: u64, data: ?*const Remote.Block, live: usize };
+        const edits = [_]Edit{
+            .{ .id = 16_383, .data = &b, .live = 1 },
+            .{ .id = 64, .data = &a, .live = 2 },
+            .{ .id = 63, .data = &b, .live = 3 },
+            .{ .id = 64, .data = &b, .live = 3 },
+            .{ .id = 63, .data = &Format.zero, .live = 2 },
+            .{ .id = 65, .data = &a, .live = 3 },
+            .{ .id = 64, .data = null, .live = 2 },
+            .{ .id = 16_383, .data = &Format.zero, .live = 1 },
+        };
+        for (edits) |edit| {
+            if (edit.data) |block| {
+                _ = try volume.write(edit.id, block);
+                try image.put(allocator, edit.id, block);
+            } else {
+                _ = try volume.discard(edit.id);
+                _ = image.remove(edit.id);
+            }
+
+            try testing.expectEqual(edit.live, volume.liveBlocks());
+            try expectBlock(volume, edit.id, edit.data orelse &Format.zero);
+            _ = try volume.flush();
+            const expected = try referenceDigest(allocator, options.block_count, &image);
+            try testing.expectEqual(expected, volume.head.logical_digest);
+            try testing.expectEqual(expected, volume.logicalDigest());
+        }
+        try testing.expectEqual(2, volume.stats.compactions);
+    }
+
+    var meter = testing.FailingAllocator.init(allocator, .{});
+    const fresh = try Remote.takeover(meter.allocator(), mock.store(), options);
+    defer fresh.abandon();
+
+    try testing.expect(meter.allocated_bytes < options.block_count * @sizeOf(Remote.Block));
+    try testing.expectEqual(5, fresh.stats.cold_start_gets);
+    try testing.expectEqual(1, fresh.liveBlocks());
+    try testing.expectEqual(try referenceDigest(allocator, options.block_count, &image), fresh.logicalDigest());
+    try expectBlock(fresh, 64, &Format.zero);
+    try expectBlock(fresh, 65, &a);
+    try expectBlock(fresh, 16_383, &Format.zero);
+}
+
+test "the final page hashes exactly the remaining blocks when filled and cleared" {
+    for (1..65) |tail| {
+        const count = 64 + tail;
+        var tree = try BlockTree.init(allocator, count);
+        defer tree.deinit();
+        var image: SparseImage = .empty;
+        defer image.deinit(allocator);
+
+        const empty = try referenceDigest(allocator, count, &image);
+        try testing.expectEqual(empty, tree.logicalDigest());
+        try tree.set(count - 1, &a);
+        try image.put(allocator, count - 1, &a);
+        try testing.expectEqual(try referenceDigest(allocator, count, &image), tree.logicalDigest());
+        tree.clear(count - 1);
+        try testing.expectEqual(empty, tree.logicalDigest());
+    }
+}
+
+fn firstWrite(gpa: std.mem.Allocator) !void {
+    var mock = Mock.init(allocator, io);
+    defer mock.deinit();
+    const volume = try Remote.create(gpa, mock.store(), config);
+    defer volume.abandon();
+
+    _ = volume.write(1, &a) catch |err| {
+        try testing.expectEqual(0, volume.accepted_seq);
+        try testing.expectEqual(0, volume.liveBlocks());
+        try testing.expectEqual(volume.head.logical_digest, volume.logicalDigest());
+        try expectBlock(volume, 1, &Format.zero);
+        return err;
+    };
+}
+
+test "allocation failure during a sparse write leaves the visible prefix unchanged" {
+    try testing.checkAllAllocationFailures(allocator, firstWrite, .{});
 }

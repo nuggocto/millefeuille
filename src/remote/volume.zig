@@ -2,6 +2,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const RemoteStore = @import("remote_store.zig");
 const Format = @import("format.zig");
+const BlockTree = @import("block_tree.zig");
 const Remote = @This();
 
 pub const Block = @import("../engine/types.zig").Block;
@@ -31,7 +32,7 @@ config: Config,
 head: Format.Head,
 head_etag: []u8 = &.{},
 commit: ?Format.Commit = null,
-blocks: []Block,
+tree: BlockTree,
 pending: std.ArrayList(Format.Entry) = .empty,
 accepted_seq: u64 = 0,
 durable_seq: u64 = 0,
@@ -49,13 +50,11 @@ fn init(allocator: Allocator, store: RemoteStore, config: Config) !*Remote {
     const self = try allocator.create(Remote);
     errdefer allocator.destroy(self);
 
-    const blocks = try allocator.alloc(Block, config.block_count);
-    @memset(blocks, Format.zero);
     self.* = .{
         .allocator = allocator,
         .store = store,
         .config = config,
-        .blocks = blocks,
+        .tree = try .init(allocator, config.block_count),
         .head = undefined,
     };
     return self;
@@ -141,7 +140,7 @@ fn restore(self: *Remote, head: *const Format.Head) !void {
             const object = try self.required(base.key.slice());
             defer object.deinit(self.allocator);
 
-            epoch = try Format.applyBase(object.data, commit, self.blocks);
+            epoch = try Format.applyBase(object.data, commit, &self.tree);
             self.stats.cold_start_gets += 1;
         }
 
@@ -149,17 +148,17 @@ fn restore(self: *Remote, head: *const Format.Head) !void {
             const object = try self.required(delta.object.key.slice());
             defer object.deinit(self.allocator);
 
-            epoch = try Format.applyDelta(object.data, commit, delta, epoch, self.blocks);
+            epoch = try Format.applyDelta(object.data, commit, delta, epoch, &self.tree);
             self.stats.cold_start_gets += 1;
         }
         if (epoch != commit.write_epoch) return error.Corrupt;
     }
-    try Format.verify(std.mem.sliceAsBytes(self.blocks), head.logical_digest);
+    if (!std.mem.eql(u8, &self.tree.logicalDigest(), &head.logical_digest)) return error.Corrupt;
 }
 
 pub fn abandon(self: *Remote) void {
     self.allocator.free(self.head_etag);
-    self.allocator.free(self.blocks);
+    self.tree.deinit();
     self.pending.deinit(self.allocator);
     if (self.commit) |*commit| commit.deinit(self.allocator);
     self.allocator.destroy(self);
@@ -182,15 +181,22 @@ pub fn logicalDigest(self: *Remote) Format.Digest {
     self.mutex.lockUncancelable(self.store.io);
     defer self.mutex.unlock(self.store.io);
 
-    return Format.digest(std.mem.sliceAsBytes(self.blocks));
+    return self.tree.logicalDigest();
+}
+
+pub fn liveBlocks(self: *Remote) usize {
+    self.mutex.lockUncancelable(self.store.io);
+    defer self.mutex.unlock(self.store.io);
+
+    return self.tree.liveCount();
 }
 
 pub fn read(self: *Remote, block_id: u64, out: *Block) !void {
     self.mutex.lockUncancelable(self.store.io);
     defer self.mutex.unlock(self.store.io);
 
-    if (block_id >= self.blocks.len) return error.OutOfBounds;
-    out.* = self.blocks[block_id];
+    if (block_id >= self.tree.block_count) return error.OutOfBounds;
+    self.tree.read(block_id, out);
 }
 
 pub fn write(self: *Remote, block_id: u64, data: *const Block) !u64 {
@@ -214,14 +220,19 @@ fn accept(self: *Remote, block_id: u64, data: ?*const Block) !u64 {
     defer self.mutex.unlock(self.store.io);
 
     try self.checkAdmission();
-    if (block_id >= self.blocks.len) return error.OutOfBounds;
+    if (block_id >= self.tree.block_count) return error.OutOfBounds;
     if (self.accepted_seq == std.math.maxInt(u64)) return error.SequenceExhausted;
     if (self.accepted_seq - self.durable_seq >= self.config.max_unacked_bytes / @sizeOf(Block))
         return error.UnackedLimitExceeded;
 
-    const entry = try self.pending.addOne(self.allocator);
-    entry.* = .{ .block_id = block_id, .data = if (data) |block| block.* else null };
-    self.blocks[block_id] = entry.data orelse Format.zero;
+    try self.pending.ensureUnusedCapacity(self.allocator, 1);
+    if (data) |block| {
+        try self.tree.set(block_id, block);
+    } else {
+        self.tree.clear(block_id);
+    }
+
+    self.pending.appendAssumeCapacity(.{ .block_id = block_id, .data = if (data) |block| block.* else null });
     self.accepted_seq += 1;
     return self.accepted_seq;
 }
@@ -283,12 +294,12 @@ fn prepare(self: *Remote) !Batch {
     var head = self.head;
     head.commit_seq = self.accepted_seq;
     head.last_op_id = std.math.add(u64, head.last_op_id, 1) catch return error.SequenceExhausted;
-    head.logical_digest = Format.digest(std.mem.sliceAsBytes(self.blocks));
+    head.logical_digest = self.tree.logicalDigest();
 
     const prior: []const Format.DeltaRef = if (self.commit) |commit| commit.deltas else &.{};
     const compact = prior.len + 1 >= self.config.compact_after_deltas;
     const payload = if (compact)
-        try Format.encodeBase(self.allocator, &head, self.blocks)
+        try Format.encodeBase(self.allocator, &head, &self.tree)
     else
         try Format.encodeDelta(self.allocator, &head, self.pending.items);
     errdefer self.allocator.free(payload);

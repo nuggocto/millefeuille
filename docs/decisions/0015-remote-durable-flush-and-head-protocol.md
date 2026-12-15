@@ -62,7 +62,7 @@ overwrite the new epoch.
 ## Evidence and recovery
 
 All four formats start with four magic bytes and a little-endian u16
-version of 1. A little-endian CRC32C covers every preceding byte. Keys
+version of 2. A little-endian CRC32C covers every preceding byte. Keys
 have a u16 byte length. Counts, IDs, sequences and byte lengths use u64.
 State, base presence and operation tags use one byte. Immutable names
 include the first 16 bytes of their BLAKE3 hash in hex. Each reference
@@ -78,9 +78,8 @@ carries the full 32-byte digest.
 Start with zero blocks. Check the commit against the head, apply the
 optional base, then replay contiguous deltas through the exact frontier.
 Reject malformed frames, missing references, invalid addresses, backwards
-epochs or a digest mismatch as `Corrupt`. Hash every logical block in
-address order, including zeros, to match the reference engine.
-
-The full image occupies 4096 bytes per block in memory. Each batch hashes
-the entire image, and a dense compaction needs another image-sized upload
-buffer. The unacknowledged write budget bounds pending work separately.
+epochs or a digest mismatch as `Corrupt`. Version 2 checks the
+[`MFRT` page-tree root](0017-sparse-remote-volume-and-merkle-digest.md)
+over the recovered image. Readers reject version 1 frames, which used a
+flat digest. The unacknowledged write budget bounds pending work
+separately from the sparse image and compaction buffers.

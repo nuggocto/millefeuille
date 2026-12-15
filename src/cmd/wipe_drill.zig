@@ -7,10 +7,14 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const print = std.debug.print;
 
+fn printMetrics(comptime fmt: []const u8, args: anytype) void {
+    if (!@import("builtin").is_test) print(fmt, args);
+}
+
 const usage =
     \\millefeuille-wipe-drill [--mode delete|wal] [--ops 40] [--wipes 5] [--seed 1]
-    \\  [--blocks 1024] [--compact-after 8] [--mock] [--delay-ms 0]
-    \\  [--s3-endpoint URL --bucket B --prefix P [--timeout-ms N] [--keep-objects]]
+    \\  [--blocks 1024] [--compact-after 8] [--payload-bytes 0] [--mock] [--delay-ms 0]
+    \\  [--s3-endpoint URL --bucket B --prefix P [--timeout-ms N] [--keep-objects] [--probe-s3]]
     \\S3 reads R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY, plus optional R2_SESSION_TOKEN and R2_REGION.
     \\
 ;
@@ -22,6 +26,8 @@ const Options = struct {
     seed: u64 = 1,
     blocks: u32 = 1024,
     compact_after: usize = 8,
+    payload_bytes: usize = 0,
+    probe_s3: bool = false,
     delay_ms: u32 = 0,
     endpoint: ?[]const u8 = null,
     bucket: ?[]const u8 = null,
@@ -40,6 +46,10 @@ const Options = struct {
             i += 1;
             if (eql(u8, key, "--keep-objects")) {
                 options.keep = true;
+                continue;
+            }
+            if (eql(u8, key, "--probe-s3")) {
+                options.probe_s3 = true;
                 continue;
             }
             if (eql(u8, key, "--mock")) {
@@ -66,6 +76,8 @@ const Options = struct {
                 options.blocks = try number(u32, value, 10);
             } else if (eql(u8, key, "--compact-after")) {
                 options.compact_after = try number(usize, value, 10);
+            } else if (eql(u8, key, "--payload-bytes")) {
+                options.payload_bytes = try number(usize, value, 10);
             } else if (eql(u8, key, "--delay-ms")) {
                 options.delay_ms = try number(u32, value, 10);
             } else if (eql(u8, key, "--s3-endpoint")) {
@@ -84,7 +96,7 @@ const Options = struct {
         if (options.endpoint != null) {
             if (mock or options.delay_ms != 0 or options.bucket == null or options.prefix == null or options.timeout_ms == 0)
                 return error.InvalidS3Options;
-        } else if (options.keep or options.bucket != null or options.prefix != null or options.timeout_ms != null)
+        } else if (options.probe_s3 or options.keep or options.bucket != null or options.prefix != null or options.timeout_ms != null)
             return error.MissingEndpoint;
         return options;
     }
@@ -191,14 +203,40 @@ const DrillStore = struct {
     }
 };
 
-fn verify(db: Vfs.Db, expected: []const i64) !void {
+fn fillPayload(payload: []u8, value: i64) void {
+    var prng = std.Random.DefaultPrng.init(@bitCast(value));
+    prng.random().bytes(payload);
+}
+
+fn bindRow(stmt: *c.sqlite3_stmt, id: usize, value: i64, payload: []u8) !void {
+    if (c.sqlite3_bind_int64(stmt, 1, @intCast(id)) != c.SQLITE_OK or
+        c.sqlite3_bind_int64(stmt, 2, value) != c.SQLITE_OK) return error.BindFailed;
+
+    if (payload.len == 0) return;
+    fillPayload(payload, value);
+    if (c.sqlite3_bind_blob64(stmt, 3, payload.ptr, payload.len, c.SQLITE_TRANSIENT) != c.SQLITE_OK)
+        return error.BindFailed;
+}
+
+fn verify(db: Vfs.Db, expected: []const i64, payload: []u8) !void {
     try Vfs.expectText(db, "PRAGMA integrity_check", "ok");
-    const stmt = try Vfs.prepare(db, "SELECT id, value FROM acknowledged ORDER BY id");
+    const stmt = try Vfs.prepare(db, if (payload.len == 0)
+        "SELECT id, value FROM acknowledged ORDER BY id"
+    else
+        "SELECT id, value, payload FROM acknowledged ORDER BY id");
     defer _ = c.sqlite3_finalize(stmt);
 
     for (expected, 1..) |value, id| {
         if (c.sqlite3_step(stmt) != c.SQLITE_ROW or c.sqlite3_column_int64(stmt, 0) != id or
             c.sqlite3_column_int64(stmt, 1) != value) return error.AcknowledgedRowMismatch;
+
+        if (payload.len != 0) {
+            if (c.sqlite3_column_type(stmt, 2) != c.SQLITE_BLOB or
+                c.sqlite3_column_bytes(stmt, 2) != payload.len) return error.PayloadMismatch;
+            const bytes: [*]const u8 = @ptrCast(c.sqlite3_column_blob(stmt, 2) orelse return error.PayloadMismatch);
+            fillPayload(payload, value);
+            if (!std.mem.eql(u8, bytes[0..payload.len], payload)) return error.PayloadMismatch;
+        }
     }
     if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.UnexpectedRows;
 }
@@ -234,6 +272,11 @@ fn run(allocator: Allocator, store: Store, options: Options) !void {
     defer allocator.free(values);
     const latency = try allocator.alloc(u64, options.ops);
     defer allocator.free(latency);
+    const cold = try allocator.alloc(u64, options.wipes);
+    defer allocator.free(cold);
+    const payload = try allocator.alloc(u8, options.payload_bytes);
+    defer allocator.free(payload);
+
     var prng = std.Random.DefaultPrng.init(options.seed);
     const random = prng.random();
     for (values) |*value| value.* = random.int(i64);
@@ -241,6 +284,8 @@ fn run(allocator: Allocator, store: Store, options: Options) !void {
     var acknowledged: usize = 0;
     var total_ns: u64 = 0;
     var batches: u64 = 0;
+    var live_blocks: usize = 0;
+
     for (0..options.wipes + 1) |epoch| {
         const scratch = try Scratch.create(io, tmp);
         var wiping = false;
@@ -255,21 +300,28 @@ fn run(allocator: Allocator, store: Store, options: Options) !void {
             errdefer if (vfs.last_error) |err| print("VFS failed ({t})\n", .{err});
 
             if (epoch == 0) {
-                try Vfs.exec(db, "CREATE TABLE acknowledged(id INTEGER PRIMARY KEY, value INTEGER NOT NULL)");
+                try Vfs.exec(db, if (payload.len == 0)
+                    "CREATE TABLE acknowledged(id INTEGER PRIMARY KEY, value INTEGER NOT NULL)"
+                else
+                    "CREATE TABLE acknowledged(id INTEGER PRIMARY KEY, value INTEGER NOT NULL, payload BLOB NOT NULL);" ++
+                        "CREATE INDEX idx_acknowledged_value ON acknowledged(value);");
             } else {
                 const cold_ns = elapsed(io, start);
-                try verify(db, values[0..acknowledged]);
-                print("wipe={d} verified={d} integrity=ok cold_us={d} cold_gets={d}\n", .{
+                cold[epoch - 1] = cold_ns;
+                try verify(db, values[0..acknowledged], payload);
+                printMetrics("wipe={d} verified={d} integrity=ok cold_us={d} cold_gets={d}\n", .{
                     epoch, acknowledged, cold_ns / 1000, remote.stats.cold_start_gets,
                 });
             }
 
-            const stmt = try Vfs.prepare(db, "INSERT INTO acknowledged VALUES(?, ?)");
+            const stmt = try Vfs.prepare(db, if (payload.len == 0)
+                "INSERT INTO acknowledged VALUES(?, ?)"
+            else
+                "INSERT INTO acknowledged VALUES(?, ?, ?)");
             defer _ = c.sqlite3_finalize(stmt);
             const before = remote.stats.batches;
             while (acknowledged < options.ops) {
-                if (c.sqlite3_bind_int64(stmt, 1, @intCast(acknowledged + 1)) != c.SQLITE_OK or
-                    c.sqlite3_bind_int64(stmt, 2, values[acknowledged]) != c.SQLITE_OK) return error.BindFailed;
+                try bindRow(stmt, acknowledged + 1, values[acknowledged], payload);
 
                 const began = Io.Timestamp.now(io, .awake);
                 if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.CommitFailed;
@@ -284,19 +336,34 @@ fn run(allocator: Allocator, store: Store, options: Options) !void {
                 if (wipes_left > 1 and random.uintLessThan(usize, remaining) < wipes_left - 1) break;
             }
             batches += remote.stats.batches - before;
-            if (options.wipes == 0) try verify(db, values);
+            live_blocks = remote.liveBlocks();
+            if (options.wipes == 0) try verify(db, values, payload);
         }
         wiping = true;
         try scratch.wipe(io);
     }
 
     std.mem.sort(u64, latency, {}, std.sort.asc(u64));
+    std.mem.sort(u64, cold, {}, std.sort.asc(u64));
     const tps = @as(f64, @floatFromInt(acknowledged)) * std.time.ns_per_s / @as(f64, @floatFromInt(@max(total_ns, 1)));
     const p50 = latency[(latency.len - 1) / 2];
     const p95 = latency[latency.len - 1 - latency.len / 20];
-    print("acknowledged={d} lost=0 integrity=ok commit_batches={d} commit_us_p50={d} p95={d} max={d} tps={d:.2}\n", .{
-        acknowledged, batches,                         p50 / 1000,
-        p95 / 1000,   latency[latency.len - 1] / 1000, tps,
+    const p99 = latency[latency.len - 1 - latency.len / 100];
+    const cold_p50 = if (cold.len == 0) 0 else cold[(cold.len - 1) / 2];
+    const cold_max = if (cold.len == 0) 0 else cold[cold.len - 1];
+
+    printMetrics("acknowledged={d} lost=0 integrity=ok commit_batches={d} commit_us_p50={d} p95={d} p99={d} max={d} " ++
+        "tps={d:.2} live_blocks={d} cold_us_p50={d} cold_us_max={d}\n", .{
+        acknowledged,
+        batches,
+        p50 / 1000,
+        p95 / 1000,
+        p99 / 1000,
+        latency[latency.len - 1] / 1000,
+        tps,
+        live_blocks,
+        cold_p50 / 1000,
+        cold_max / 1000,
     });
 }
 
@@ -306,10 +373,68 @@ fn report(stats: anytype) void {
     });
 }
 
+fn expectRejectedPut(allocator: Allocator, store: Store, condition: mf.R2.Condition, expected: anyerror) !void {
+    const etag = store.putConditional(allocator, "head", "rejected", condition) catch |err| {
+        if (err == expected) return;
+        return err;
+    };
+    allocator.free(etag);
+    return error.ConditionalWriteAccepted;
+}
+
+fn probeS3(allocator: Allocator, store: Store) !void {
+    const io = store.io;
+    var start = Io.Timestamp.now(io, .awake);
+    const first = try store.putConditional(allocator, "head", "first", .if_absent);
+    defer allocator.free(first);
+    const put_us = elapsed(io, start) / 1000;
+    if (first.len == 0) return error.MissingETag;
+
+    start = .now(io, .awake);
+    try expectRejectedPut(allocator, store, .if_absent, error.ObjectAlreadyExists);
+    const conflict_us = elapsed(io, start) / 1000;
+
+    start = .now(io, .awake);
+    const current = try store.getWithEtag(allocator, "head");
+    defer current.deinit(allocator);
+    const get_us = elapsed(io, start) / 1000;
+    if (!std.mem.eql(u8, current.data, "first") or !std.mem.eql(u8, current.etag, first))
+        return error.ProbeReadMismatch;
+
+    start = .now(io, .awake);
+    try expectRejectedPut(allocator, store, .{ .if_match = "\"stale-etag\"" }, error.PreconditionFailed);
+    const stale_us = elapsed(io, start) / 1000;
+
+    start = .now(io, .awake);
+    const second = try store.putConditional(allocator, "head", "second", .{ .if_match = current.etag });
+    defer allocator.free(second);
+    const cas_us = elapsed(io, start) / 1000;
+    if (second.len == 0 or std.mem.eql(u8, second, first)) return error.ProbeETagUnchanged;
+
+    start = .now(io, .awake);
+    try store.delete("head");
+    const delete_us = elapsed(io, start) / 1000;
+    if (store.getWithEtag(allocator, "head")) |remaining| {
+        remaining.deinit(allocator);
+        try store.delete("head");
+        return error.ProbeObjectStillExists;
+    } else |err| {
+        if (err != error.ObjectNotFound) return err;
+    }
+
+    printMetrics("probe_put_absent_us={d} probe_conflict_us={d} probe_get_us={d} " ++
+        "probe_stale_cas_us={d} probe_cas_us={d} probe_delete_us={d}\n", .{
+        put_us, conflict_us, get_us, stale_us, cas_us, delete_us,
+    });
+}
+
 fn execute(allocator: Allocator, inner: Store, options: Options) !void {
     var drill = DrillStore{ .inner = inner, .allocator = allocator, .delay_ms = options.delay_ms };
-    const result = run(allocator, drill.store(), options);
-    try drill.finish(options.keep);
+    const result = if (options.probe_s3)
+        probeS3(allocator, drill.store())
+    else
+        run(allocator, drill.store(), options);
+    try drill.finish(options.keep and !options.probe_s3);
     try result;
 }
 
@@ -326,9 +451,8 @@ pub fn main(init: std.process.Init) !void {
     };
 
     const mode = if (options.mode == .delete_extra) "delete" else "wal";
-    print("mode={s} ops={d} wipes={d} seed={d} blocks={d} compact_after={d}\n", .{
-        mode,         options.ops,    options.wipes,
-        options.seed, options.blocks, options.compact_after,
+    if (!options.probe_s3) print("mode={s} ops={d} wipes={d} seed={d} blocks={d} compact_after={d} payload_bytes={d}\n", .{
+        mode, options.ops, options.wipes, options.seed, options.blocks, options.compact_after, options.payload_bytes,
     });
 
     const endpoint = options.endpoint orelse {
@@ -341,7 +465,7 @@ pub fn main(init: std.process.Init) !void {
     const namespace = try mf.R2.Namespace.init(options.bucket.?, options.prefix.?);
     const name = try randomName(init.io);
     const prefix = try std.mem.concat(arena, u8, &.{ namespace.prefix, "/", &name });
-    print("S3 prefix {s}/{s}/ keep_objects={}\n", .{ namespace.bucket, prefix, options.keep });
+    print("S3 prefix {s}/{s}/ keep_objects={}\n", .{ namespace.bucket, prefix, options.keep and !options.probe_s3 });
     const env = init.environ_map;
     var backend = try mf.R2.S3Store.init(.{
         .allocator = init.gpa,
@@ -382,4 +506,52 @@ test "a mismatched scratch marker prevents removal" {
     try testing.expectError(error.InvalidScratchMarker, scratch.wipe(io));
     try dir.writeFile(io, .{ .sub_path = Scratch.marker, .data = &scratch.name });
     try scratch.wipe(io);
+}
+
+test "the drill recovers indexed rows with deterministic payloads after each wipe" {
+    const testing = std.testing;
+    const options = try Options.parse(&.{ "--payload-bytes", "4096", "--ops", "9", "--wipes", "3", "--compact-after", "3" });
+    try testing.expectEqual(4096, options.payload_bytes);
+
+    var mock = mf.MockRemoteStore.init(testing.allocator, testing.io);
+    defer mock.deinit();
+    try execute(testing.allocator, mock.store(), options);
+    try testing.expectEqual(0, mock.count());
+}
+
+test "the S3 probe checks signed conditional writes and deletion on loopback" {
+    const testing = std.testing;
+    try testing.expectError(error.MissingEndpoint, Options.parse(&.{"--probe-s3"}));
+
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    var server: mf.R2.TestServer = undefined;
+    var s3 = try server.start(memory.allocator());
+    defer server.listener.deinit(testing.io);
+    defer server.stop();
+    defer s3.deinit();
+
+    const endpoint = try memory.allocator().dupeSentinel(u8, s3.endpoint, 0);
+    const options = try Options.parse(&.{
+        "--probe-s3", "--s3-endpoint", endpoint, "--bucket", "test-bucket", "--prefix", "lab/drill",
+    });
+    try execute(testing.allocator, s3.remoteStore(), options);
+
+    server.stop();
+    if (server.failure) |err| return err;
+    try testing.expectEqual(4, s3.stats.puts);
+    try testing.expectEqual(2, s3.stats.gets);
+    try testing.expectEqual(1, s3.stats.deletes);
+    try testing.expectEqual(0, server.objects.count());
+}
+
+test "the S3 probe cleans up after an ambiguous PUT even with keep-objects" {
+    const testing = std.testing;
+    var mock = mf.MockRemoteStore.init(testing.allocator, testing.io);
+    defer mock.deinit();
+    mock.inject(.drop_put_reply_after_commit, "head");
+
+    const options = Options{ .probe_s3 = true, .keep = true };
+    try testing.expectError(error.OutcomeUnknown, execute(testing.allocator, mock.store(), options));
+    try testing.expectEqual(0, mock.count());
 }
