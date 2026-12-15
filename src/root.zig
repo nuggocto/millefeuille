@@ -1,3 +1,4 @@
+pub const BlockTree = @import("remote/block_tree.zig");
 pub const Remote = @import("remote/volume.zig");
 pub const RemoteStore = @import("remote/remote_store.zig");
 pub const RemoteFormat = @import("remote/format.zig");
@@ -31,6 +32,7 @@ pub const SimStorage = @import("engine/storage_sim.zig");
 pub const Manifest = @import("engine/manifest.zig");
 
 test {
+    _ = BlockTree;
     _ = Remote;
     _ = RemoteStore;
     _ = RemoteFormat;

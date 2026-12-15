@@ -1,11 +1,12 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Crc32c = std.hash.crc.@"CRC-32/ISCSI";
+const BlockTree = @import("block_tree.zig");
 const Block = @import("../engine/types.zig").Block;
 
 pub const Digest = [32]u8;
 pub const zero: Block = @splat(0);
-const version = 1;
+const version = 2;
 
 pub fn digest(data: []const u8) Digest {
     var result: Digest = undefined;
@@ -348,72 +349,69 @@ fn readEpoch(reader: *Cursor, commit: *const Commit, previous: u64) !u64 {
     return epoch;
 }
 
-pub fn applyDelta(data: []const u8, commit: *const Commit, delta: *const DeltaRef, previous_epoch: u64, blocks: []Block) !u64 {
+pub fn applyDelta(data: []const u8, commit: *const Commit, delta: *const DeltaRef, previous_epoch: u64, tree: *BlockTree) !u64 {
     try delta.object.verifyBytes(data);
     var reader = try Cursor.init(data, "MFRD");
     const epoch = try readEpoch(&reader, commit, previous_epoch);
     if (try reader.int(u64) != delta.seq_start or try reader.int(u64) != delta.seq_end) return error.Corrupt;
 
     const count = try reader.int(u64);
-    if (count != delta.seq_end - delta.seq_start + 1 or blocks.len != commit.block_count) return error.Corrupt;
+    if (count != delta.seq_end - delta.seq_start + 1 or tree.block_count != commit.block_count) return error.Corrupt;
     for (0..count) |index| {
         const op = try reader.int(u8);
         const id = try reader.int(u64);
-        if (id >= blocks.len or try reader.int(u64) != delta.seq_start + index) return error.Corrupt;
+        if (id >= tree.block_count or try reader.int(u64) != delta.seq_start + index) return error.Corrupt;
 
-        blocks[id] = switch (op) {
-            @backingInt(Op.write) => (try reader.take(@sizeOf(Block))).*,
-            @backingInt(Op.discard) => zero,
+        switch (op) {
+            @backingInt(Op.write) => try tree.set(id, try reader.take(@sizeOf(Block))),
+            @backingInt(Op.discard) => tree.clear(id),
             else => return error.Corrupt,
-        };
+        }
     }
     try reader.finish();
     return epoch;
 }
 
-pub fn encodeBase(allocator: Allocator, head: *const Head, blocks: []const Block) ![]u8 {
+pub fn encodeBase(allocator: Allocator, head: *const Head, tree: *const BlockTree) ![]u8 {
     var frame = Frame{ .allocator = allocator };
     defer frame.deinit();
 
-    var count: usize = 0;
-    for (blocks) |*block| {
-        if (!std.mem.allEqual(u8, block, 0)) count += 1;
-    }
-    try frame.bytes.ensureTotalCapacityPrecise(allocator, 50 + count * (8 + @sizeOf(Block)));
+    const ids = try tree.sortedLiveIds(allocator);
+    defer allocator.free(ids);
+    try frame.bytes.ensureTotalCapacityPrecise(allocator, 50 + ids.len * (8 + @sizeOf(Block)));
 
     try frame.start("MFRB");
     try frame.int(u64, head.volume_id);
     try frame.int(u64, head.write_epoch);
     try frame.int(u64, head.commit_seq);
-    try frame.int(u64, blocks.len);
-    try frame.int(u64, count);
-    for (blocks, 0..) |*block, id| {
-        if (std.mem.allEqual(u8, block, 0)) continue;
+    try frame.int(u64, tree.block_count);
+    try frame.int(u64, ids.len);
 
+    for (ids) |id| {
         try frame.int(u64, id);
-        try frame.add(block);
+        try frame.add(tree.blocks.getPtr(id).?);
     }
     return frame.finish();
 }
 
-pub fn applyBase(data: []const u8, commit: *const Commit, blocks: []Block) !u64 {
+pub fn applyBase(data: []const u8, commit: *const Commit, tree: *BlockTree) !u64 {
     const base = commit.base_ref orelse return error.Corrupt;
     try base.verifyBytes(data);
     var reader = try Cursor.init(data, "MFRB");
     const epoch = try readEpoch(&reader, commit, 0);
     if (try reader.int(u64) != commit.baseSeq() or try reader.int(u64) != commit.block_count or
-        blocks.len != commit.block_count) return error.Corrupt;
+        tree.block_count != commit.block_count) return error.Corrupt;
 
     const count = try reader.int(u64);
-    if (count > blocks.len) return error.Corrupt;
+    if (count > tree.block_count) return error.Corrupt;
     var next: u64 = 0;
     for (0..count) |_| {
         const id = try reader.int(u64);
-        if (id < next or id >= blocks.len) return error.Corrupt;
+        if (id < next or id >= tree.block_count) return error.Corrupt;
 
         const block = try reader.take(@sizeOf(Block));
         if (std.mem.allEqual(u8, block, 0)) return error.Corrupt;
-        blocks[id] = block.*;
+        try tree.set(id, block);
         next = id + 1;
     }
     try reader.finish();

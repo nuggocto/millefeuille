@@ -308,8 +308,21 @@ The default `max_in_flight_uploads` of 2 lets the immutable payload and
 commit upload together. Use 1 for serial uploads. The batch that would
 reach `compact_after_deltas` (default 8) writes a compacted base. A cold
 start reads one head, up to one commit and one base, and fewer than eight
-deltas at the default setting. The volume caches all blocks in memory
-and hashes the full image for each batch.
+deltas at the default setting.
+
+`liveBlocks()` counts visible nonzero blocks. A discard or an all-zero
+write removes the block. Each group of 64 blocks with at least one live
+block holds 2 KiB of leaf hashes. Hash maps can retain spare capacity.
+The page digest table costs 32 bytes per group, including empty groups,
+or 8 KiB for a 64 MiB volume. A nonzero write hashes one 4 KiB block.
+`logicalDigest()` refreshes dirty pages and hashes the entire digest
+table with the volume geometry. Compaction sorts only live addresses
+and needs a temporary upload buffer for the sparse base.
+
+Remote format version 2 uses the
+[`MFRT` page tree](decisions/0017-sparse-remote-volume-and-merkle-digest.md).
+Opening a version 1 head returns `Corrupt`. Use a fresh prefix for new
+volumes. The local engine still uses its original logical digest.
 
 On a lost publication reply, the writer checks the head and commit.
 `Fenced` means ownership changed. `OutcomeUnknown` means the writer could
@@ -346,22 +359,57 @@ checks only the open database. Use `--blocks` and `--compact-after` to
 vary image size and recovery depth. The mock accepts `--delay-ms` to add
 latency to each store operation during the workload.
 
+By default, `--payload-bytes 0` stores only the integer ID and value.
+Set a positive size to add an index on `value` and a BLOB of that many
+bytes to every row. The drill generates the bytes from the seeded row
+value, so payload size leaves the wipe schedule unchanged. To exercise
+indexed 4 KiB rows on a 64 MiB volume, run
+
+```sh
+./zig-out/bin/millefeuille-wipe-drill --mode wal --ops 200 --wipes 5 \
+  --seed 1 --blocks 16384 --payload-bytes 4096
+```
+
 The writer holds the volume in RAM. Each wipe disables writes during
 SQLite close, abandons that RAM image and checks the contents of
 `wipe-scratch.mf` before removing the marker and its empty private
 `/tmp/millefeuille-wipe-<24 hex digits>` directory. Only the store and
 the expected rows survive in the process. A new writer takes over,
-reopens SQLite, runs `PRAGMA integrity_check` and compares each ID and
-value. Any discrepancy fails the drill.
+reopens SQLite and runs `PRAGMA integrity_check`. It compares each row's
+ID, value and payload bytes. Any discrepancy fails the drill.
 
 Each `cold_us` covers takeover through SQLite open and configuration.
 Verification runs afterward. Commit latency and TPS cover the timed
-autocommit inserts, excluding setup, wipes and verification. The request
-counts include setup, recovery and cleanup. Byte totals count object
-bodies. The mock measures local execution and any requested delay.
+autocommit inserts, excluding payload generation, binding, setup, wipes
+and verification. The summary gives commit p50, p95, p99 and maximum in
+microseconds. `live_blocks` counts nonzero volume blocks at the end of the
+run, including SQLite metadata and journal or WAL blocks. `cold_us_p50`
+and `cold_us_max` summarize the restarts and both read zero with
+`--wipes 0`. The request counts include setup, recovery and cleanup.
+Byte totals count object bodies. The mock measures local execution and
+any requested delay.
 
-On Linux x86_64 with Zig 0.17.1 in safe mode and SQLite 3.55.0, the two
-commands above gave these results with seed 1 and no mock delay. Each
+### WAL on a 64 MiB sparse volume
+
+Both runs used the in-memory mock with no delay, 16,384 blocks, five
+wipes, seed 1 and compaction every eight batches. Each restart passed
+integrity and row checks. The host ran Linux x86_64 on an Intel Core
+Ultra 9 288V with Zig 0.17.1 in safe mode and SQLite 3.55.0.
+
+| Rows | Payload bytes | Lost | Live blocks | Commit batches | Commit p50 / p95 / p99 / max (µs) | TPS | Cold p50 / max (µs) | PUT / GET / DELETE |
+| ---: | ---: | ---: | ---: | ---: | --- | ---: | --- | --- |
+| 40 | 0 | 0 | 82 | 40 | 351 / 729 / 890 / 890 | 2393.80 | 1442 / 2884 | 141 / 36 / 91 |
+| 200 | 4096 | 0 | 1234 | 203 | 409 / 4120 / 5057 / 5824 | 1083.81 | 8164 / 10606 | 633 / 25 / 419 |
+
+The second run also maintained the index on `value`. SQLite can issue
+extra syncs during a WAL checkpoint, so commit batches can exceed the
+row count.
+
+### Earlier measurements with remote format version 1
+
+The following measurements used the original full-image digest on Linux
+x86_64 with Zig 0.17.1 in safe mode and SQLite 3.55.0. The first two runs
+used the default 4 MiB volume, seed 1 and no mock delay. Each
 restart passed integrity and row checks. Timings depend on the host.
 
 | Mode | Rows | Wipes | Lost | Commit batches | Commit p50 / p95 / max (µs) | TPS | Cold start (µs) | PUT / GET / DELETE |
@@ -369,7 +417,7 @@ restart passed integrity and row checks. Timings depend on the host.
 | DELETE + EXTRA | 20 | 4 | 0 | 80 | 4436 / 5148 / 6330 | 216.65 | 1588–1999 | 257 / 20 / 169 |
 | Exclusive WAL + FULL | 30 | 5 | 0 | 30 | 1075 / 2032 / 2216 | 819.29 | 1744–1961 | 111 / 30 / 71 |
 
-### Cold-start scaling, simulated R2 RTT, and container comparison
+#### Cold-start scaling, simulated R2 RTT, and container comparison
 
 Varying `--blocks` on the local mock (exclusive WAL, 40 inserts, 5 wipes,
 seed 1, `compact_after=8`) shows full-image BLAKE3 hashing scaling with
@@ -417,11 +465,26 @@ Documented Cloudflare Containers limits relevant to sizing remote volumes:
 - **R2 access:** containers reach R2 over standard S3-compatible HTTPS APIs
   (with zero egress fees) rather than requiring `/dev/fuse` privileges.
 
+### Probing an S3 endpoint
+
 For a provider measurement, use a dedicated test bucket and credentials
 that allow GET, PUT and DELETE. Set `R2_ACCESS_KEY_ID` and
 `R2_SECRET_ACCESS_KEY`, optionally `R2_SESSION_TOKEN` and `R2_REGION`.
 
+Run `--probe-s3` on its own to check conditional writes before the SQLite
+drill. It requires `--s3-endpoint`, `--bucket` and `--prefix`. In a random
+subprefix it creates one key with `If-None-Match: *`, checks that a
+duplicate fails, then reads back the bytes and ETag. It checks that a
+stale `If-Match` fails and the current ETag allows an update with a new
+ETag. Finally it deletes the key and requires a subsequent GET to return
+object not found. The probe prints six request timings in microseconds.
+It attempts cleanup even on failure or with `--keep-objects`.
+
 ```sh
+./zig-out/bin/millefeuille-wipe-drill --probe-s3 \
+  --s3-endpoint "https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com" \
+  --bucket "$R2_BUCKET" --prefix lab/wipes --timeout-ms 10000
+
 ./zig-out/bin/millefeuille-wipe-drill --mode wal --ops 30 --wipes 5 \
   --s3-endpoint "https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com" \
   --bucket "$R2_BUCKET" --prefix lab/wipes --timeout-ms 10000
@@ -430,8 +493,8 @@ that allow GET, PUT and DELETE. Set `R2_ACCESS_KEY_ID` and
 The drill prints a unique subprefix, records keys before PUT and tries
 to delete outstanding objects even when a request fails. Cleanup errors
 fail the run. Check the printed prefix if cleanup fails or the process
-is interrupted. Use `--keep-objects` to skip final cleanup. Normal remote
-compaction still removes obsolete objects.
+is interrupted. Use `--keep-objects` to skip final cleanup for a SQLite
+run. Normal remote compaction still removes obsolete objects.
 
 ### Using the VFS
 
@@ -908,3 +971,5 @@ page. Further writes to that private page need no copy.
 [0015. Publish remote flushes through one conditional head](decisions/0015-remote-durable-flush-and-head-protocol.md)
 
 [0016. Publish SQLite files and their directory together](decisions/0016-sqlite-vfs-and-wiped-disk-drill.md)
+
+[0017. Store nonzero remote blocks and hash pages incrementally](decisions/0017-sparse-remote-volume-and-merkle-digest.md)
