@@ -315,13 +315,13 @@ partial backups can never be restored.
 
 Depends only on the Phase 2 local engine + R2 client (not Phases 3 or 4).
 
-- [ ] **Entry spike:** Verify Zig's `std.http.Client` + TLS + SigV4 against R2
+- [x] **Entry spike:** Verify Zig's `std.http.Client` + TLS + SigV4 against R2
       (`PutObject` with `If-None-Match: *` and `If-Match`, `GetObject`,
       timeouts, `412`/`409` handling) and run the local single-connection SQLite
       VFS probe (`DELETE` + `synchronous=EXTRA`) before building the full track.
 - [x] Record what a Cloudflare container currently permits (R2 access, memory,
       ephemeral disk size).
-- [ ] Implement `Remote` durability with group commit, variable-size immutable
+- [x] Implement `Remote` durability with group commit, variable-size immutable
       delta segments + periodic compaction, and the `If-Match` authoritative
       head protocol. Test against a local precondition-checking mock store (with
       dropped replies and stale-ETag races), then against R2.
@@ -343,9 +343,9 @@ published.
 
 ### Phase 7 (post-`0.1.0`) — Full qualification and site, `0.2.0`
 
-- [ ] Freeze formats and artifacts; benchmark IOPS, latency, write/space
+- [x] Freeze formats and artifacts; benchmark IOPS, latency, write/space
       amplification, snapshot cost, and recovery time.
-- [ ] Add a one-command local wipe drill (using the local mock store so anyone
+- [x] Add a one-command local wipe drill (using the local mock store so anyone
       can reproduce it without cloud credentials).
 - [ ] Publish the [presentation site](#presentation-site) with the recorded wipe
       drill, numbers, write-up, and GitHub link.
