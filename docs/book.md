@@ -405,6 +405,58 @@ The second run also maintained the index on `value`. SQLite can issue
 extra syncs during a WAL checkpoint, so commit batches can exceed the
 row count.
 
+#### Sparse scaling, larger indexed DBs, and simulated R2 RTT (format v2)
+
+Varying `--blocks` on the local mock (exclusive WAL, 40 inserts, 5 wipes,
+seed 1, `compact_after=8`) shows that sparse `BlockTree` + incremental
+Merkle hashing removes the dense volume-size penalty (at 64 MiB, commit
+p50 dropped from 15.1 ms in format v1 to 0.21 ms in format v2):
+
+| Volume size | Blocks | Lost | Live blocks | Commit p50 / p95 / p99 (µs) | TPS | Cold p50 / max (µs) | Cold GETs |
+| --- | ---: | ---: | ---: | --- | ---: | --- | --- |
+| 1 MiB | 256 | 0 | 81 | 102 / 367 / 469 | 6902.52 | 487 / 876 | 4–10 |
+| 4 MiB | 1024 | 0 | 82 | 129 / 385 / 660 | 5696.58 | 799 / 1262 | 4–10 |
+| 16 MiB | 4096 | 0 | 82 | 153 / 375 / 652 | 5206.45 | 762 / 1149 | 4–10 |
+| 64 MiB | 16384 | 0 | 82 | 210 / 413 / 567 | 4118.31 | 968 / 1363 | 4–10 |
+
+Larger indexed workloads on 64 MiB and 128 MiB sparse volumes (`PRAGMA
+integrity_check = ok` and exact payload verification on every restart).
+With `compact_after=32`, compaction fires on ~3% of batches, keeping both
+p50 and p95 below 0.65 ms while isolating base-encoding cost to p99:
+
+| Volume | Rows | Payload | Compact after | Wipes | Live blocks (~MiB) | Lost | Commit p50 / p95 / p99 / max (µs) | TPS | Cold p50 / max (µs) | PUT / GET / DELETE |
+| --- | ---: | ---: | ---: | ---: | --- | ---: | --- | ---: | --- | --- |
+| 64 MiB | 250 | 4096 | 16 | 5 | 1242 (~5.0 MiB) | 0 | 291 / 2927 / 6218 / 6732 | 1674.83 | 8707 / 10793 | 789 / 60 / 523 |
+| 64 MiB | 1000 | 4096 | 16 | 5 | 2109 (~8.4 MiB) | 0 | 170 / 5708 / 8200 / 11231 | 1541.45 | 13708 / 15947 | 3069 / 62 / 2043 |
+| 64 MiB | 1000 | 8192 | 16 | 5 | 3094 (~12.4 MiB) | 0 | 222 / 9978 / 12852 / 20485 | 1057.03 | 17752 / 18635 | 3078 / 42 / 2049 |
+| 64 MiB | 5000 | 0 | 32 | 10 | 1032 (~4.1 MiB) | 0 | 90 / 233 / 5525 / 10829 | 3550.28 | 8908 / 11632 | 15116 / 154 / 10071 |
+| 64 MiB | 2500 | 8192 | 32 | 8 | 6192 (~24.8 MiB) | 0 | 185 / 513 / 20975 / 28997 | 1279.56 | 29717 / 36662 | 7662 / 123 / 5103 |
+| 128 MiB | 2000 | 8192 | 32 | 8 | 5164 (~20.7 MiB) | 0 | 186 / 635 / 18155 / 26458 | 1381.47 | 19686 / 32162 | 6135 / 183 / 4085 |
+
+Adding `--delay-ms 25` on a 64 MiB sparse volume (`compact_after=8`) shows
+that network RTT dominates over local hashing:
+
+| Mode (64 MiB, 25 ms mock RTT) | Rows | Payload | Wipes | Lost | Batches | Commit p50 / p95 / p99 (ms) | TPS | Cold p50 / max (ms) | PUT / GET / DELETE |
+| --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | --- | --- |
+| DELETE + EXTRA | 10 | 0 | 2 | 0 | 40 | 307.5 / 508.6 / 508.6 | 2.47 | 101.7 / 204.1 | 135 / 10 / 89 |
+| Exclusive WAL + FULL | 20 | 0 | 3 | 0 | 20 | 77.1 / 278.7 / 279.0 | 9.42 | 231.3 / 256.3 | 79 / 21 / 51 |
+| Exclusive WAL + FULL | 20 | 4096 | 3 | 0 | 20 | 77.3 / 278.9 / 280.5 | 9.39 | 258.3 / 285.6 | 82 / 24 / 53 |
+
+#### Estimated R2 request cost per 100,000 commits
+
+Each published remote batch issues 3 Class A PUTs (payload delta or base,
+commit record, conditional `head` CAS) and deletes obsolete objects for free.
+At Cloudflare R2 list pricing beyond the monthly free tier (1M Class A PUTs
+at $4.50/M, 10M Class B GETs at $0.36/M, DELETEs and egress $0):
+
+- **Exclusive WAL + FULL (1 batch/commit):** 300,000 PUTs per 100k single-writer
+  commits ($0 within free tier, $1.35 at list price). Group-committing `N`
+  concurrent callers divides PUTs by `N`.
+- **DELETE + EXTRA (4 batches/commit):** 1,200,000 PUTs per 100k single-writer
+  commits ($5.40 at list price).
+- **Cold starts (`4–17` GETs each):** 10,000 restarts use 40k–170k GETs
+  ($0 within free tier, $0.01–$0.06 at list price).
+
 ### Earlier measurements with remote format version 1
 
 The following measurements used the original full-image digest on Linux
