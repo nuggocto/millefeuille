@@ -430,6 +430,49 @@ keys before issuing PUTs so it can also delete objects after lost replies.
 It attempts every remaining deletion on success or error and reports
 failed cleanup on stderr with the affected prefix.
 
+### Recorded qualification measurements
+
+All runs below used Zig `0.17.1` (`-Doptimize=safe`) on Linux `x86_64` with an
+Intel Core Ultra 9 288V. The local suite ran on both `/home` (`btrfs` on
+`/dev/nvme0n1p2`, real disk `fdatasync`) and `/tmp` (`tmpfs`, memory-backed):
+
+| Local storage metric (`--ops 2000`, 64 MiB volume) | NVMe `btrfs` (`/home`) | `tmpfs` (`/tmp`) |
+| --- | ---: | ---: |
+| Sequential write + final flush | 44,690 IOPS (174.6 MiB/s, flush 6.01 ms) | 124,506 IOPS (486.4 MiB/s, flush 0.09 ms) |
+| Sequential read (p50 / p99) | 380,476 IOPS (2.55 / 3.36 µs) | 551,424 IOPS (1.78 / 2.23 µs) |
+| Random read (p50 / p99) | 388,843 IOPS (2.54 / 3.28 µs) | 632,506 IOPS (1.53 / 2.14 µs) |
+| Random FUA write (256 ops, p50 / p99) | 186.6 IOPS (5.02 / 14.42 ms) | 10,803 IOPS (0.09 / 0.11 ms) |
+| Write amplification (before GC) | 1.08× (8.84 MB / 8.19 MB) | 1.08× (8.84 MB / 8.19 MB) |
+| Space amplification (before → after compaction + GC) | 7.91× → 1.03× (29.30 ms) | 7.91× → 1.03× (3.36 ms) |
+| Snapshot create / first CoW write p50 | 8.41 ms / 24.7 µs | 0.04 ms / 17.2 µs |
+| Snapshot read / delete + GC reclaim | 413,776 IOPS / 12.12 ms (66.8 KB) | 779,576 IOPS / 0.31 ms (66.8 KB) |
+| Recovery (clean checkpoint / 2,000-op dirty tail) | 8.37 ms / 15.68 ms | 3.39 ms / 14.07 ms |
+
+The NVMe numbers isolate real barrier cost: random FUA writes reflect
+`fdatasync` latency on `btrfs` (`5.02 ms` p50), while buffered reads hit the
+OS page cache and run at ~2.5 µs p50. Both recovery paths passed pre-close
+logical BLAKE3 digest verification.
+
+Concurrent multi-writer group-commit scaling (`millefeuille-bench --suite remote`)
+shows how batching amortizes object-store latency and Class A PUT counts on
+both the 25 ms mock store (64 flushes) and live Cloudflare R2 (`weur` bucket,
+European residential uplink, 32 flushes). Every level verified all written
+blocks after a fresh-owner crash takeover:
+
+| Store | Workers | Flushes | Wall time (s) | Flushes/s | Flush p50 / p99 (ms) | Batches | Batch ratio | PUTs / flush | Uploaded (KiB) |
+| --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| Mock (25 ms RTT) | 1 | 64 | 5.65 | 11.34 | 75.9 / 881.2 | 64 | 1.00× | 3.02 | 545.8 |
+| Mock (25 ms RTT) | 4 | 64 | 2.26 | 28.30 | 151.3 / 153.4 | 30 | 2.13× | 1.41 | 312.2 |
+| Mock (25 ms RTT) | 8 | 64 | 1.19 | 53.59 | 151.9 / 153.8 | 16 | 4.00× | 0.75 | 275.3 |
+| Mock (25 ms RTT) | 16 | 64 | 0.59 | 109.00 | 152.2 / 154.1 | 8 | 8.00× | 0.38 | 263.0 |
+| Live R2 (`weur`) | 1 | 32 | 15.69 | 2.04 | 465.4 / 877.4 | 32 | 1.00× | 3.00 | 190.2 |
+| Live R2 (`weur`) | 4 | 32 | 6.49 | 4.93 | 748.9 / 883.7 | 16 | 2.00× | 1.50 | 146.8 |
+| Live R2 (`weur`) | 8 | 32 | 2.83 | 11.30 | 682.2 / 761.2 | 8 | 4.00× | 0.75 | 134.5 |
+
+On live Cloudflare R2, moving from 1 to 8 concurrent writers increased durable
+throughput 5.54× (`2.04` → `11.30` flushes/s) and cut Class A PUTs 4× (`3.00`
+→ `0.75` PUTs/flush, or $1.35 → $0.34 per 100,000 flushes at R2 list pricing).
+
 ## SQLite and the wiped-disk drill
 
 Run the drill with synthetic data on the in-memory conditional store.
@@ -487,6 +530,53 @@ with an unbounded image. `compactions` counts published bases.
 `--wipes 0`. The request counts include setup, recovery and cleanup.
 Byte totals count object bodies. The mock measures local execution and
 any requested delay.
+
+### Live Cloudflare R2 verification and wiped-disk drills
+
+The S3 client (`std.http.Client` + TLS + SigV4) and SQLite wiped-disk drills
+were run against an ephemeral Cloudflare R2 bucket (`weur` location hint,
+European residential uplink, Zig `0.17.1` safe mode, SQLite `3.55.0`). All
+objects and the bucket were deleted afterward.
+
+First, `millefeuille-wipe-drill --probe-s3` verified every conditional-write
+precondition required by the head protocol (`4` PUTs, `2` GETs, `1` DELETE):
+
+| Probe step | Expected result | Measured latency (ms) |
+| --- | --- | ---: |
+| `PutObject` with `If-None-Match: *` (create) | `200 OK` + ETag | 550.6 |
+| `PutObject` with `If-None-Match: *` (duplicate) | `412 Precondition Failed` | 104.3 |
+| `GetObject` + ETag verification | `200 OK`, body & ETag match | 350.8 |
+| `PutObject` with stale `If-Match` | `412 Precondition Failed` | 97.2 |
+| `PutObject` with current `If-Match` (CAS advance) | `200 OK`, new ETag | 310.2 |
+| `DeleteObject` + post-delete `404` check | `204` / `404` | 98.0 |
+
+Rejected preconditions (`412`) returned in ~97–104 ms while durable conditional
+writes (`If-Match` CAS) took ~310 ms, reflecting R2's durable write path from a
+residential link; the initial `If-None-Match: *` create also includes DNS/TLS
+setup.
+
+Next, three wiped-disk SQLite drills ran against the same live R2 bucket on a
+64 MiB sparse volume (`blocks=16384`, `compact_after=16`, `seed=1`, background
+compaction enabled). Every wipe deleted the local directory, took over from a
+fresh owner, passed `PRAGMA integrity_check`, and matched every acknowledged
+row and payload byte with zero data loss:
+
+| Live R2 workload (`weur`, 64 MiB) | Rows | Wipes | Lost | Batches | Commit p50 / p95 / p99 / max (ms) | TPS | Cold p50 / max (s) | Cold GETs | PUT / GET / DELETE |
+| --- | ---: | ---: | ---: | ---: | --- | ---: | --- | ---: | --- |
+| `DELETE + EXTRA` (0 B payload) | 10 | 2 | 0 | 40 | 1904.9 / 3678.7 / 3678.7 / 3678.7 | 0.47 | 1.87 / 2.40 | 14–18 | 137 / 66 / 91 |
+| `WAL + EXCLUSIVE + FULL` (0 B payload) | 30 | 4 | 0 | 30 | 469.9 / 574.2 / 2070.8 / 2070.8 | 1.91 | 1.55 / 1.99 | 11–22 | 111 / 89 / 72 |
+| `WAL + EXCLUSIVE + FULL` (4 KiB + idx, 4 MiB cache) | 30 | 4 | 0 | 30 | 475.6 / 705.9 / 2128.4 / 2128.4 | 1.84 | 2.22 / 2.59 | 12–23 | 114 / 96 / 74 |
+
+Switching from `DELETE + EXTRA` (4 remote flushes per commit) to exclusive
+`WAL + FULL` (1 remote flush per commit) cut live R2 commit p50 by 4.05×
+(`1904.9 ms` → `469.9 ms`). Adding indexed 4 KiB BLOB payloads with a 4 MiB
+cache cap kept commit p50 nearly flat (`475.6 ms`, `1,334` cache hits, `0`
+misses). Single-writer latency on live R2 is still bounded by network RTT plus
+R2's durable write latency (~470 ms/commit from a residential link; inside
+Cloudflare's network, regional RTT is lower), and the `~2.1 s` p99 spikes occur
+when a commit lands alongside background compaction cleanup. Workloads with
+concurrent writers amortize both latency and PUT cost via group commit (see the
+live R2 scaling table under Qualification benchmarks above).
 
 ### Background compaction on a 64 MiB volume
 
