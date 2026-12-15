@@ -304,11 +304,27 @@ before that call. Concurrent callers share uploads. The default 16 MiB
 and work already in flight. On `UnackedLimitExceeded`, flush before
 submitting more changes.
 
-The default `max_in_flight_uploads` of 2 lets the immutable payload and
-commit upload together. Use 1 for serial uploads. The batch that would
-reach `compact_after_deltas` (default 8) writes a compacted base. A cold
-start reads one head, up to one commit and one base, and fewer than eight
-deltas at the default setting.
+The default `max_in_flight_uploads` of 2 lets the foreground payload
+and commit upload together. Use 1 to serialize those two PUTs.
+By default, a separate worker starts after `compact_after_deltas`
+published deltas (8). It replays the committed objects, checks the
+digest and uploads a base. The next flush adopts the base and keeps
+any newer deltas. Use a thread-safe allocator and store with this mode.
+
+At twice the threshold, the next flush waits for compaction. With the
+defaults, cold recovery reads one head, up to one commit and one base,
+and at most 16 deltas. A failed rebuild can make a flush at the limit
+return an error while the writes remain pending. Set
+`async_compaction = false` for inline compaction. This writes a base in
+the batch that would reach the threshold and avoids the worker's GETs.
+
+Leave `cache_bytes` unset to keep every nonzero block in memory. Set it
+to at least 4096 to limit each tree to `cache_bytes / 4096` resident
+blocks, rounded down. `residentBlocks()` counts the foreground slots in
+use. The least recently used block spills to a private, immediately
+unlinked file under `/tmp`. A read verifies the spilled block against
+its leaf hash. Plan space for the spill file even after discards.
+On tmpfs, spilled pages still use memory.
 
 `liveBlocks()` counts visible nonzero blocks. A discard or an all-zero
 write removes the block. Each group of 64 blocks with at least one live
@@ -316,8 +332,10 @@ block holds 2 KiB of leaf hashes. Hash maps can retain spare capacity.
 The page digest table costs 32 bytes per group, including empty groups,
 or 8 KiB for a 64 MiB volume. A nonzero write hashes one 4 KiB block.
 `logicalDigest()` refreshes dirty pages and hashes the entire digest
-table with the volume geometry. Compaction sorts only live addresses
-and needs a temporary upload buffer for the sparse base.
+table with the volume geometry. The cache budget excludes metadata,
+pending operations and transfer buffers. During compaction the worker
+has its own cache, sorted live addresses and a full sparse base buffer.
+See [block residency and publication](decisions/0018-bounded-lru-cache-and-async-compaction.md).
 
 Remote format version 2 uses the
 [`MFRT` page tree](decisions/0017-sparse-remote-volume-and-merkle-digest.md).
@@ -331,9 +349,10 @@ read or verification error. Stop using a failed writer that reports
 `RecoveryRequired`. Never replay its pending changes on a fresh ETag.
 
 Join all callers before `close()` or `abandon()`. Both consume the handle,
-even when close returns an error. Close flushes an active writer and
-releases ownership. A fenced or uncertain close leaves the remote head
-alone. Abandon always skips remote I/O and discards local state.
+even when close returns an error. Both stop and join the worker. Close
+flushes pending writes, publishes any ready base and releases ownership.
+A fenced or uncertain close leaves the remote head alone. Abandon
+discards local state without starting remote cleanup.
 
 See [the remote head protocol](decisions/0015-remote-durable-flush-and-head-protocol.md)
 for record layouts, publication order and failure handling.
@@ -370,8 +389,11 @@ indexed 4 KiB rows on a 64 MiB volume, run
   --seed 1 --blocks 16384 --payload-bytes 4096
 ```
 
-The writer holds the volume in RAM. Each wipe disables writes during
-SQLite close, abandons that RAM image and checks the contents of
+Use `--cache-bytes 4194304` for a 4 MiB block cache per tree. Add
+`--sync-compaction` to measure inline compaction with the same schedule.
+
+Each wipe disables writes during SQLite close, abandons the local
+image and any spill file, then checks the contents of
 `wipe-scratch.mf` before removing the marker and its empty private
 `/tmp/millefeuille-wipe-<24 hex digits>` directory. Only the store and
 the expected rows survive in the process. A new writer takes over,
@@ -383,13 +405,53 @@ Verification runs afterward. Commit latency and TPS cover the timed
 autocommit inserts, excluding payload generation, binding, setup, wipes
 and verification. The summary gives commit p50, p95, p99 and maximum in
 microseconds. `live_blocks` counts nonzero volume blocks at the end of the
-run, including SQLite metadata and journal or WAL blocks. `cold_us_p50`
-and `cold_us_max` summarize the restarts and both read zero with
+run, including SQLite metadata and journal or WAL blocks.
+`resident_blocks` counts those still in the foreground cache.
+`cache_hits`, `cache_misses` and `cache_evictions` sum foreground cache
+activity across restarts, including recovery. These counters stay zero
+with an unbounded image. `compactions` counts published bases.
+`cold_us_p50` and `cold_us_max` summarize the restarts and both read zero with
 `--wipes 0`. The request counts include setup, recovery and cleanup.
 Byte totals count object bodies. The mock measures local execution and
 any requested delay.
 
-### WAL on a 64 MiB sparse volume
+### Background compaction on a 64 MiB volume
+
+This comparison used Zig 0.17.1 in safe mode on Linux x86_64 with an
+Intel Core Ultra 9 288V. Each run committed 2,500 indexed rows in
+exclusive WAL mode. All eight restarts passed integrity and byte checks.
+No acknowledged rows were lost. The final image held 6,199 live blocks.
+
+```sh
+./zig-out/bin/millefeuille-wipe-drill --mock --mode wal --ops 2500 --wipes 8 \
+  --seed 1 --blocks 16384 --payload-bytes 8192 --compact-after 32
+```
+
+The delay column gives the mock delay per operation in milliseconds.
+Only the 4 MiB run set a cache limit.
+
+| Mode | Threshold | Delay | Commit p50 / p95 / p99 / max (µs) | TPS | Cold p50 / max (µs) | Bases published | PUT / GET / DELETE |
+| --- | ---: | ---: | --- | ---: | --- | ---: | --- |
+| Inline | 32 | 0 | 175 / 617 / 20870 / 28095 | 1336.67 | 21993 / 28696 | 79 | 7662 / 120 / 5103 |
+| Async | 32 | 0 | 210 / 2336 / 32846 / 53711 | 901.23 | 24095 / 52134 | 74 | 7736 / 2980 / 5177 |
+| Async (4 MiB) | 32 | 0 | 224 / 2320 / 38069 / 62832 | 796.34 | 24536 / 33731 | 74 | 7736 / 2980 / 5177 |
+| Inline | 96 | 0 | 194 / 413 / 8804 / 29569 | 2275.17 | 25817 / 31648 | 26 | 7662 / 440 / 5103 |
+| Async | 96 | 0 | 238 / 386 / 4503 / 57374 | 1952.56 | 33515 / 38387 | 22 | 7684 / 3683 / 5125 |
+| Inline | 32 | 1 | 3927 / 4641 / 78023 / 90261 | 160.27 | 47293 / 67561 | 79 | 7662 / 120 / 5103 |
+| Async | 32 | 1 | 3837 / 10280 / 43135 / 212889 | 179.47 | 82415 / 125952 | 75 | 7739 / 3102 / 5180 |
+
+At 32 deltas without delay, the writer can reach the 64-delta limit
+before the worker finishes replay. Background compaction raised p99
+in that run. With a 1 ms delay or a threshold of 96, p99 fell. Each
+rebuild still costs extra GETs, and deleting superseded objects after
+publication still takes time in the foreground.
+
+The 4 MiB run ended with 1,024 resident blocks, 65,402 hits,
+51,455 misses and 82,734 evictions. This host used tmpfs for
+`/tmp`. The drill verified the slot limit and recovery with spill. It did
+not measure physical disk performance or total process memory.
+
+### Earlier inline compaction measurements on a 64 MiB sparse volume
 
 Both runs used the in-memory mock with no delay, 16,384 blocks, five
 wipes, seed 1 and compaction every eight batches. Each restart passed
@@ -444,8 +506,11 @@ that network RTT dominates over local hashing:
 
 #### Estimated R2 request cost per 100,000 commits
 
-Each published remote batch issues 3 Class A PUTs (payload delta or base,
-commit record, conditional `head` CAS) and deletes obsolete objects for free.
+These estimates cover inline compaction. Each published batch issues
+3 Class A PUTs (payload, commit record and conditional `head` update).
+Background compaction adds a PUT per uploaded base and GETs for the
+previous base and each input delta. Publishing a ready base during
+close without pending writes adds two PUTs for the commit and head.
 At Cloudflare R2 list pricing beyond the monthly free tier (1M Class A PUTs
 at $4.50/M, 10M Class B GETs at $0.36/M, DELETEs and egress $0):
 
@@ -1025,3 +1090,5 @@ page. Further writes to that private page need no copy.
 [0016. Publish SQLite files and their directory together](decisions/0016-sqlite-vfs-and-wiped-disk-drill.md)
 
 [0017. Store nonzero remote blocks and hash pages incrementally](decisions/0017-sparse-remote-volume-and-merkle-digest.md)
+
+[0018. Bound resident blocks and build remote bases in the background](decisions/0018-bounded-lru-cache-and-async-compaction.md)

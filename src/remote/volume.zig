@@ -14,6 +14,15 @@ pub const Config = struct {
     max_unacked_bytes: usize = 16 * 1024 * 1024,
     compact_after_deltas: usize = 8,
     max_in_flight_uploads: usize = 2,
+    cache_bytes: ?usize = null,
+    async_compaction: bool = true,
+
+    fn treeConfig(self: Config, io: std.Io) BlockTree.Config {
+        return .{
+            .io = io,
+            .cache_blocks = if (self.cache_bytes) |bytes| bytes / @sizeOf(Block) else null,
+        };
+    }
 };
 
 pub const Stats = struct {
@@ -22,9 +31,19 @@ pub const Stats = struct {
     compactions: u64 = 0,
     cold_start_gets: u64 = 0,
     reconciliations: u64 = 0,
+    cache_hits: u64 = 0,
+    cache_misses: u64 = 0,
+    cache_evictions: u64 = 0,
 };
 
 pub const Status = enum { active, recovery_required, fenced };
+
+const ReadyBase = struct {
+    base_seq: u64,
+    base_ref: Format.Ref,
+    superseded_deltas: usize,
+    superseded_base: ?Format.Ref,
+};
 
 allocator: Allocator,
 store: RemoteStore,
@@ -40,6 +59,12 @@ durable_seq: u64 = 0,
 mutex: std.Io.Mutex = .init,
 changed: std.Io.Condition = .init,
 uploading: bool = false,
+worker: ?std.Io.Future(void) = null,
+compacting: bool = false,
+compaction_error: ?anyerror = null,
+ready_base: ?ReadyBase = null,
+stopping: bool = false,
+abandoning: bool = false,
 status: Status = .active,
 stats: Stats = .{},
 
@@ -54,7 +79,7 @@ fn init(allocator: Allocator, store: RemoteStore, config: Config) !*Remote {
         .allocator = allocator,
         .store = store,
         .config = config,
-        .tree = try .init(allocator, config.block_count),
+        .tree = try .init(allocator, config.block_count, config.treeConfig(store.io)),
         .head = undefined,
     };
     return self;
@@ -130,33 +155,137 @@ fn loadCommit(self: *Remote, head: *const Format.Head) !Format.Commit {
 }
 
 fn restore(self: *Remote, head: *const Format.Head) !void {
-    if (head.commit_seq != 0) {
-        self.commit = try self.loadCommit(head);
-        self.stats.cold_start_gets += 1;
-        const commit = &self.commit.?;
-        var epoch: u64 = 0;
-
-        if (commit.base_ref) |base| {
-            const object = try self.required(base.key.slice());
-            defer object.deinit(self.allocator);
-
-            epoch = try Format.applyBase(object.data, commit, &self.tree);
-            self.stats.cold_start_gets += 1;
-        }
-
-        for (commit.deltas) |*delta| {
-            const object = try self.required(delta.object.key.slice());
-            defer object.deinit(self.allocator);
-
-            epoch = try Format.applyDelta(object.data, commit, delta, epoch, &self.tree);
-            self.stats.cold_start_gets += 1;
-        }
-        if (epoch != commit.write_epoch) return error.Corrupt;
+    if (head.commit_seq == 0) {
+        if (!std.mem.eql(u8, &self.tree.logicalDigest(), &head.logical_digest)) return error.Corrupt;
+        return;
     }
-    if (!std.mem.eql(u8, &self.tree.logicalDigest(), &head.logical_digest)) return error.Corrupt;
+
+    self.commit = try self.loadCommit(head);
+    const commit = &self.commit.?;
+    try self.replay(commit, &self.tree, false);
+    self.stats.cold_start_gets += 1 + @as(u64, @intFromBool(commit.base_ref != null)) + commit.deltas.len;
+    self.updateCacheStats();
+}
+
+fn replay(self: *Remote, commit: *const Format.Commit, tree: *BlockTree, background: bool) !void {
+    var epoch: u64 = 0;
+    if (commit.base_ref) |base| {
+        const object = try self.required(base.key.slice());
+        defer object.deinit(self.allocator);
+        epoch = try Format.applyBase(object.data, commit, tree);
+    }
+
+    for (commit.deltas) |*delta| {
+        if (background) try self.checkCompaction();
+        const object = try self.required(delta.object.key.slice());
+        defer object.deinit(self.allocator);
+        epoch = try Format.applyDelta(object.data, commit, delta, epoch, tree);
+    }
+
+    if (epoch != commit.write_epoch or !std.mem.eql(u8, &tree.logicalDigest(), &commit.logical_digest))
+        return error.Corrupt;
+}
+
+fn startCompaction(self: *Remote) !void {
+    if (!self.config.async_compaction or self.stopping or self.status != .active or
+        self.compacting or self.ready_base != null) return;
+
+    var snapshot = self.commit orelse return;
+    if (snapshot.deltas.len < self.config.compact_after_deltas) return;
+
+    self.joinWorker();
+    snapshot.deltas = try self.allocator.dupe(Format.DeltaRef, snapshot.deltas);
+    errdefer snapshot.deinit(self.allocator);
+
+    self.worker = try self.store.io.concurrent(compact, .{ self, snapshot, self.head });
+    self.compacting = true;
+    self.compaction_error = null;
+}
+
+fn checkCompaction(self: *Remote) !void {
+    self.mutex.lockUncancelable(self.store.io);
+    defer self.mutex.unlock(self.store.io);
+
+    if (self.stopping or self.status != .active) return error.Canceled;
+}
+
+fn buildBase(self: *Remote, snapshot: *const Format.Commit, head: *const Format.Head) !ReadyBase {
+    try self.checkCompaction();
+    var tree = try BlockTree.init(self.allocator, snapshot.block_count, self.config.treeConfig(self.store.io));
+    defer tree.deinit();
+    try self.replay(snapshot, &tree, true);
+
+    try self.checkCompaction();
+    const bytes = try Format.encodeBase(self.allocator, head, &tree);
+    defer self.allocator.free(bytes);
+
+    const hash = Format.digest(bytes);
+    const key = Format.Key.base(snapshot.commit_seq, hash);
+    const ref = Format.Ref{ .key = key, .digest = hash, .byte_len = bytes.len };
+    try self.checkCompaction();
+    self.immutable(key.slice(), bytes) catch |err| switch (err) {
+        error.ObjectAlreadyExists, error.OutcomeUnknown, error.RequestTimeout => {
+            try self.checkCompaction();
+            const existing = try self.required(key.slice());
+            defer existing.deinit(self.allocator);
+            try ref.verifyBytes(existing.data);
+        },
+        else => return err,
+    };
+
+    return .{
+        .base_seq = snapshot.commit_seq,
+        .base_ref = ref,
+        .superseded_deltas = snapshot.deltas.len,
+        .superseded_base = snapshot.base_ref,
+    };
+}
+
+fn compact(self: *Remote, snapshot: Format.Commit, head: Format.Head) void {
+    const io = self.store.io;
+    const result = self.buildBase(&snapshot, &head);
+    snapshot.deinit(self.allocator);
+
+    self.mutex.lockUncancelable(io);
+    defer self.mutex.unlock(io);
+
+    if (result) |base| {
+        if (!self.stopping and self.status == .active) {
+            self.ready_base = base;
+        } else if (!self.abandoning) {
+            self.mutex.unlock(io);
+            self.store.delete(base.base_ref.key.slice()) catch {};
+            self.mutex.lockUncancelable(io);
+        }
+    } else |err| {
+        self.compaction_error = err;
+    }
+    self.compacting = false;
+    self.changed.broadcast(io);
+}
+
+fn joinWorker(self: *Remote) void {
+    if (self.worker) |*worker| worker.await(self.store.io);
+    self.worker = null;
+}
+
+fn stopWorker(self: *Remote, abandoning: bool) void {
+    const io = self.store.io;
+    self.mutex.lockUncancelable(io);
+    self.stopping = true;
+    self.abandoning = abandoning;
+    self.changed.broadcast(io);
+    self.mutex.unlock(io);
+
+    self.joinWorker();
 }
 
 pub fn abandon(self: *Remote) void {
+    self.stopWorker(true);
+    self.destroy();
+}
+
+fn destroy(self: *Remote) void {
     self.allocator.free(self.head_etag);
     self.tree.deinit();
     self.pending.deinit(self.allocator);
@@ -165,15 +294,22 @@ pub fn abandon(self: *Remote) void {
 }
 
 pub fn close(self: *Remote) !void {
-    defer self.abandon();
-    if (self.status != .active) return;
+    defer self.destroy();
+    defer if (self.ready_base) |base| self.store.delete(base.base_ref.key.slice()) catch {};
 
-    if (self.accepted_seq != self.durable_seq) _ = try self.flush();
+    {
+        defer self.stopWorker(false);
+        if (self.status != .active) return;
+        if (self.accepted_seq != self.durable_seq) _ = try self.flush();
+    }
+
+    if (self.ready_base != null) _ = try self.flushBatch(true);
+
     var vacant = self.head;
     vacant.state = .vacant;
     vacant.owner_id = 0;
 
-    const etag = try self.replaceHead(&vacant);
+    const etag = try self.replaceHead(&vacant, null);
     self.allocator.free(etag);
 }
 
@@ -191,12 +327,26 @@ pub fn liveBlocks(self: *Remote) usize {
     return self.tree.liveCount();
 }
 
+pub fn residentBlocks(self: *Remote) usize {
+    self.mutex.lockUncancelable(self.store.io);
+    defer self.mutex.unlock(self.store.io);
+
+    return self.tree.residentCount();
+}
+
+fn updateCacheStats(self: *Remote) void {
+    self.stats.cache_hits = self.tree.cache_hits;
+    self.stats.cache_misses = self.tree.cache_misses;
+    self.stats.cache_evictions = self.tree.cache_evictions;
+}
+
 pub fn read(self: *Remote, block_id: u64, out: *Block) !void {
     self.mutex.lockUncancelable(self.store.io);
     defer self.mutex.unlock(self.store.io);
 
     if (block_id >= self.tree.block_count) return error.OutOfBounds;
-    self.tree.read(block_id, out);
+    defer self.updateCacheStats();
+    try self.tree.read(block_id, out);
 }
 
 pub fn write(self: *Remote, block_id: u64, data: *const Block) !u64 {
@@ -232,28 +382,47 @@ fn accept(self: *Remote, block_id: u64, data: ?*const Block) !u64 {
         self.tree.clear(block_id);
     }
 
+    self.updateCacheStats();
     self.pending.appendAssumeCapacity(.{ .block_id = block_id, .data = if (data) |block| block.* else null });
     self.accepted_seq += 1;
     return self.accepted_seq;
 }
 
 pub fn flush(self: *Remote) !u64 {
+    return self.flushBatch(false);
+}
+
+fn flushBatch(self: *Remote, swap_only: bool) !u64 {
     const io = self.store.io;
     self.mutex.lockUncancelable(io);
     defer self.mutex.unlock(io);
 
     self.stats.flushes += 1;
     const target = self.accepted_seq;
-    while (self.uploading and target > self.durable_seq)
+    while (true) {
+        while (self.uploading and target > self.durable_seq)
+            self.changed.waitUncancelable(io, &self.mutex);
+
+        try self.checkAdmission();
+        if (swap_only) break;
+        if (target <= self.durable_seq) return self.durable_seq;
+        if (!self.config.async_compaction or self.ready_base != null) break;
+
+        const prior = self.commit orelse break;
+        if (prior.deltas.len < self.config.compact_after_deltas *| 2) break;
+        if (self.compaction_error) |err| {
+            self.compaction_error = null;
+            return err;
+        }
+        try self.startCompaction();
         self.changed.waitUncancelable(io, &self.mutex);
+    }
 
-    try self.checkAdmission();
-    if (target <= self.durable_seq) return self.durable_seq;
-
-    var batch = try self.prepare();
-    defer self.allocator.free(batch.payload);
+    var batch = try self.prepare(swap_only);
+    defer if (batch.payload) |payload| self.allocator.free(payload);
     errdefer batch.commit.deinit(self.allocator);
 
+    self.ready_base = null;
     self.pending.clearRetainingCapacity();
     self.uploading = true;
     defer {
@@ -278,59 +447,91 @@ pub fn flush(self: *Remote) !u64 {
     self.durable_seq = self.head.commit_seq;
     self.status = .active;
     self.stats.batches += 1;
-    if (batch.compact) self.stats.compactions += 1;
+    if (batch.replaced != null) self.stats.compactions += 1;
+
+    self.startCompaction() catch |err| {
+        self.compaction_error = err;
+    };
     return self.durable_seq;
 }
 
 const Batch = struct {
     head: Format.Head,
     commit: Format.Commit,
-    payload: []u8,
-    key: Format.Key,
-    compact: bool,
+    payload: ?[]u8 = null,
+    key: Format.Key = .{},
+    replaced: ?ReadyBase = null,
 };
 
-fn prepare(self: *Remote) !Batch {
+fn prepare(self: *Remote, swap_only: bool) !Batch {
     var head = self.head;
     head.commit_seq = self.accepted_seq;
     head.last_op_id = std.math.add(u64, head.last_op_id, 1) catch return error.SequenceExhausted;
     head.logical_digest = self.tree.logicalDigest();
 
-    const prior: []const Format.DeltaRef = if (self.commit) |commit| commit.deltas else &.{};
-    const compact = prior.len + 1 >= self.config.compact_after_deltas;
-    const payload = if (compact)
-        try Format.encodeBase(self.allocator, &head, &self.tree)
-    else
-        try Format.encodeDelta(self.allocator, &head, self.pending.items);
-    errdefer self.allocator.free(payload);
-
-    const hash = Format.digest(payload);
-    const start = self.durable_seq + 1;
-    const key = if (compact)
-        Format.Key.base(head.commit_seq, hash)
-    else
-        Format.Key.delta(start, head.commit_seq, hash);
-
-    const ref = Format.Ref{ .key = key, .digest = hash, .byte_len = payload.len };
-    var commit = Format.Commit{
-        .volume_id = head.volume_id,
-        .write_epoch = head.write_epoch,
-        .commit_seq = head.commit_seq,
-        .op_id = head.last_op_id,
-        .block_count = head.block_count,
-        .logical_digest = head.logical_digest,
+    var batch = Batch{
+        .head = head,
+        .commit = .{
+            .volume_id = head.volume_id,
+            .write_epoch = head.write_epoch,
+            .commit_seq = head.commit_seq,
+            .op_id = head.last_op_id,
+            .block_count = head.block_count,
+            .logical_digest = head.logical_digest,
+        },
+        .replaced = self.ready_base,
     };
 
-    if (compact) {
-        commit.base_ref = ref;
-    } else {
-        const deltas = try self.allocator.alloc(Format.DeltaRef, prior.len + 1);
-        @memcpy(deltas[0..prior.len], prior);
-        deltas[prior.len] = .{ .object = ref, .seq_start = start, .seq_end = head.commit_seq };
-        commit.deltas = deltas;
-        if (self.commit) |old| commit.base_ref = old.base_ref;
+    var prior: []const Format.DeltaRef = &.{};
+    if (self.commit) |old| {
+        batch.commit.base_ref = old.base_ref;
+        prior = old.deltas;
     }
-    return .{ .head = head, .commit = commit, .payload = payload, .key = key, .compact = compact };
+
+    if (!self.config.async_compaction and prior.len + 1 >= self.config.compact_after_deltas) {
+        const bytes = try Format.encodeBase(self.allocator, &head, &self.tree);
+        const hash = Format.digest(bytes);
+        batch.payload = bytes;
+        batch.key = .base(head.commit_seq, hash);
+        const ref = Format.Ref{ .key = batch.key, .digest = hash, .byte_len = bytes.len };
+        batch.replaced = .{
+            .base_seq = head.commit_seq,
+            .base_ref = ref,
+            .superseded_deltas = prior.len,
+            .superseded_base = batch.commit.base_ref,
+        };
+        batch.commit.base_ref = ref;
+        return batch;
+    }
+
+    if (batch.replaced) |base| {
+        std.debug.assert(prior[base.superseded_deltas - 1].seq_end == base.base_seq);
+        batch.commit.base_ref = base.base_ref;
+        prior = prior[base.superseded_deltas..];
+    }
+
+    if (swap_only) {
+        batch.commit.deltas = try self.allocator.dupe(Format.DeltaRef, prior);
+        return batch;
+    }
+
+    const bytes = try Format.encodeDelta(self.allocator, &head, self.pending.items);
+    errdefer self.allocator.free(bytes);
+
+    const start = self.durable_seq + 1;
+    const hash = Format.digest(bytes);
+    batch.payload = bytes;
+    batch.key = .delta(start, head.commit_seq, hash);
+
+    const deltas = try self.allocator.alloc(Format.DeltaRef, prior.len + 1);
+    @memcpy(deltas[0..prior.len], prior);
+    deltas[prior.len] = .{
+        .object = .{ .key = batch.key, .digest = hash, .byte_len = bytes.len },
+        .seq_start = start,
+        .seq_end = head.commit_seq,
+    };
+    batch.commit.deltas = deltas;
+    return batch;
 }
 
 fn immutable(self: *Remote, key: []const u8, data: []const u8) !void {
@@ -338,7 +539,7 @@ fn immutable(self: *Remote, key: []const u8, data: []const u8) !void {
     self.allocator.free(etag);
 }
 
-fn publish(self: *Remote, batch: *Batch) ![]u8 {
+fn uploadBatch(self: *Remote, batch: *Batch) !void {
     const record = try batch.commit.encode(self.allocator);
     defer self.allocator.free(record);
 
@@ -346,34 +547,50 @@ fn publish(self: *Remote, batch: *Batch) ![]u8 {
     batch.head.commit_key = .commit(batch.head.commit_seq, batch.head.commit_digest);
     const key = batch.head.commit_key.slice();
 
-    if (self.config.max_in_flight_uploads == 1) {
-        try self.immutable(batch.key.slice(), batch.payload);
+    if (batch.payload == null or self.config.max_in_flight_uploads == 1) {
+        if (batch.payload) |payload| try self.immutable(batch.key.slice(), payload);
         try self.immutable(key, record);
     } else {
         const io = self.store.io;
-        var upload = io.async(immutable, .{ self, batch.key.slice(), batch.payload });
+        var upload = io.async(immutable, .{ self, batch.key.slice(), batch.payload.? });
         const result = self.immutable(key, record);
         try upload.await(io);
         try result;
     }
+}
 
-    const etag = try self.replaceHead(&batch.head);
+fn publish(self: *Remote, batch: *Batch) ![]u8 {
+    const staged = if (self.config.async_compaction and batch.replaced != null) batch.commit.base_ref else null;
+    self.uploadBatch(batch) catch |err| {
+        if (staged) |base| self.store.delete(base.key.slice()) catch {};
+        return err;
+    };
+
+    const etag = try self.replaceHead(&batch.head, staged);
     if (self.commit) |prior| {
         self.store.delete(self.head.commit_key.slice()) catch {};
-        if (batch.compact) {
-            if (prior.base_ref) |base| self.store.delete(base.key.slice()) catch {};
-            for (prior.deltas) |delta| self.store.delete(delta.object.key.slice()) catch {};
+        if (batch.replaced) |replaced| {
+            if (replaced.superseded_base) |base| self.store.delete(base.key.slice()) catch {};
+            for (prior.deltas[0..replaced.superseded_deltas]) |delta|
+                self.store.delete(delta.object.key.slice()) catch {};
         }
     }
     return etag;
 }
 
-fn replaceHead(self: *Remote, next: *const Format.Head) ![]u8 {
-    const bytes = try next.encode(self.allocator);
+fn replaceHead(self: *Remote, next: *const Format.Head, staged: ?Format.Ref) ![]u8 {
+    const bytes = next.encode(self.allocator) catch |err| {
+        if (staged) |base| self.store.delete(base.key.slice()) catch {};
+        return err;
+    };
     defer self.allocator.free(bytes);
 
     return self.store.putConditional(self.allocator, "head", bytes, .{ .if_match = self.head_etag }) catch |err| switch (err) {
-        error.PreconditionFailed, error.ObjectAlreadyExists, error.OutcomeUnknown, error.RequestTimeout => self.reconcile(bytes),
+        error.PreconditionFailed, error.ObjectAlreadyExists => {
+            errdefer if (staged) |base| self.store.delete(base.key.slice()) catch {};
+            return self.reconcile(bytes);
+        },
+        error.OutcomeUnknown, error.RequestTimeout => self.reconcile(bytes),
         else => err,
     };
 }
