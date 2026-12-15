@@ -2,6 +2,23 @@
 
 All notable changes to Millefeuille are documented here.
 
+## [Unreleased]
+
+### Local node, NBD, replication, backup, and TUI
+
+- Serialized local Unix-socket node (`millefeuille-node`), NBD frontend with pure-Zig interop suite (`millefeuille-nbd-interop`), and interactive demo (`millefeuille-demo`).
+- Lab write-epoch authority, ordered replication with bounded resync, and verified online migration with source fencing.
+- Content-addressed online backup and verified restore targeting local object directories and Cloudflare R2 (`SigV4` HTTPS client and `cf` CLI wrapper).
+- Read-only `libvaxis` terminal UI (`millefeuille-tui`) with auto-detected dark/light palettes, event-driven input, and latency sparklines.
+
+### Remote-durable volume, SQLite VFS, and qualification benchmarks
+
+- Object-store-backed `Remote` volume (`src/remote/`) with `If-None-Match: *` / `If-Match` single-writer head CAS, occupied-head refusal, crash takeover fencing, lost-reply reconciliation, and multi-writer group commit.
+- Sparse Merkle `BlockTree` (format v2), bounded O(1) LRU block cache backed by an unlinked spill file, background compaction, and non-blocking background superseded-object deletion.
+- `libsqlite3` VFS adapter (`src/sqlite/`) supporting exclusive `WAL + synchronous=FULL` and `DELETE + synchronous=EXTRA`.
+- Reproducible qualification tools (`millefeuille-bench`, `millefeuille-wipe-drill`, `mise run bench`, `mise run wipe:drill`) covering local NVMe/`tmpfs`, live Cloudflare R2 conditional probes, split-brain zombie fencing (`--fence-s3`), `5,000`-seed deterministic fault injection (`--fault-seeds`), and ephemeral-container shootouts against Litestream `v0.5.20`.
+- Architectural decision records `0007` through `0018`, consolidated [docs/book.md](docs/book.md), machine-readable [docs/benchmarks.json](docs/benchmarks.json), and project [README.md](README.md).
+
 ## [0.1.0] - 2026-12-14
 
 First standalone local storage engine release on Linux `x86_64` with Zig `0.17.1`.
