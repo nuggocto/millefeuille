@@ -11,6 +11,10 @@ pub fn connect(path: []const u8) !Client {
     return .{ .fd = try Socket.connect(path) };
 }
 
+pub fn connectBounded(path: []const u8, timeout_ns: u64) !Client {
+    return .{ .fd = try Socket.connectNonblocking(path), .timeout_ns = timeout_ns };
+}
+
 pub fn close(self: *Client) void {
     if (self.fd) |fd| Socket.close(fd);
     self.fd = null;

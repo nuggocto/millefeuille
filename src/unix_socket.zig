@@ -12,8 +12,8 @@ fn address(path: []const u8) !linux.sockaddr.un {
     return addr;
 }
 
-fn socket() !File {
-    const rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+fn socket(flags: u32) !File {
+    const rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | flags, 0);
     if (linux.errno(rc) != .SUCCESS) return error.SocketFailed;
     return @intCast(rc);
 }
@@ -32,7 +32,7 @@ pub const Listener = struct {
 
     pub fn listen(path: []const u8, backlog: u32) !Listener {
         const addr = try address(path);
-        const fd = try socket();
+        const fd = try socket(0);
         errdefer close(fd);
 
         switch (linux.errno(linux.bind(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.un)))) {
@@ -67,8 +67,16 @@ pub const Listener = struct {
 };
 
 pub fn connect(path: []const u8) !File {
+    return connectWithFlags(path, 0);
+}
+
+pub fn connectNonblocking(path: []const u8) !File {
+    return connectWithFlags(path, linux.SOCK.NONBLOCK);
+}
+
+fn connectWithFlags(path: []const u8, flags: u32) !File {
     const addr = try address(path);
-    const fd = try socket();
+    const fd = try socket(flags);
     errdefer close(fd);
 
     if (linux.connect(fd, &addr, @sizeOf(linux.sockaddr.un)) != 0) return error.ConnectFailed;

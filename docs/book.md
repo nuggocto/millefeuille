@@ -386,6 +386,32 @@ blocked I/O over real sockets. It also launches the CLI, waits for
 readiness, checks that both protocols see the same blocks and verifies
 all three shutdown paths. See [the NBD decision](decisions/0008-nbd-frontend.md).
 
+## Observing a running node
+
+Run `zig build` to install `millefeuille-tui`. Zig fetches libvaxis and
+uucode on the first build. Use the node's binary socket from a second
+terminal, substituting the path passed to `--socket`.
+
+```sh
+zig-out/bin/millefeuille-tui --socket "$lab/node.sock"
+zig-out/bin/millefeuille-tui --socket "$lab/node.sock" --interval-ms 1000
+zig-out/bin/millefeuille-tui --socket "$lab/node.sock" --once
+```
+
+The display shows health, write epoch, segments, checkpoint, in-flight
+requests, read pins, capacity pressure, compaction progress and retained
+snapshot IDs. Unflushed lag is the difference between the accepted and
+durable sequences. The display never flushes writes.
+
+Press `r` to refresh or `q` or Ctrl-C to quit. The default interval is
+250 ms and the minimum is 50 ms. A failed poll shows `DISCONNECTED`
+and retries on the next interval. Each poll allows 500 ms for replies.
+Use `--once` without a terminal to print one report. It exits with 0 on
+a complete observation, 1 on a failed poll and 2 for invalid arguments.
+
+Upgrade the node and clients that request status together. The
+[extended status reply](decisions/0014-readonly-tui.md) is 128 bytes.
+
 ## Checking NBD interoperability
 
 Install `fio` with its NBD engine, `nbdinfo`, `nbdcopy`, Python 3 and
@@ -640,3 +666,5 @@ page. Further writes to that private page need no copy.
 [0012. Pin backup images and publish verified restores last](decisions/0012-online-backup-and-restore.md)
 
 [0013. Use the same backup contract for native S3 and the cf CLI](decisions/0013-r2-object-store.md)
+
+[0014. Observe the node from a separate terminal client](decisions/0014-readonly-tui.md)

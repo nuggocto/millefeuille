@@ -304,6 +304,8 @@ fn status(self: *Node) !Protocol.Status {
     const volume = self.volume;
     const capacity = try volume.capacityStatus();
     const progress = volume.frontiers();
+    const record = &volume.manifest.record;
+    const job = if (volume.compaction) |*active| active else null;
 
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
@@ -324,5 +326,17 @@ fn status(self: *Node) !Protocol.Status {
         .healthy = volume.state == .healthy,
         .in_flight = self.used - 1,
         .shutting_down = self.stopping.isSet(),
+
+        .write_epoch = volume.writeEpoch().value,
+        .checkpoint_id = record.checkpoint_id.value,
+        .checkpoint_seq = record.checkpoint_seq.value,
+        .first_segment_id = record.first_segment_id.value,
+        .last_segment_id = volume.active.id.value,
+
+        .compaction_active = job != null,
+        .compaction_source_segment = if (job) |active| active.source.value else 0,
+        .compaction_cursor = if (job) |active| std.math.cast(u32, active.cursor) orelse return error.Overflow else 0,
+        .compaction_candidates = if (job) |active| std.math.cast(u32, active.candidates.len) orelse return error.Overflow else 0,
+        .read_pins = std.math.cast(u32, volume.pins.active.items.len) orelse return error.Overflow,
     };
 }

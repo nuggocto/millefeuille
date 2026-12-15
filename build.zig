@@ -33,6 +33,22 @@ pub fn build(b: *std.Build) void {
     const node = b.addExecutable(node_options);
     b.installArtifact(node);
 
+    const vaxis = b.dependency("vaxis", .{ .target = target, .optimize = optimize });
+    const tui_options: std.Build.ExecutableOptions = .{
+        .name = "millefeuille-tui",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/tui_main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "millefeuille", .module = module },
+                .{ .name = "vaxis", .module = vaxis.module("vaxis") },
+            },
+        }),
+    };
+    const tui = b.addExecutable(tui_options);
+    b.installArtifact(tui);
+
     const drill_options: std.Build.ExecutableOptions = .{
         .name = "millefeuille-r2-drill",
         .root_module = b.createModule(.{
@@ -63,23 +79,28 @@ pub fn build(b: *std.Build) void {
         }),
     };
 
-    const check = b.step("check", "Check the library, node, tests and crash lab without emitting binaries");
+    const check = b.step("check", "Check the library, node, TUI, tests and crash lab without emitting binaries");
     check.dependOn(&b.addTest(.{ .root_module = module }).step);
     check.dependOn(&b.addExecutable(smoke_options).step);
     check.dependOn(&b.addExecutable(node_options).step);
+    check.dependOn(&b.addExecutable(tui_options).step);
+    check.dependOn(&b.addTest(.{ .root_module = tui_options.root_module }).step);
     check.dependOn(&b.addExecutable(drill_options).step);
     check.dependOn(&b.addExecutable(crash_options).step);
 
     const tests = b.addTest(.{ .root_module = module });
+    const tui_tests = b.addTest(.{ .root_module = tui_options.root_module });
     const crash_lab = b.addRunArtifact(b.addExecutable(crash_options));
     crash_lab.has_side_effects = true;
 
     const smoke = b.addRunArtifact(b.addExecutable(smoke_options));
     smoke.addArtifactArg(node);
+    smoke.addArtifactArg(tui);
     smoke.has_side_effects = true;
 
-    const test_step = b.step("test", "Run unit, simulation, node and Linux process crash tests");
+    const test_step = b.step("test", "Run unit, simulation, node, TUI and Linux process crash tests");
     test_step.dependOn(&b.addRunArtifact(tests).step);
+    test_step.dependOn(&b.addRunArtifact(tui_tests).step);
     test_step.dependOn(&crash_lab.step);
     test_step.dependOn(&smoke.step);
 }
