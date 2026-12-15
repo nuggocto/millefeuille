@@ -56,6 +56,7 @@ pub const S3Store = struct {
         secret_access_key: []const u8,
         session_token: ?[]const u8 = null,
         region: []const u8 = "auto",
+        timeout_ms: ?u32 = null,
     };
 
     pub const Object = struct {
@@ -74,6 +75,7 @@ pub const S3Store = struct {
     namespace: Namespace,
     credentials: SigV4.Credentials,
     stats: Stats = .{},
+    timeout_ms: ?u32 = null,
 
     pub fn init(config: Config) !S3Store {
         const endpoint = std.mem.trimEnd(u8, config.endpoint, "/");
@@ -91,6 +93,7 @@ pub const S3Store = struct {
         return .{
             .client = .{ .allocator = config.allocator, .io = config.io },
             .endpoint = endpoint,
+            .timeout_ms = config.timeout_ms,
             .host = host,
             .namespace = try Namespace.init(config.bucket, config.prefix),
             .credentials = .{
@@ -119,6 +122,10 @@ pub const S3Store = struct {
         etag: ?[]u8 = null,
     };
 
+    fn timeoutError(method: std.http.Method) error{ OutcomeUnknown, RequestTimeout } {
+        return if (method == .PUT) error.OutcomeUnknown else error.RequestTimeout;
+    }
+
     fn request(
         self: *S3Store,
         allocator: Allocator,
@@ -128,6 +135,43 @@ pub const S3Store = struct {
         condition: Condition,
         need_etag: bool,
     ) !Reply {
+        const ms = self.timeout_ms orelse
+            return self.exchange(allocator, method, key, body, condition, need_etag, null);
+
+        const io = self.client.io;
+        var done: std.Io.Event = .unset;
+        var task = try io.concurrent(exchange, .{ self, allocator, method, key, body, condition, need_etag, &done });
+
+        done.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(ms) } }) catch |err| {
+            if (task.cancel(io)) |reply| {
+                if (reply.data) |data| allocator.free(data);
+                if (reply.etag) |etag| allocator.free(etag);
+            } else |failure| switch (failure) {
+                error.PreconditionFailed, error.ObjectAlreadyExists => return failure,
+                else => {},
+            }
+
+            return if (err == error.Timeout) timeoutError(method) else err;
+        };
+
+        return task.await(io) catch |err| switch (err) {
+            error.ReadFailed, error.WriteFailed, error.WouldBlock, error.Timeout, error.ConnectionTimedOut => timeoutError(method),
+            else => err,
+        };
+    }
+
+    fn exchange(
+        self: *S3Store,
+        allocator: Allocator,
+        method: std.http.Method,
+        key: []const u8,
+        body: []const u8,
+        condition: Condition,
+        need_etag: bool,
+        done: ?*std.Io.Event,
+    ) anyerror!Reply {
+        defer if (done) |event| event.set(self.client.io);
+
         var memory = std.heap.ArenaAllocator.init(self.client.allocator);
         defer memory.deinit();
         const arena = memory.allocator();
@@ -147,26 +191,36 @@ pub const S3Store = struct {
             .extra_headers = signed.headers,
         });
         defer req.deinit();
+        errdefer if (req.connection) |conn| {
+            conn.closing = true;
+        };
 
         switch (method) {
-            .GET => self.stats.gets += 1,
-            .HEAD => self.stats.heads += 1,
-            .PUT => self.stats.puts += 1,
-            .DELETE => self.stats.deletes += 1,
+            .GET => _ = @atomicRmw(u64, &self.stats.gets, .Add, 1, .monotonic),
+            .HEAD => _ = @atomicRmw(u64, &self.stats.heads, .Add, 1, .monotonic),
+            .PUT => _ = @atomicRmw(u64, &self.stats.puts, .Add, 1, .monotonic),
+            .DELETE => _ = @atomicRmw(u64, &self.stats.deletes, .Add, 1, .monotonic),
             else => unreachable,
         }
+
         if (method == .PUT) {
             req.transfer_encoding = .{ .content_length = body.len };
             var writer = try req.sendBodyUnflushed(&.{});
             try writer.writer.writeAll(body);
             try writer.end();
             try req.connection.?.flush();
-            self.stats.bytes_uploaded += body.len;
+            _ = @atomicRmw(u64, &self.stats.bytes_uploaded, .Add, body.len, .monotonic);
         } else {
             try req.sendBodiless();
         }
 
-        var response = try req.receiveHead(&.{});
+        var response = req.receiveHead(&.{}) catch |err| switch (err) {
+            error.HttpConnectionClosing, error.HttpRequestTruncated, error.ReadFailed => {
+                if (method == .PUT) return error.OutcomeUnknown;
+                return err;
+            },
+            else => return err,
+        };
         const status = response.head.status;
         var reply: Reply = .{};
         errdefer if (reply.etag) |value| allocator.free(value);
@@ -188,7 +242,7 @@ pub const S3Store = struct {
             if (need_etag and reply.etag == null) return error.MissingETag;
             var buffer: [4096]u8 = undefined;
             reply.data = try response.reader(&buffer).allocRemaining(allocator, .unlimited);
-            self.stats.bytes_downloaded += reply.data.?.len;
+            _ = @atomicRmw(u64, &self.stats.bytes_downloaded, .Add, reply.data.?.len, .monotonic);
             return reply;
         }
 
@@ -200,15 +254,32 @@ pub const S3Store = struct {
                 reply.found = false;
             },
             .conflict, .precondition_failed => return if (condition == .if_absent) error.ObjectAlreadyExists else error.PreconditionFailed,
+            .request_timeout, .gateway_timeout => return timeoutError(method),
             .forbidden, .unauthorized => return error.AccessDenied,
             else => return error.UnexpectedStatus,
         }
         return reply;
     }
 
-    pub fn putConditional(self: *S3Store, key: []const u8, data: []const u8, condition: Condition) ![]u8 {
-        const reply = try self.request(self.client.allocator, .PUT, key, data, condition, true);
+    pub fn remoteStore(self: *S3Store) @import("../remote/remote_store.zig") {
+        return .{
+            .context = self,
+            .io = self.client.io,
+            .vtable = &.{ .putConditional = conditional, .getWithEtag = fetch, .delete = delete },
+        };
+    }
+
+    fn conditional(ctx: *anyopaque, allocator: Allocator, key: []const u8, data: []const u8, condition: Condition) ![]u8 {
+        const reply = try from(ctx).request(allocator, .PUT, key, data, condition, true);
         return reply.etag.?;
+    }
+
+    fn fetch(ctx: *anyopaque, allocator: Allocator, key: []const u8) !Object {
+        return from(ctx).getWithEtag(allocator, key);
+    }
+
+    pub fn putConditional(self: *S3Store, key: []const u8, data: []const u8, condition: Condition) ![]u8 {
+        return conditional(self, self.client.allocator, key, data, condition);
     }
 
     pub fn getWithEtag(self: *S3Store, allocator: Allocator, key: []const u8) !Object {

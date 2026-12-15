@@ -6,6 +6,8 @@ Updated whenever behavior, layout, setup, or operation changes.
 ## Status
 
 Millefeuille supports replication, online migration and verified backups.
+The separate `Remote` block API can recover a flushed volume from object
+storage after losing all local state.
 The synchronous Zig API supports writes, discards, durable flush, FUA,
 checkpoints, COW snapshots, incremental compaction, reader pins, GC and
 capacity limits. The same engine runs on Linux files and the seeded
@@ -202,9 +204,9 @@ The adapters insert a single slash before each flat key.
 
 - Initialize `R2.S3Store` with `allocator`, `io`, an HTTPS endpoint
   without a bucket or path, `bucket`, `prefix`, `access_key_id` and
-  `secret_access_key`. The optional fields are `session_token` and
-  `region` (default `auto`). Call `deinit()` when done. An immutable
-  put uses a conditional request.
+  `secret_access_key`. Optional fields include `session_token`, `region`
+  (default `auto`) and `timeout_ms`. An immutable PUT uses a conditional
+  request. Call `deinit()` when done.
 - Initialize `CfR2Store` with `allocator`, `io`, `bucket`, `prefix` and
   a writable `scratch_dir`. The default `cf_bin` is `cf`. Configure
   CLI authentication and account selection first. The CLI checks a
@@ -216,6 +218,13 @@ the returned ETag unchanged to
 Other conditions are `.if_absent` and `.any`. Call
 `object.deinit(allocator)` and free the returned PUT ETag with the
 store allocator. See [R2 storage decisions](decisions/0013-r2-object-store.md).
+
+With `timeout_ms` set, the native adapter runs the HTTP exchange through
+`std.Io.concurrent`. At the deadline it cancels and joins the request
+before releasing its buffers. A timed-out PUT returns `OutcomeUnknown`.
+GET, HEAD and DELETE return `RequestTimeout`. HTTP 409 and 412 remain
+conditional failures. Without a deadline, the adapter waits for the
+exchange to finish.
 
 ### Opt-in R2 drill
 
@@ -250,6 +259,68 @@ error bodies and listings. Native uploads count sent bytes even on
 a failed condition. CLI uploads count successful puts. `zig build test`
 uses loopback HTTP and a mock CLI that requires Python 3. It needs no
 cloud credentials and never launches the live drill.
+
+## Remote durable flush
+
+Give each volume its own S3 prefix. Reserve it for the volume's `head`,
+commits, bases and deltas. Use a thread-safe allocator and keep the S3
+client alive until all volume operations finish. For in-memory tests,
+use `MockRemoteStore.init(allocator, io)` and pass `mock.store()` in
+place of `s3.remoteStore()`. Call `mock.deinit()` after the volume closes.
+
+```zig
+const config = millefeuille.Remote.Config{
+    .volume_id = 1,
+    .owner_id = 42,
+    .block_count = 16 * 1024,
+};
+const store = s3.remoteStore();
+const volume = try millefeuille.Remote.create(allocator, store, config);
+{
+    errdefer volume.abandon();
+    const block: millefeuille.Remote.Block = @splat(7);
+    _ = try volume.write(0, &block);
+    _ = try volume.flush();
+}
+try volume.close();
+```
+
+Use `Remote.open(allocator, store, config)` for a clean restart. It
+requires the same volume ID and block count. An occupied head returns
+`HeadOccupied`. After confirming the previous writer has stopped, a
+supervisor can call `Remote.takeover(allocator, store, config)`. Both
+paths acquire a new epoch and verify all committed data before returning.
+A missing or corrupt committed object returns `Corrupt`. A failure after
+acquisition can leave the head occupied.
+
+`read(id, &block)` sees pending writes immediately. A discard reads back
+as zero. Writes and discards return their accepted sequence. A successful
+`flush()` returns a durable sequence covering all operations accepted
+before that call. Concurrent callers share uploads. The default 16 MiB
+`max_unacked_bytes` charges 4096 bytes per operation, including discards
+and work already in flight. On `UnackedLimitExceeded`, flush before
+submitting more changes.
+
+The default `max_in_flight_uploads` of 2 lets the immutable payload and
+commit upload together. Use 1 for serial uploads. The batch that would
+reach `compact_after_deltas` (default 8) writes a compacted base. A cold
+start reads one head, up to one commit and one base, and fewer than eight
+deltas at the default setting. The volume caches all blocks in memory
+and hashes the full image for each batch.
+
+On a lost publication reply, the writer checks the head and commit.
+`Fenced` means ownership changed. `OutcomeUnknown` means the writer could
+not confirm publication. If verification fails, the writer returns the
+read or verification error. Stop using a failed writer that reports
+`RecoveryRequired`. Never replay its pending changes on a fresh ETag.
+
+Join all callers before `close()` or `abandon()`. Both consume the handle,
+even when close returns an error. Close flushes an active writer and
+releases ownership. A fenced or uncertain close leaves the remote head
+alone. Abandon always skips remote I/O and discards local state.
+
+See [the remote head protocol](decisions/0015-remote-durable-flush-and-head-protocol.md)
+for record layouts, publication order and failure handling.
 
 ## Snapshots
 
@@ -701,3 +772,5 @@ page. Further writes to that private page need no copy.
 [0013. Use the same backup contract for native S3 and the cf CLI](decisions/0013-r2-object-store.md)
 
 [0014. Observe the node from a separate terminal client](decisions/0014-readonly-tui.md)
+
+[0015. Publish remote flushes through one conditional head](decisions/0015-remote-durable-flush-and-head-protocol.md)
