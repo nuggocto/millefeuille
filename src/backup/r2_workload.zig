@@ -4,10 +4,10 @@ const Io = std.Io;
 const ObjectStore = @import("object_store.zig");
 const Backup = @import("backup.zig");
 const Format = @import("backup_format.zig");
-const Volume = @import("volume.zig");
-const Posix = @import("storage_posix.zig");
-const Storage = @import("storage.zig");
-const types = @import("types.zig");
+const Volume = @import("../engine/volume.zig");
+const Posix = @import("../engine/storage_posix.zig");
+const Storage = @import("../engine/storage.zig");
+const types = @import("../engine/types.zig");
 
 pub const Report = struct {
     uploaded: usize = 0,

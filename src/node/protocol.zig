@@ -1,6 +1,6 @@
 const std = @import("std");
 const testing = std.testing;
-const types = @import("types.zig");
+const types = @import("../engine/types.zig");
 const Crc32c = std.hash.crc.@"CRC-32/ISCSI";
 
 pub const version = 1;

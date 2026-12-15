@@ -1,7 +1,7 @@
 const std = @import("std");
 const testing = std.testing;
-const Storage = @import("storage.zig");
-const types = @import("types.zig");
+const Storage = @import("../engine/storage.zig");
+const types = @import("../engine/types.zig");
 const Authority = @This();
 const VolumeId = types.VolumeId;
 const NodeId = types.NodeId;
@@ -241,9 +241,9 @@ pub fn release(self: *Authority, volume_id: VolumeId, owner: NodeId, epoch: Writ
     try self.replace(.{ .volume_id = volume_id, .last_epoch = epoch, .owner = null });
 }
 
-const SimStorage = @import("storage_sim.zig");
-const PosixStorage = @import("storage_posix.zig");
-const Volume = @import("volume.zig");
+const SimStorage = @import("../engine/storage_sim.zig");
+const PosixStorage = @import("../engine/storage_posix.zig");
+const Volume = @import("../engine/volume.zig");
 const first: VolumeId = @splat(0x71);
 const second: VolumeId = @splat(0x29);
 const alice: NodeId = .{ .value = 1 };

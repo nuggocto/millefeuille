@@ -1,5 +1,5 @@
 const std = @import("std");
-const Socket = @import("unix_socket.zig");
+const Socket = @import("../node/unix_socket.zig");
 const Wire = @import("repl_protocol.zig");
 const Repl = @import("replication.zig");
 const Message = Repl.Message;
@@ -110,12 +110,12 @@ pub const Server = struct {
 
 const testing = std.testing;
 const allocator = testing.allocator;
-const types = @import("types.zig");
-const Lab = @import("lab.zig");
-const Volume = @import("volume.zig");
-const PosixStorage = @import("storage_posix.zig");
+const types = @import("../engine/types.zig");
+const Lab = @import("../engine/lab.zig");
+const Volume = @import("../engine/volume.zig");
+const PosixStorage = @import("../engine/storage_posix.zig");
 const Authority = @import("authority.zig");
-const Reference = @import("reference.zig");
+const Reference = @import("../engine/reference.zig");
 
 const geometry: Lab.Geometry = .{ .volume_id = @splat(21), .block_count = 8, .segment_max_bytes = 16384 };
 const owner: types.NodeId = .{ .value = 1 };

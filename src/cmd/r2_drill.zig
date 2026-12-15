@@ -1,7 +1,8 @@
 const std = @import("std");
-const R2 = @import("r2.zig");
-const CfR2Store = @import("cf_r2.zig");
-const Drill = @import("r2_workload.zig");
+const mf = @import("millefeuille");
+const R2 = mf.R2;
+const CfR2Store = mf.CfR2Store;
+const Drill = R2.Drill;
 
 const usage =
     \\millefeuille-r2-drill --cf-bucket NAME --prefix PREFIX [--cf-bin PATH]

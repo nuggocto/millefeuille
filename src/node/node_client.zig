@@ -1,4 +1,4 @@
-const types = @import("types.zig");
+const types = @import("../engine/types.zig");
 const Protocol = @import("protocol.zig");
 const Socket = @import("unix_socket.zig");
 const Client = @This();

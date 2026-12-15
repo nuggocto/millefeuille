@@ -1,5 +1,5 @@
 const std = @import("std");
-const Storage = @import("storage.zig");
+const Storage = @import("../engine/storage.zig");
 const Allocator = std.mem.Allocator;
 const ObjectStore = @This();
 
@@ -166,7 +166,7 @@ pub const LocalObjectStore = struct {
 
 test "local objects require safe keys, exclusive ownership and immutable writes" {
     const testing = std.testing;
-    var disk = @import("storage_sim.zig").init(testing.allocator, 17);
+    var disk = @import("../engine/storage_sim.zig").init(testing.allocator, 17);
     defer disk.deinit();
     var local = try LocalObjectStore.init(testing.allocator, disk.storage());
     defer local.close() catch @panic("close failed");
@@ -194,7 +194,7 @@ test "local objects require safe keys, exclusive ownership and immutable writes"
 
 test "local store only removes abandoned staging files under a valid marker and recovers after failed sync" {
     const testing = std.testing;
-    var disk = @import("storage_sim.zig").init(testing.allocator, 31);
+    var disk = @import("../engine/storage_sim.zig").init(testing.allocator, 31);
     defer disk.deinit();
     const storage = disk.storage();
     const file = try storage.createFile("object.tmp");

@@ -1,5 +1,5 @@
 const std = @import("std");
-const types = @import("types.zig");
+const types = @import("../engine/types.zig");
 const VolumeId = types.VolumeId;
 const Epoch = types.WriteEpoch;
 const Block = types.Block;

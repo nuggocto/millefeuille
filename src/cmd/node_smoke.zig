@@ -1,10 +1,11 @@
 const std = @import("std");
 const testing = std.testing;
 const linux = std.os.linux;
-const Client = @import("node_client.zig");
-const NbdClient = @import("nbd_test.zig").Client;
-const PosixStorage = @import("storage_posix.zig");
-const types = @import("types.zig");
+const mf = @import("millefeuille");
+const Client = mf.NodeClient;
+const NbdClient = mf.Nbd.TestClient;
+const PosixStorage = mf.PosixStorage;
+const types = mf.types;
 
 const Stop = enum { term, interrupt, wire };
 

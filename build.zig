@@ -24,7 +24,7 @@ pub fn build(b: *std.Build) void {
     const node_options: std.Build.ExecutableOptions = .{
         .name = "millefeuille-node",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/node_main.zig"),
+            .root_source_file = b.path("src/cmd/node.zig"),
             .target = target,
             .optimize = optimize,
             .imports = &.{.{ .name = "millefeuille", .module = module }},
@@ -37,7 +37,7 @@ pub fn build(b: *std.Build) void {
     const tui_options: std.Build.ExecutableOptions = .{
         .name = "millefeuille-tui",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/tui_main.zig"),
+            .root_source_file = b.path("src/tui/main.zig"),
             .target = target,
             .optimize = optimize,
             .imports = &.{
@@ -52,15 +52,16 @@ pub fn build(b: *std.Build) void {
     const drill_options: std.Build.ExecutableOptions = .{
         .name = "millefeuille-r2-drill",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/r2_drill.zig"),
+            .root_source_file = b.path("src/cmd/r2_drill.zig"),
             .target = target,
             .optimize = optimize,
+            .imports = &.{.{ .name = "millefeuille", .module = module }},
         }),
     };
     b.installArtifact(b.addExecutable(drill_options));
 
     const crash_module = b.createModule(.{
-        .root_source_file = b.path("src/crash_lab.zig"),
+        .root_source_file = b.path("src/cmd/crash_lab.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{.{ .name = "millefeuille", .module = module }},
@@ -73,9 +74,10 @@ pub fn build(b: *std.Build) void {
     const smoke_options: std.Build.ExecutableOptions = .{
         .name = "millefeuille-node-smoke",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/node_smoke.zig"),
+            .root_source_file = b.path("src/cmd/node_smoke.zig"),
             .target = target,
             .optimize = optimize,
+            .imports = &.{.{ .name = "millefeuille", .module = module }},
         }),
     };
 
