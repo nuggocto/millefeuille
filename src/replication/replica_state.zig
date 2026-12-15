@@ -1,7 +1,7 @@
 const std = @import("std");
-const types = @import("types.zig");
-const Volume = @import("volume.zig");
-const Storage = @import("storage.zig");
+const types = @import("../engine/types.zig");
+const Volume = @import("../engine/volume.zig");
+const Storage = @import("../engine/storage.zig");
 const Crc = std.hash.crc.@"CRC-32/ISCSI";
 const State = @This();
 

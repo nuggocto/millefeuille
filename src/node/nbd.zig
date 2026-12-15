@@ -1,10 +1,12 @@
 const std = @import("std");
 const linux = std.os.linux;
-const types = @import("types.zig");
+const types = @import("../engine/types.zig");
 const Protocol = @import("protocol.zig");
 const Node = @import("node.zig");
 const Socket = @import("unix_socket.zig");
 const Nbd = @This();
+
+pub const TestClient = @import("nbd_test.zig").Client;
 
 pub const Config = struct {
     socket_path: []const u8,

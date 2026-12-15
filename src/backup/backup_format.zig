@@ -1,7 +1,7 @@
 const std = @import("std");
-const types = @import("types.zig");
-const Lab = @import("lab.zig");
-const Storage = @import("storage.zig");
+const types = @import("../engine/types.zig");
+const Lab = @import("../engine/lab.zig");
+const Storage = @import("../engine/storage.zig");
 const Blake3 = std.crypto.hash.Blake3;
 const Crc = std.hash.crc.@"CRC-32/ISCSI";
 

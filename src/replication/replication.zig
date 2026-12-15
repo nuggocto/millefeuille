@@ -1,6 +1,6 @@
 const std = @import("std");
-const types = @import("types.zig");
-const Volume = @import("volume.zig");
+const types = @import("../engine/types.zig");
+const Volume = @import("../engine/volume.zig");
 const Authority = @import("authority.zig");
 const State = @import("replica_state.zig");
 pub const Wire = @import("repl_protocol.zig");

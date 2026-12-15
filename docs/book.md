@@ -475,7 +475,7 @@ Linux crash executable. Add `--summary all` to see both runners.
 ### Seeded simulation
 
 The main suite runs seeds 0 through 63. Replay a failure on the same
-revision with `zig run src/dst.zig -- 147`, replacing 147 with the reported
+revision with `zig run src/engine/dst.zig -- 147`, replacing 147 with the reported
 seed. The command prints the I/O step count, durable sequence and logical
 digest. The seed controls block contents, operation order, interruptions
 and which dirty sectors survive a crash.
@@ -495,7 +495,7 @@ corruption of acknowledged manifests, checkpoints, snapshot files and
 relocated blocks.
 
 The bounded suite runs seeds 0 through 15. Use
-`zig run src/dst.zig -- 7 --bounded` to replay one. These workloads keep
+`zig run src/engine/dst.zig -- 7 --bounded` to replay one. These workloads keep
 old blocks pinned by a snapshot, cross both watermarks and crash after
 write refusal. Recovery must preserve the data and limit. Snapshot
 deletion, compaction and GC must free enough space for another durable
@@ -504,7 +504,7 @@ write.
 Separate tests interrupt snapshot creation, deletion, compaction and GC
 at every I/O step. A geometry test uses the default 64 MiB volume.
 
-Run `zig test src/repl_dst.zig --test-filter repl_dst.test` for the
+Run `zig test src/root.zig --test-filter repl_dst.test` for the
 replication tests. Seeds 0 through 23 shuffle packet loss, delayed
 delivery, duplicates and lost replies. The suite also partitions the
 link, restarts both ends, interrupts a baseline and replays traffic after
@@ -512,7 +512,7 @@ takeover. It checks logical images against `Reference` and sweeps crashes
 and torn writes through follower flush and both resync transitions.
 `zig build test` also exercises disconnects and recovery on Unix sockets.
 
-Run `zig test src/migration_test.zig --test-filter migration_test.test`
+Run `zig test src/root.zig --test-filter migration_test.test`
 for the Unix socket migration and reverse replication test, 16 seeded
 workloads and crashes at each authority and target I/O during commit.
 
@@ -593,7 +593,7 @@ pages, so adding it across roots counts some pages more than once.
 
 ### Clone and write measurements
 
-Run `zig run -O safe src/cow_map.zig`. This run used Zig 0.17.1 on an
+Run `zig run -O safe src/engine/cow_map.zig`. This run used Zig 0.17.1 on an
 Intel Core Ultra 9 288V running Linux x86_64. Each trial filled the map,
 cloned it, then replaced one entry in the original. The byte counts cover
 live allocation requests across all roots, counting shared pages once.

@@ -5,12 +5,12 @@ const linux = std.os.linux;
 const Nbd = @import("nbd.zig");
 const Node = @import("node.zig");
 const Socket = @import("unix_socket.zig");
-const types = @import("types.zig");
-const Volume = @import("volume.zig");
-const Lab = @import("lab.zig");
-const PosixStorage = @import("storage_posix.zig");
-const Reference = @import("reference.zig");
-const Capacity = @import("capacity.zig");
+const types = @import("../engine/types.zig");
+const Volume = @import("../engine/volume.zig");
+const Lab = @import("../engine/lab.zig");
+const PosixStorage = @import("../engine/storage_posix.zig");
+const Reference = @import("../engine/reference.zig");
+const Capacity = @import("../engine/capacity.zig");
 
 const block = 4096;
 const max_payload = 262144;
@@ -508,7 +508,7 @@ test "NBD shutdown wakes a worker when its client stops reading a large reply" {
 }
 
 test "one FUA publishes both blocks and a damaged second block fails the entire read" {
-    const Record = @import("record.zig");
+    const Record = @import("../engine/record.zig");
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var posix: PosixStorage = .{ .dir = tmp.dir };

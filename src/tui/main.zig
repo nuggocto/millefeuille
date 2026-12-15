@@ -1,7 +1,7 @@
 const std = @import("std");
 const mf = @import("millefeuille");
 const vaxis = @import("vaxis");
-const Model = @import("tui_model.zig");
+const Model = @import("model.zig");
 
 pub const std_options: std.Options = .{ .log_level = .err };
 

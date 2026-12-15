@@ -1,6 +1,7 @@
 const std = @import("std");
 const ObjectStore = @import("object_store.zig");
 const Allocator = std.mem.Allocator;
+pub const Drill = @import("r2_workload.zig");
 pub const SigV4 = @import("sigv4.zig");
 pub const Condition = SigV4.Condition;
 
