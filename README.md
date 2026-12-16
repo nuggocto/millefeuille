@@ -89,4 +89,3 @@ methodology appear in [docs/book.md](docs/book.md) and
 - [docs/book.md](docs/book.md) — architecture, operations, CLI usage, and full benchmark tables
 - [docs/benchmarks.json](docs/benchmarks.json) — machine-readable benchmark dataset
 - [docs/decisions/](docs/decisions/) — architectural decision records (`0001`–`0020`)
-- [PROJECT.md](PROJECT.md) — specification and durability invariants

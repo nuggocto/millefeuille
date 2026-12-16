@@ -3,13 +3,6 @@
 - Use the `zig` skill for project work.
 - Use the `unslop` skill for all writing.
 
-## Project
-
-- `PROJECT.md` is the specification. Its "Durability and storage invariants" are
-  requirements, not suggestions. Read the relevant section before changing
-  behavior.
-- Change `PROJECT.md` only when the user agrees to change the plan.
-
 ## Branches, commits and PRs
 
 - `shrek` is the permanent default and production branch. Never rename or replace it.
@@ -17,12 +10,9 @@
 - If no PR is requested, work directly on `shrek`.
 - If a PR is requested, create a task branch from `shrek`, check that the PR includes no unrelated commits, and clean up all task branches once merged or abandoned.
 - Do not commit, push, open, or merge a PR unless requested.
-- Never refer to work by its roadmap label in commit messages, PR titles or
-  descriptions, or code comments. The roadmap in `PROJECT.md` labels phases
-  with numbers and planned versions ("Phase 2", "the `0.0.2` work"). Those
-  labels mean nothing to someone reading the history or the code. Describe
-  the change or the missing behavior instead. Release versions are fine in
-  release commits and the changelog.
+- Never refer to work by phase or roadmap labels in commit messages, PR titles
+  or descriptions, or code comments. Describe the change or the missing behavior
+  instead. Release versions are fine in release commits and the changelog.
 - Use conventional commit messages and PR titles: `fix: summary` or `fix(scope): summary`. Valid types are `feat`, `fix`, `docs`, `chore`, `refactor`, and `test`. Use the affected package or area as the scope when helpful.
 
 ## General Principles

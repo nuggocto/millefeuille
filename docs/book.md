@@ -14,7 +14,7 @@ checkpoints, COW snapshots, incremental compaction, reader pins, GC and
 capacity limits. The same engine runs on Linux files and the seeded
 simulator. Use a marked lab directory and synthetic data.
 
-The specification lives in `PROJECT.md` and repository rules live in
+Architectural decisions live in `docs/decisions/` and repository rules live in
 `AGENTS.md`.
 
 ## Toolchain and checks
