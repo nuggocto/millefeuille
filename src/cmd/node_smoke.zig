@@ -1,6 +1,7 @@
 const std = @import("std");
 const testing = std.testing;
 const linux = std.os.linux;
+const children = @import("test_process.zig");
 const mf = @import("millefeuille");
 const Client = mf.NodeClient;
 const NbdClient = mf.Nbd.TestClient;
@@ -16,16 +17,6 @@ fn waitReadable(fd: linux.fd_t) !void {
         if (linux.errno(rc) == .INTR) continue;
         if (rc != 1) return error.ChildTimeout;
         return;
-    }
-}
-
-fn reap(pid: linux.pid_t) !u32 {
-    var status: i32 = undefined;
-    while (true) {
-        const rc = linux.waitpid(pid, &status, 0);
-        if (linux.errno(rc) == .INTR) continue;
-        if (rc != pid) return error.WaitFailed;
-        return @bitCast(status);
     }
 }
 
@@ -88,23 +79,16 @@ fn run(init: std.process.Init, binary: [:0]const u8, tui: []const u8, path: [:0]
     if (stop != .interrupt) @memcpy(args[base.len..][0..dual.len], &dual);
     if (stop == .term) @memcpy(args[base.len + dual.len ..], &create);
 
-    const parent = linux.getpid();
-    const rc = linux.fork();
-    if (rc == 0) {
-        _ = linux.close(pipe[0]);
-        if (linux.prctl(@backingInt(linux.PR.SET_PDEATHSIG), @backingInt(linux.SIG.KILL), 0, 0, 0) != 0 or
-            linux.getppid() != parent) linux.exit(3);
+    const pid = try children.forkWithPipe(pipe);
+    if (pid == 0) {
         _ = linux.execve(binary.ptr, &args, &.{null});
         linux.exit(127);
     }
 
-    _ = linux.close(pipe[1]);
-    if (linux.errno(rc) != .SUCCESS) return error.ForkFailed;
-    const pid: linux.pid_t = @intCast(rc);
     var reaped = false;
     defer if (!reaped) {
         _ = linux.kill(pid, .KILL);
-        _ = reap(pid) catch @panic("could not reap node");
+        _ = children.reap(pid) catch @panic("could not reap node");
     };
 
     const handle = linux.pidfd_open(pid, 0);
@@ -148,7 +132,7 @@ fn run(init: std.process.Init, binary: [:0]const u8, tui: []const u8, path: [:0]
     }
 
     try waitReadable(pid_fd);
-    const status = try reap(pid);
+    const status = try children.reap(pid);
     reaped = true;
     try testing.expect(linux.W.IFEXITED(status));
     try testing.expectEqual(0, linux.W.EXITSTATUS(status));
@@ -172,6 +156,5 @@ pub fn main(init: std.process.Init) !void {
         try testing.expectError(error.FileNotFound, posix.storage().statPath("nbd.sock"));
     }
 
-    var status: i32 = undefined;
-    try testing.expectEqual(linux.E.CHILD, linux.errno(linux.waitpid(-1, &status, linux.W.NOHANG)));
+    try children.expectNone();
 }

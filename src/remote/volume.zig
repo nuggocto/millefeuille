@@ -42,7 +42,6 @@ const ReadyBase = struct {
     base_seq: u64,
     base_ref: Format.Ref,
     superseded_deltas: usize,
-    superseded_base: ?Format.Ref,
 };
 
 allocator: Allocator,
@@ -214,6 +213,11 @@ fn checkCompaction(self: *Remote) !void {
     if (self.stopping or self.status != .active) return error.Canceled;
 }
 
+fn baseRef(seq: u64, bytes: []const u8) Format.Ref {
+    const hash = Format.digest(bytes);
+    return .{ .key = .base(seq, hash), .digest = hash, .byte_len = bytes.len };
+}
+
 fn buildBase(self: *Remote, snapshot: *const Format.Head) !ReadyBase {
     try self.checkCompaction();
     var tree = try BlockTree.init(self.allocator, snapshot.block_count, self.config.treeConfig(self.store.io));
@@ -224,14 +228,12 @@ fn buildBase(self: *Remote, snapshot: *const Format.Head) !ReadyBase {
     const bytes = try Format.encodeBase(self.allocator, snapshot, &tree);
     defer self.allocator.free(bytes);
 
-    const hash = Format.digest(bytes);
-    const key = Format.Key.base(snapshot.commit_seq, hash);
-    const ref = Format.Ref{ .key = key, .digest = hash, .byte_len = bytes.len };
+    const ref = baseRef(snapshot.commit_seq, bytes);
     try self.checkCompaction();
-    self.immutable(key.slice(), bytes) catch |err| switch (err) {
+    self.immutable(ref.key.slice(), bytes) catch |err| switch (err) {
         error.ObjectAlreadyExists, error.OutcomeUnknown, error.RequestTimeout => {
             try self.checkCompaction();
-            const existing = try self.required(key.slice());
+            const existing = try self.required(ref.key.slice());
             defer existing.deinit(self.allocator);
             try ref.verifyBytes(existing.data);
         },
@@ -242,7 +244,6 @@ fn buildBase(self: *Remote, snapshot: *const Format.Head) !ReadyBase {
         .base_seq = snapshot.commit_seq,
         .base_ref = ref,
         .superseded_deltas = snapshot.deltas.len,
-        .superseded_base = snapshot.base_ref,
     };
 }
 
@@ -343,15 +344,15 @@ fn cleanLoop(self: *Remote) void {
     }
 }
 
-fn deleteSuperseded(self: *Remote, replaced: ReadyBase) void {
+fn deleteSuperseded(self: *Remote, deltas: []const Format.Delta) void {
     const io = self.store.io;
     if (self.config.async_compaction) self.mutex.lockUncancelable(io);
     defer if (self.config.async_compaction) self.mutex.unlock(io);
 
     if (self.abandoning or self.cleaner_stopping) return;
 
-    if (replaced.superseded_base) |base| self.deleteObject(base.key);
-    for (self.head.deltas[0..replaced.superseded_deltas]) |delta| {
+    if (self.head.base_ref) |base| self.deleteObject(base.key);
+    for (deltas) |delta| {
         if (delta.payload == .external) self.deleteObject(delta.payload.external.key);
     }
 
@@ -512,12 +513,6 @@ fn flushBatch(self: *Remote, swap_only: bool) !u64 {
     }
 
     const batch = try self.prepare(swap_only);
-    defer if (batch.payload) |payload| self.allocator.free(payload);
-    errdefer {
-        for (batch.head.deltas[batch.retained..]) |delta| delta.deinit(self.allocator);
-        self.allocator.free(batch.head.deltas);
-    }
-
     self.ready_base = null;
     self.pending.clearRetainingCapacity();
     self.uploading = true;
@@ -527,26 +522,10 @@ fn flushBatch(self: *Remote, swap_only: bool) !u64 {
     }
 
     self.mutex.unlock(io);
-    const result = self.publish(&batch);
+    const result = batch.publish(self);
     self.mutex.lockUncancelable(io);
 
-    const etag = result catch |err| {
-        self.status = if (err == error.Fenced) .fenced else .recovery_required;
-        return err;
-    };
-
-    self.allocator.free(self.head_etag);
-    const obsolete = self.head.deltas.len - batch.retained;
-    for (self.head.deltas[0..obsolete]) |delta| delta.deinit(self.allocator);
-    self.allocator.free(self.head.deltas);
-
-    self.head = batch.head;
-    self.head_etag = etag;
-    self.durable_seq = self.head.commit_seq;
-    self.status = .active;
-    self.stats.batches += 1;
-    if (batch.replaced != null) self.stats.compactions += 1;
-
+    try batch.finish(self, result);
     self.startCompaction() catch |err| {
         self.compaction_error = err;
     };
@@ -555,33 +534,69 @@ fn flushBatch(self: *Remote, swap_only: bool) !u64 {
 
 const Batch = struct {
     head: Format.Head,
-    retained: usize = 0,
-    payload: ?[]u8 = null,
-    key: Format.Key = .{},
-    replaced: ?ReadyBase = null,
+    superseded: ?[]const Format.Delta = null,
+    bytes: []const u8 = &.{},
+    upload_key: ?Format.Key = null,
+
+    fn publish(self: *const Batch, volume: *Remote) ![]u8 {
+        const staged = if (volume.config.async_compaction and self.superseded != null) self.head.base_ref else null;
+        if (self.upload_key) |key| {
+            volume.immutable(key.slice(), self.bytes) catch |err| {
+                if (staged) |base| volume.store.delete(base.key.slice()) catch {};
+                return err;
+            };
+        }
+
+        const etag = try volume.replaceHead(&self.head, staged);
+        if (self.superseded) |deltas| volume.deleteSuperseded(deltas);
+        return etag;
+    }
+
+    fn finish(self: *const Batch, volume: *Remote, result: anyerror![]u8) !void {
+        const allocator = volume.allocator;
+        const etag = result catch |err| {
+            allocator.free(self.bytes);
+            allocator.free(self.head.deltas);
+            volume.status = if (err == error.Fenced) .fenced else .recovery_required;
+            return err;
+        };
+
+        if (self.upload_key != null) allocator.free(self.bytes);
+        if (self.superseded) |deltas| {
+            for (deltas) |delta| delta.deinit(allocator);
+            volume.stats.compactions += 1;
+        }
+        allocator.free(volume.head.deltas);
+        allocator.free(volume.head_etag);
+
+        volume.head = self.head;
+        volume.head_etag = etag;
+        volume.durable_seq = self.head.commit_seq;
+        volume.status = .active;
+        volume.stats.batches += 1;
+    }
 };
 
 fn prepare(self: *Remote, swap_only: bool) !Batch {
-    var batch = Batch{ .head = self.head, .replaced = self.ready_base };
+    var batch = Batch{ .head = self.head };
     const head = &batch.head;
     head.commit_seq = self.accepted_seq;
     head.last_op_id = std.math.add(u64, head.last_op_id, 1) catch return error.SequenceExhausted;
     head.commit_epoch = head.write_epoch;
     head.logical_digest = self.tree.logicalDigest();
-    head.deltas = &.{};
 
-    var prior = self.head.deltas;
-    if (batch.replaced) |base| {
-        std.debug.assert(prior[base.superseded_deltas - 1].seq_end == base.base_seq);
+    if (self.ready_base) |base| {
+        std.debug.assert(head.deltas[base.superseded_deltas - 1].seq_end == base.base_seq);
+        batch.superseded = head.deltas[0..base.superseded_deltas];
         head.base_ref = base.base_ref;
-        prior = prior[base.superseded_deltas..];
+        head.deltas = head.deltas[base.superseded_deltas..];
     }
 
+    const prior = head.deltas;
     const deltas = try self.allocator.alloc(Format.Delta, prior.len + @as(usize, @intFromBool(!swap_only)));
     errdefer self.allocator.free(deltas);
     @memcpy(deltas[0..prior.len], prior);
     head.deltas = deltas;
-    batch.retained = prior.len;
     if (swap_only) return batch;
 
     var remaining = self.config.max_inline_head_bytes;
@@ -590,37 +605,29 @@ fn prepare(self: *Remote, swap_only: bool) !Batch {
     }
 
     const bytes = try Format.encodeDelta(self.allocator, head, self.pending.items);
+    batch.bytes = bytes;
     const start = self.durable_seq + 1;
-    const delta = &deltas[prior.len];
-    delta.* = .{
+    deltas[prior.len] = .{
         .seq_start = start,
         .seq_end = head.commit_seq,
         .payload = .{ .inline_data = bytes },
     };
     if (bytes.len > remaining) {
         const hash = Format.digest(bytes);
-        batch.payload = bytes;
-        batch.key = .delta(start, head.commit_seq, hash);
-        delta.payload = .{ .external = .{ .key = batch.key, .digest = hash, .byte_len = bytes.len } };
+        const key = Format.Key.delta(start, head.commit_seq, hash);
+        batch.upload_key = key;
+        deltas[prior.len].payload = .{ .external = .{ .key = key, .digest = hash, .byte_len = bytes.len } };
     }
 
     if (!self.config.async_compaction and compactionDue(deltas, self.config.compact_after_deltas)) {
         defer self.allocator.free(bytes);
-        const base = try Format.encodeBase(self.allocator, head, &self.tree);
+        batch.bytes = try Format.encodeBase(self.allocator, head, &self.tree);
         self.allocator.free(deltas);
         head.deltas = &.{};
-        batch.retained = 0;
-
-        const hash = Format.digest(base);
-        batch.payload = base;
-        batch.key = .base(head.commit_seq, hash);
-        batch.replaced = .{
-            .base_seq = head.commit_seq,
-            .base_ref = .{ .key = batch.key, .digest = hash, .byte_len = base.len },
-            .superseded_deltas = prior.len,
-            .superseded_base = head.base_ref,
-        };
-        head.base_ref = batch.replaced.?.base_ref;
+        const ref = baseRef(head.commit_seq, batch.bytes);
+        head.base_ref = ref;
+        batch.upload_key = ref.key;
+        batch.superseded = prior;
     }
     return batch;
 }
@@ -628,20 +635,6 @@ fn prepare(self: *Remote, swap_only: bool) !Batch {
 fn immutable(self: *Remote, key: []const u8, data: []const u8) !void {
     const etag = try self.store.putConditional(self.allocator, key, data, .if_absent);
     self.allocator.free(etag);
-}
-
-fn publish(self: *Remote, batch: *const Batch) ![]u8 {
-    const staged = if (self.config.async_compaction and batch.replaced != null) batch.head.base_ref else null;
-    if (batch.payload) |payload| {
-        self.immutable(batch.key.slice(), payload) catch |err| {
-            if (staged) |base| self.store.delete(base.key.slice()) catch {};
-            return err;
-        };
-    }
-
-    const etag = try self.replaceHead(&batch.head, staged);
-    if (batch.replaced) |replaced| self.deleteSuperseded(replaced);
-    return etag;
 }
 
 fn replaceHead(self: *Remote, next: *const Format.Head, staged: ?Format.Ref) ![]u8 {

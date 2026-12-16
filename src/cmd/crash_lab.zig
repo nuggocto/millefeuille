@@ -1,5 +1,6 @@
 const std = @import("std");
 const linux = std.os.linux;
+const children = @import("test_process.zig");
 const testing = std.testing;
 const mf = @import("millefeuille");
 const Volume = mf.Volume;
@@ -259,28 +260,13 @@ fn child(dir: std.Io.Dir, scenario: Scenario, pipe: File) !void {
     return error.MissedCrashBoundary;
 }
 
-fn reap(pid: linux.pid_t) !u32 {
-    var status: i32 = undefined;
-    while (true) {
-        const rc = linux.waitpid(pid, &status, 0);
-        if (linux.errno(rc) == .INTR) continue;
-        if (rc != pid) return error.WaitFailed;
-        return @bitCast(status);
-    }
-}
-
 fn runChild(dir: std.Io.Dir, scenario: Scenario) !void {
     var pipe: [2]File = undefined;
     if (linux.pipe2(&pipe, .{ .CLOEXEC = true }) != 0) return error.PipeFailed;
     defer _ = linux.close(pipe[0]);
 
-    const parent = linux.getpid();
-    const rc = linux.fork();
-    if (rc == 0) {
-        _ = linux.close(pipe[0]);
-        if (linux.prctl(@backingInt(linux.PR.SET_PDEATHSIG), @backingInt(linux.SIG.KILL), 0, 0, 0) != 0 or
-            linux.getppid() != parent) linux.exit(3);
-
+    const pid = try children.forkWithPipe(pipe);
+    if (pid == 0) {
         child(dir, scenario, pipe[1]) catch |err| {
             std.debug.print("crash lab child failed with {t}\n", .{err});
             linux.exit(1);
@@ -288,13 +274,10 @@ fn runChild(dir: std.Io.Dir, scenario: Scenario) !void {
         linux.exit(0);
     }
 
-    _ = linux.close(pipe[1]);
-    if (linux.errno(rc) != .SUCCESS) return error.ForkFailed;
-    const pid: linux.pid_t = @intCast(rc);
     var reaped = false;
     defer if (!reaped) {
         _ = linux.kill(pid, .KILL);
-        _ = reap(pid) catch @panic("could not reap crash lab child");
+        _ = children.reap(pid) catch @panic("could not reap crash lab child");
     };
 
     try testing.expectEqual(@as(?u8, 'A'), try receive(pipe[0]));
@@ -305,7 +288,7 @@ fn runChild(dir: std.Io.Dir, scenario: Scenario) !void {
         if (linux.kill(pid, .KILL) != 0) return error.KillFailed;
     }
 
-    const status = try reap(pid);
+    const status = try children.reap(pid);
     reaped = true;
     try testing.expect(linux.W.IFSIGNALED(status));
     try testing.expectEqual(linux.SIG.KILL, linux.W.TERMSIG(status));
@@ -533,6 +516,5 @@ pub fn main(init: std.process.Init) !void {
     try runCase(io, tmp, .compaction);
     try runCase(io, tmp, .low_space);
 
-    var status: i32 = undefined;
-    try testing.expectEqual(linux.E.CHILD, linux.errno(linux.waitpid(-1, &status, linux.W.NOHANG)));
+    try children.expectNone();
 }

@@ -121,15 +121,7 @@ pub const LocalObjectStore = struct {
         if (try present(storage, path.slice())) return error.ObjectAlreadyExists;
 
         errdefer self.failed = true;
-        const file = try storage.createFile(staging);
-        {
-            errdefer storage.closeFile(file) catch {};
-            try storage.writeAll(file, data, 0);
-            try Storage.requireSync(storage.fsyncFile(file));
-        }
-        try storage.closeFile(file);
-        try storage.rename(staging, path.slice());
-        try Storage.requireSync(storage.fsyncDir());
+        try storage.publishFile(staging, path.slice(), data, null);
     }
 
     fn readObject(ctx: *anyopaque, allocator: Allocator, key: []const u8) ![]u8 {

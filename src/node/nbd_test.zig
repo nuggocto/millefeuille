@@ -1,5 +1,6 @@
 const std = @import("std");
 const testing = std.testing;
+const TestLab = @import("test_lab.zig");
 const allocator = testing.allocator;
 const linux = std.os.linux;
 const Nbd = @import("nbd.zig");
@@ -138,47 +139,27 @@ pub const Client = struct {
     }
 };
 
-fn socketPath(tmp: *const testing.TmpDir, out: *[108]u8) ![]const u8 {
-    return std.fmt.bufPrint(out, ".zig-cache/tmp/{s}/nbd.sock", .{tmp.sub_path});
+fn startServer(lab: *TestLab, name: []const u8, initial: ?Lab.Geometry) !*Nbd {
+    return lab.startNbd(initial, .{ .max_in_flight = 1 }, .{
+        .socket_path = &lab.nbd_path,
+        .export_name = name,
+        .max_connections = 3,
+    });
 }
 
-const Fixture = struct {
-    volume: *Volume,
-    node: *Node,
-    server: *Nbd,
-
-    fn start(posix: *PosixStorage, path: []const u8, name: []const u8, initial: ?Lab.Geometry) !Fixture {
-        const volume = if (initial) |g| try Volume.init(allocator, posix.storage(), g) else try Volume.open(allocator, posix.storage());
-        errdefer volume.close() catch @panic("volume close failed");
-        const node = try Node.init(allocator, testing.io, volume, .{ .max_in_flight = 1 });
-        errdefer node.deinit() catch @panic("node cleanup failed");
-        const server = try Nbd.init(allocator, node, .{ .socket_path = path, .export_name = name, .max_connections = 3 });
-        return .{ .volume = volume, .node = node, .server = server };
-    }
-
-    fn close(self: Fixture) void {
-        self.server.deinit() catch @panic("NBD cleanup failed");
-        self.node.deinit() catch @panic("node cleanup failed");
-        self.volume.close() catch @panic("volume close failed");
-    }
-};
-
 test "fixed newstyle options negotiate a named export with and without zero padding" {
-    var tmp = testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var posix: PosixStorage = .{ .dir = tmp.dir };
-    var buf: [108]u8 = undefined;
-    const path = try socketPath(&tmp, &buf);
-    const fixture = try Fixture.start(&posix, path, "disk", geometry);
-    defer fixture.close();
+    var lab: TestLab = .init();
+    defer lab.deinit();
+    const server = try startServer(&lab, "disk", geometry);
+    defer TestLab.stopNbd(server);
 
     for ([_]u32{ 0, 2, 5 }) |flags| {
-        const client = try Client.connect(path, flags);
+        const client = try Client.connect(&lab.nbd_path, flags);
         defer client.close();
         try client.expectClosed();
     }
     {
-        const client = try Client.connect(path, 3);
+        const client = try Client.connect(&lab.nbd_path, 3);
         defer client.close();
         try client.option(3, "bad");
         try client.reply(3, 0x80000003, &.{});
@@ -204,19 +185,19 @@ test "fixed newstyle options negotiate a named export with and without zero padd
         try client.expectClosed();
     }
     {
-        const client = try Client.connect(path, 3);
+        const client = try Client.connect(&lab.nbd_path, 3);
         defer client.close();
         try client.option(1, "wrong");
         try client.expectClosed();
     }
     {
-        const client = try Client.connect(path, 3);
+        const client = try Client.connect(&lab.nbd_path, 3);
         defer client.close();
         try Socket.sendAll(client.fd, "IHAVEOPT\x00\x00\x00\x07\x00\x00\x10\x01", false);
         try client.expectClosed();
     }
     {
-        var client = try Client.connect(path, 3);
+        var client = try Client.connect(&lab.nbd_path, 3);
         defer client.close();
         try client.option(7, "\x00\x00\x00\x04disk\x00\x00");
         var data: [14]u8 = undefined;
@@ -227,7 +208,7 @@ test "fixed newstyle options negotiate a named export with and without zero padd
     }
 
     for ([_]u32{ 1, 3 }) |flags| {
-        var client = try Client.connect(path, flags);
+        var client = try Client.connect(&lab.nbd_path, flags);
         defer client.close();
         try client.option(1, "disk");
         var data: [134]u8 = undefined;
@@ -237,7 +218,7 @@ test "fixed newstyle options negotiate a named export with and without zero padd
         try client.disconnect();
     }
 
-    var client = try Client.connect(path, 3);
+    var client = try Client.connect(&lab.nbd_path, 3);
     defer client.close();
     try client.info(7, "disk", max_payload);
     try client.disconnect();
@@ -256,20 +237,17 @@ fn verify(client: *Client, reference: *Reference, node: *Node) !void {
 }
 
 test "multi-block reads writes trim FUA and flush match Reference across NBD restarts" {
-    var tmp = testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var posix: PosixStorage = .{ .dir = tmp.dir };
-    var buf: [108]u8 = undefined;
-    const path = try socketPath(&tmp, &buf);
+    var lab: TestLab = .init();
+    defer lab.deinit();
     var reference = try Reference.init(allocator, geometry.block_count);
     defer reference.deinit();
     var prng = std.Random.DefaultPrng.init(771);
     const random = prng.random();
 
     {
-        const fixture = try Fixture.start(&posix, path, "", geometry);
-        defer fixture.close();
-        var client = try Client.connect(path, 3);
+        const server = try startServer(&lab, "", geometry);
+        defer TestLab.stopNbd(server);
+        var client = try Client.connect(&lab.nbd_path, 3);
         defer client.close();
         try client.info(7, "", max_payload);
 
@@ -278,7 +256,7 @@ test "multi-block reads writes trim FUA and flush match Reference across NBD res
         try client.write(0, &data, 1, 0);
         for (0..64) |index| _ = try reference.write(index, data[index * block ..][0..block]);
         _ = reference.flush();
-        try verify(&client, &reference, fixture.node);
+        try verify(&client, &reference, server.node);
 
         for (0..32) |index| {
             const count = random.intRangeAtMost(usize, 1, 4);
@@ -294,7 +272,7 @@ test "multi-block reads writes trim FUA and flush match Reference across NBD res
                 for (0..count) |j| _ = try reference.write(first + j, data[j * block ..][0..block]);
             }
             if (flags == 1) _ = reference.flush();
-            const status = (try fixture.node.submit(.status, null)).status;
+            const status = (try server.node.submit(.status, null)).status;
             try testing.expectEqual(reference.durable_seq, status.durable_seq);
         }
         try client.request(3, 0, 0, 0);
@@ -302,28 +280,25 @@ test "multi-block reads writes trim FUA and flush match Reference across NBD res
         _ = reference.flush();
         try client.write(0, data[0..block], 0, 0);
         _ = try reference.write(0, data[0..block]);
-        try verify(&client, &reference, fixture.node);
+        try verify(&client, &reference, server.node);
         try client.disconnect();
     }
 
     reference.crash();
-    const restarted = try Fixture.start(&posix, path, "", null);
-    defer restarted.close();
-    var client = try Client.connect(path, 3);
+    const restarted = try startServer(&lab, "", null);
+    defer TestLab.stopNbd(restarted);
+    var client = try Client.connect(&lab.nbd_path, 3);
     defer client.close();
     try client.info(7, "", max_payload);
     try verify(&client, &reference, restarted.node);
 }
 
 test "bad NBD requests preserve alignment and oversized writes terminate only their stream" {
-    var tmp = testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var posix: PosixStorage = .{ .dir = tmp.dir };
-    var buf: [108]u8 = undefined;
-    const path = try socketPath(&tmp, &buf);
-    const fixture = try Fixture.start(&posix, path, "", geometry);
-    defer fixture.close();
-    var client = try Client.connect(path, 3);
+    var lab: TestLab = .init();
+    defer lab.deinit();
+    const server = try startServer(&lab, "", geometry);
+    defer TestLab.stopNbd(server);
+    var client = try Client.connect(&lab.nbd_path, 3);
     defer client.close();
     try client.info(7, "", max_payload);
 
@@ -356,9 +331,9 @@ test "bad NBD requests preserve alignment and oversized writes terminate only th
         try client.request(case[0], case[1], case[2], case[3]);
         try client.result(22);
     }
-    try testing.expectEqual(0, (try fixture.node.submit(.status, null)).status.accepted_seq);
+    try testing.expectEqual(0, (try server.node.submit(.status, null)).status.accepted_seq);
 
-    var bad = try Client.connect(path, 3);
+    var bad = try Client.connect(&lab.nbd_path, 3);
     defer bad.close();
     try bad.info(7, "", max_payload);
     try bad.request(1, 0, 0, max_payload + 1);
@@ -368,7 +343,7 @@ test "bad NBD requests preserve alignment and oversized writes terminate only th
     var out: types.Block = undefined;
     try client.read(0, &out);
     try testing.expectEqualSlices(u8, &data, &out);
-    fixture.node.initiateShutdown();
+    server.node.initiateShutdown();
     try client.request(3, 0, 0, 0);
     try client.result(108);
 }
@@ -380,48 +355,32 @@ fn failSync(_: *PosixStorage, _: Socket.File, event: PosixStorage.Event) error{I
 test "NBD distinguishes reserve refusal from failed sync and latched recovery" {
     const data: types.Block = @splat(0x79);
     for ([_]bool{ false, true }) |fail| {
-        var tmp = testing.tmpDir(.{ .iterate = true });
-        defer tmp.cleanup();
-        var posix: PosixStorage = .{ .dir = tmp.dir };
-        var buf: [108]u8 = undefined;
-        const path = try socketPath(&tmp, &buf);
+        var lab: TestLab = .init();
+        defer lab.deinit();
         var config = geometry;
         if (!fail) config.capacity_bytes = Capacity.minRequiredCapacity(config);
-        const fixture = try Fixture.start(&posix, path, "", config);
-        defer fixture.close();
-        var client = try Client.connect(path, 3);
+        const server = try startServer(&lab, "", config);
+        defer TestLab.stopNbd(server);
+        var client = try Client.connect(&lab.nbd_path, 3);
         defer client.close();
         try client.info(7, "", max_payload);
 
         if (fail) {
-            posix.observe = failSync;
+            lab.posix.observe = failSync;
             try client.write(0, &data, 1, 5);
             try client.write(0, &data, 0, 5);
             try client.request(3, 0, 0, 0);
             try client.result(5);
-            try testing.expect(!(try fixture.node.submit(.status, null)).status.healthy);
+            try testing.expect(!(try server.node.submit(.status, null)).status.healthy);
         } else {
             try client.write(0, &data, 1, 0);
             try client.write(block, &data, 1, 28);
-            const status = (try fixture.node.submit(.status, null)).status;
+            const status = (try server.node.submit(.status, null)).status;
             try testing.expect(status.healthy);
             try testing.expectEqual(1, status.accepted_seq);
         }
     }
 }
-
-pub const Gate = struct {
-    posix: PosixStorage,
-    entered: std.Io.Event = .unset,
-    released: std.Io.Event = .unset,
-
-    pub fn observe(posix: *PosixStorage, _: Socket.File, event: PosixStorage.Event) error{InputOutput}!void {
-        if (event != .before_sync) return;
-        const self: *Gate = @fieldParentPtr("posix", posix);
-        self.entered.set(testing.io);
-        self.released.waitUncancelable(testing.io);
-    }
-};
 
 const Stop = struct {
     server: *Nbd,
@@ -436,20 +395,17 @@ const Stop = struct {
 test "shutdown joins blocked NBD FUA and flush requests and wakes idle readers" {
     const data: types.Block = @splat('z');
     for ([_]bool{ false, true }) |fua| {
-        var tmp = testing.tmpDir(.{ .iterate = true });
-        defer tmp.cleanup();
-        var gate: Gate = .{ .posix = .{ .dir = tmp.dir } };
-        var buf: [108]u8 = undefined;
-        const path = try socketPath(&tmp, &buf);
+        var lab: TestLab = .init();
+        defer lab.deinit();
         {
-            const fixture = try Fixture.start(&gate.posix, path, "", geometry);
-            defer fixture.close();
-            defer gate.released.set(testing.io);
-            gate.posix.observe = Gate.observe;
-            var client = try Client.connect(path, 3);
+            const server = try startServer(&lab, "", geometry);
+            defer TestLab.stopNbd(server);
+            lab.blockSync();
+            defer lab.releaseSync();
+            var client = try Client.connect(&lab.nbd_path, 3);
             defer client.close();
             try client.info(7, "", max_payload);
-            var idle = try Client.connect(path, 3);
+            var idle = try Client.connect(&lab.nbd_path, 3);
             defer idle.close();
             try idle.info(7, "", max_payload);
 
@@ -460,23 +416,23 @@ test "shutdown joins blocked NBD FUA and flush requests and wakes idle readers" 
                 try client.write(0, &data, 0, 0);
                 try client.request(3, 0, 0, 0);
             }
-            try gate.entered.waitTimeout(testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+            try lab.waitForSync();
             try idle.request(3, 0, 0, 0);
             try idle.result(5);
 
-            var stop: Stop = .{ .server = fixture.server };
+            var stop: Stop = .{ .server = server };
             const thread = try std.Thread.spawn(.{}, Stop.run, .{&stop});
             defer thread.join();
-            defer gate.released.set(testing.io);
+            defer lab.releaseSync();
             try idle.expectClosed();
             try testing.expect(!stop.done.isSet());
-            gate.released.set(testing.io);
+            lab.releaseSync();
             try client.result(0);
             stop.done.waitUncancelable(testing.io);
-            try testing.expectError(error.FileNotFound, gate.posix.storage().statPath("nbd.sock"));
+            try testing.expectError(error.FileNotFound, lab.posix.storage().statPath("nbd.sock"));
         }
 
-        const volume = try Volume.open(allocator, gate.posix.storage());
+        const volume = try Volume.open(allocator, lab.posix.storage());
         defer volume.close() catch @panic("volume close failed");
         try testing.expectEqual(1, volume.frontiers().durable.value);
         var out: types.Block = undefined;
@@ -486,43 +442,37 @@ test "shutdown joins blocked NBD FUA and flush requests and wakes idle readers" 
 }
 
 test "NBD shutdown wakes a worker when its client stops reading a large reply" {
-    var tmp = testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var posix: PosixStorage = .{ .dir = tmp.dir };
-    var buf: [108]u8 = undefined;
-    const path = try socketPath(&tmp, &buf);
-    const fixture = try Fixture.start(&posix, path, "", geometry);
-    defer fixture.close();
-    var client = try Client.connect(path, 3);
+    var lab: TestLab = .init();
+    defer lab.deinit();
+    const server = try startServer(&lab, "", geometry);
+    defer TestLab.stopNbd(server);
+    var client = try Client.connect(&lab.nbd_path, 3);
     defer client.close();
     try client.info(7, "", max_payload);
     try client.request(0, 0, 0, max_payload);
     try client.result(0);
 
-    var stop: Stop = .{ .server = fixture.server };
+    var stop: Stop = .{ .server = server };
     const thread = try std.Thread.spawn(.{}, Stop.run, .{&stop});
     defer thread.join();
     errdefer _ = linux.shutdown(client.fd, linux.SHUT.RDWR);
     try stop.done.waitTimeout(testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
-    try testing.expectError(error.FileNotFound, posix.storage().statPath("nbd.sock"));
+    try testing.expectError(error.FileNotFound, lab.posix.storage().statPath("nbd.sock"));
 }
 
 test "one FUA publishes both blocks and a damaged second block fails the entire read" {
     const Record = @import("../engine/record.zig");
-    var tmp = testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var posix: PosixStorage = .{ .dir = tmp.dir };
-    var buf: [108]u8 = undefined;
-    const path = try socketPath(&tmp, &buf);
-    const fixture = try Fixture.start(&posix, path, "", geometry);
-    defer fixture.close();
-    var client = try Client.connect(path, 3);
+    var lab: TestLab = .init();
+    defer lab.deinit();
+    const server = try startServer(&lab, "", geometry);
+    defer TestLab.stopNbd(server);
+    var client = try Client.connect(&lab.nbd_path, 3);
     defer client.close();
     try client.info(7, "", max_payload);
 
     const data: [2 * block]u8 = @splat(0x71);
     try client.write(0, &data, 1, 0);
-    const storage = posix.storage();
+    const storage = lab.posix.storage();
     {
         const file = try storage.openFile("seg-0000000000000001.mf");
         defer storage.closeFile(file) catch @panic("close failed");
@@ -534,8 +484,8 @@ test "one FUA publishes both blocks and a damaged second block fails the entire 
     try client.read(0, &out);
     try testing.expectEqualSlices(u8, data[0..block], &out);
 
-    try fixture.server.shutdown();
-    try fixture.node.shutdown();
-    try testing.expectEqual(1, fixture.volume.manifest.record.generation.value);
-    try testing.expectEqual(2, fixture.volume.frontiers().durable.value);
+    try server.shutdown();
+    try server.node.shutdown();
+    try testing.expectEqual(1, server.node.volume.manifest.record.generation.value);
+    try testing.expectEqual(2, server.node.volume.frontiers().durable.value);
 }

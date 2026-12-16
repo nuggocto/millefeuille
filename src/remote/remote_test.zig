@@ -781,10 +781,14 @@ test "the final page hashes exactly the remaining blocks when filled and cleared
     }
 }
 
-fn firstWrite(gpa: std.mem.Allocator) !void {
+fn flushMixedBatches(gpa: std.mem.Allocator) !void {
     var mock = Mock.init(allocator, io);
     defer mock.deinit();
-    const volume = try Remote.create(gpa, mock.store(), config);
+    var options = config;
+    options.async_compaction = false;
+    options.compact_after_deltas = 2;
+    options.max_inline_head_bytes = 6 * 1024;
+    const volume = try Remote.create(gpa, mock.store(), options);
     defer volume.abandon();
 
     _ = volume.write(1, &a) catch |err| {
@@ -794,10 +798,14 @@ fn firstWrite(gpa: std.mem.Allocator) !void {
         try expectBlock(volume, 1, &Format.zero);
         return err;
     };
+
+    try testing.expectEqual(1, try volume.flush());
+    try writeBatch(volume, 2, &b);
+    try writeBatch(volume, 3, &a);
 }
 
-test "allocation failure during a sparse write leaves the visible prefix unchanged" {
-    try testing.checkAllAllocationFailures(allocator, firstWrite, .{});
+test "allocation failures during sparse writes, mixed flushes and compaction leave no partial writes or leaks" {
+    try testing.checkAllAllocationFailures(allocator, flushMixedBatches, .{});
 }
 
 test "bounded cache spills live blocks, preserves recency across base scans and recovers after a wipe" {

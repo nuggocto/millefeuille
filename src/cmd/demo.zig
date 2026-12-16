@@ -1,4 +1,5 @@
 const std = @import("std");
+const Args = @import("args");
 const mf = @import("millefeuille");
 const LabNode = @import("lab_node.zig");
 const linux = std.os.linux;
@@ -18,29 +19,21 @@ const Options = struct {
     once: bool = false,
     motion: bool = true,
 
-    fn parse(args: []const [:0]const u8) !Options {
+    fn parse(argv: []const [:0]const u8) !Options {
         var options: Options = .{};
-        var i: usize = 0;
-        while (i < args.len) : (i += 1) {
-            const arg = args[i];
-            if (std.mem.eql(u8, arg, "--live")) {
-                options.live = true;
-            } else if (std.mem.eql(u8, arg, "--once")) {
-                options.once = true;
-            } else if (std.mem.eql(u8, arg, "--no-motion")) {
-                options.motion = false;
-            } else if (std.mem.eql(u8, arg, "--theme")) {
-                i += 1;
-                if (i == args.len) return error.MissingTheme;
-                const value = args[i];
-                if (!std.mem.eql(u8, value, "auto") and !std.mem.eql(u8, value, "dark") and !std.mem.eql(u8, value, "light")) {
-                    return error.InvalidTheme;
-                }
-                options.theme = value;
-            } else if (std.mem.eql(u8, arg, "--node") or std.mem.eql(u8, arg, "--tui")) {
-                i += 1;
-                if (i == args.len) return error.MissingPath;
-                if (std.mem.eql(u8, arg, "--node")) options.node = args[i] else options.tui = args[i];
+        var args: Args = .{ .remaining = argv };
+        while (args.next()) |key| {
+            if (key.setFlag("--live", &options.live, true)) continue;
+            if (key.setFlag("--once", &options.once, true)) continue;
+            if (key.setFlag("--no-motion", &options.motion, false)) continue;
+
+            if (key.is("--theme")) {
+                const theme = args.next() orelse return error.MissingTheme;
+                if (!theme.is("auto") and !theme.is("dark") and !theme.is("light")) return error.InvalidTheme;
+                options.theme = theme.text;
+            } else if (key.is("--node") or key.is("--tui")) {
+                const path = args.next() orelse return error.MissingPath;
+                if (key.is("--node")) options.node = path.text else options.tui = path.text;
             } else return error.UnknownOption;
         }
         return options;

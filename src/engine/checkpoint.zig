@@ -345,17 +345,14 @@ fn exerciseCheckpoint(storage: Storage) !void {
     try testing.expectError(error.Corrupt, read(allocator, &lab, first, through));
 }
 
+const test_storage = @import("test_storage.zig");
+
 test "Linux checkpoint verifies identity, framing, map and trailer" {
-    var tmp = testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var posix: @import("storage_posix.zig") = .{ .dir = tmp.dir };
-    try exerciseCheckpoint(posix.storage());
+    try test_storage.runPosix(exerciseCheckpoint);
 }
 
 test "simulated checkpoint verifies identity, framing, map and trailer" {
-    var sim = @import("storage_sim.zig").init(testing.allocator, 17);
-    defer sim.deinit();
-    try exerciseCheckpoint(sim.storage());
+    try test_storage.runSim(17, exerciseCheckpoint);
 }
 
 test "catalog rejects duplicate, out-of-order and future roots and binds the high-water ID" {

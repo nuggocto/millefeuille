@@ -1,4 +1,5 @@
 const std = @import("std");
+const Args = @import("args");
 const linux = std.os.linux;
 const mf = @import("millefeuille");
 
@@ -11,39 +12,33 @@ const Options = struct {
     export_name: []const u8 = "",
     ready_fd: ?linux.fd_t = null,
 
-    fn parse(args: []const [:0]const u8) !Options {
+    fn parse(argv: []const [:0]const u8) !Options {
         var options: Options = .{};
         var geometry_set = false;
-        var index: usize = 0;
-        while (index < args.len) {
-            const flag = args[index];
-            index += 1;
-            if (std.mem.eql(u8, flag, "--init")) {
-                options.initialize = true;
-                continue;
-            }
 
-            if (index == args.len) return error.MissingValue;
-            const value = args[index];
-            index += 1;
-            if (std.mem.eql(u8, flag, "--dir")) {
-                options.dir = value;
-            } else if (std.mem.eql(u8, flag, "--socket")) {
-                options.socket = value;
-            } else if (std.mem.eql(u8, flag, "--nbd-socket")) {
-                options.nbd_socket = value;
-            } else if (std.mem.eql(u8, flag, "--export-name")) {
-                options.export_name = value;
-            } else if (std.mem.eql(u8, flag, "--ready-fd")) {
-                options.ready_fd = try std.fmt.parseUnsigned(linux.fd_t, value, 10);
-            } else if (std.mem.eql(u8, flag, "--blocks")) {
-                options.geometry.block_count = try std.fmt.parseUnsigned(u64, value, 10);
+        var args: Args = .{ .remaining = argv };
+        while (args.next()) |key| {
+            if (key.setFlag("--init", &options.initialize, true)) continue;
+
+            const value = try args.value(.any);
+            if (key.is("--dir")) {
+                options.dir = value.text;
+            } else if (key.is("--socket")) {
+                options.socket = value.text;
+            } else if (key.is("--nbd-socket")) {
+                options.nbd_socket = value.text;
+            } else if (key.is("--export-name")) {
+                options.export_name = value.text;
+            } else if (key.is("--ready-fd")) {
+                options.ready_fd = try value.unsigned(linux.fd_t);
+            } else if (key.is("--blocks")) {
+                options.geometry.block_count = try value.unsigned(u64);
                 geometry_set = true;
-            } else if (std.mem.eql(u8, flag, "--segment-bytes")) {
-                options.geometry.segment_max_bytes = try std.fmt.parseUnsigned(u64, value, 10);
+            } else if (key.is("--segment-bytes")) {
+                options.geometry.segment_max_bytes = try value.unsigned(u64);
                 geometry_set = true;
-            } else if (std.mem.eql(u8, flag, "--capacity-bytes")) {
-                options.geometry.capacity_bytes = try std.fmt.parseUnsigned(u64, value, 10);
+            } else if (key.is("--capacity-bytes")) {
+                options.geometry.capacity_bytes = try value.unsigned(u64);
                 geometry_set = true;
             } else return error.UnknownOption;
         }

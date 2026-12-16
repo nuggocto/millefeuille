@@ -50,50 +50,39 @@ fn validate(path: []const u8) !void {
         std.mem.findScalar(u8, path, 0) != null) return error.InvalidPath;
 }
 
+inline fn dispatch(self: Storage, comptime T: type, comptime name: []const u8, args: anytype) !T {
+    switch (self.backend) {
+        inline else => |backend| return @call(.auto, @field(@TypeOf(backend.*), name), .{backend} ++ args),
+    }
+}
+
 pub fn statPath(self: Storage, path: [:0]const u8) !Stat {
     try validate(path);
-
-    switch (self.backend) {
-        inline else => |backend| return backend.statPath(path),
-    }
+    return self.dispatch(Stat, "statPath", .{path});
 }
 
 pub fn openFile(self: Storage, path: [:0]const u8) !File {
     try validate(path);
-
-    switch (self.backend) {
-        inline else => |backend| return backend.openFile(path),
-    }
+    return self.dispatch(File, "openFile", .{path});
 }
 
 pub fn createFile(self: Storage, path: [:0]const u8) !File {
     try validate(path);
-
-    switch (self.backend) {
-        inline else => |backend| return backend.createFile(path),
-    }
+    return self.dispatch(File, "createFile", .{path});
 }
 
 pub fn pread(self: Storage, file: File, buffer: []u8, offset: u64) !usize {
     if (offset > std.math.maxInt(i64)) return error.FileTooBig;
-
-    switch (self.backend) {
-        inline else => |backend| return backend.pread(file, buffer, offset),
-    }
+    return self.dispatch(usize, "pread", .{ file, buffer, offset });
 }
 
 pub fn pwrite(self: Storage, file: File, bytes: []const u8, offset: u64) !usize {
     if (offset > std.math.maxInt(i64) -| bytes.len) return error.FileTooBig;
-
-    switch (self.backend) {
-        inline else => |backend| return backend.pwrite(file, bytes, offset),
-    }
+    return self.dispatch(usize, "pwrite", .{ file, bytes, offset });
 }
 
 pub fn fsyncFile(self: Storage, file: File) !void {
-    switch (self.backend) {
-        inline else => |backend| return backend.fsyncFile(file),
-    }
+    return self.dispatch(void, "fsyncFile", .{file});
 }
 
 pub fn readExact(self: Storage, file: File, buffer: []u8, offset: u64) !void {
@@ -114,6 +103,19 @@ pub fn writeAll(self: Storage, file: File, bytes: []const u8, offset: u64) !void
     }
 }
 
+pub fn publishFile(self: Storage, staging: [:0]const u8, path: [:0]const u8, bytes: []const u8, charge_on_rename: ?*u64) !void {
+    const file = try self.createFile(staging);
+    {
+        errdefer self.closeFile(file) catch {};
+        try self.writeAll(file, bytes, 0);
+        try requireSync(self.fsyncFile(file));
+    }
+    try self.closeFile(file);
+    try self.rename(staging, path);
+    if (charge_on_rename) |used_bytes| used_bytes.* += bytes.len;
+    try requireSync(self.fsyncDir());
+}
+
 pub fn requireSync(outcome: anytype) !void {
     outcome catch |err| switch (err) {
         error.PowerLoss => return error.PowerLoss,
@@ -123,63 +125,42 @@ pub fn requireSync(outcome: anytype) !void {
 
 pub fn ftruncate(self: Storage, file: File, size: u64) !void {
     if (size > std.math.maxInt(i64)) return error.FileTooBig;
-
-    switch (self.backend) {
-        inline else => |backend| return backend.ftruncate(file, size),
-    }
+    return self.dispatch(void, "ftruncate", .{ file, size });
 }
 
 pub fn fileSize(self: Storage, file: File) !u64 {
-    switch (self.backend) {
-        inline else => |backend| return backend.fileSize(file),
-    }
+    return self.dispatch(u64, "fileSize", .{file});
 }
 
 pub fn closeFile(self: Storage, file: File) !void {
-    switch (self.backend) {
-        inline else => |backend| return backend.closeFile(file),
-    }
+    return self.dispatch(void, "closeFile", .{file});
 }
 
 pub fn rename(self: Storage, from: [:0]const u8, to: [:0]const u8) !void {
     try validate(from);
     try validate(to);
-
-    switch (self.backend) {
-        inline else => |backend| return backend.rename(from, to),
-    }
+    return self.dispatch(void, "rename", .{ from, to });
 }
 
 pub fn unlink(self: Storage, path: [:0]const u8) !void {
     try validate(path);
-
-    switch (self.backend) {
-        inline else => |backend| return backend.unlink(path),
-    }
+    return self.dispatch(void, "unlink", .{path});
 }
 
 pub fn listDir(self: Storage, allocator: std.mem.Allocator) ![]Name {
-    switch (self.backend) {
-        inline else => |backend| return backend.listDir(allocator),
-    }
+    return self.dispatch([]Name, "listDir", .{allocator});
 }
 
 pub fn fsyncDir(self: Storage) !void {
-    switch (self.backend) {
-        inline else => |backend| return backend.fsyncDir(),
-    }
+    return self.dispatch(void, "fsyncDir", .{});
 }
 
 pub fn lockExclusive(self: Storage, file: File) !void {
-    switch (self.backend) {
-        inline else => |backend| return backend.lockExclusive(file),
-    }
+    return self.dispatch(void, "lockExclusive", .{file});
 }
 
 pub fn unlock(self: Storage, file: File) !void {
-    switch (self.backend) {
-        inline else => |backend| return backend.unlock(file),
-    }
+    return self.dispatch(void, "unlock", .{file});
 }
 
 fn testFileOperations(storage: Storage) !void {
@@ -224,17 +205,12 @@ fn testFileOperations(storage: Storage) !void {
     try testing.expectEqual(0, try storage.pread(first, &bytes, 5));
 }
 
-test "Linux positional I/O and directory operations" {
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
+const test_storage = @import("test_storage.zig");
 
-    var posix: @import("storage_posix.zig") = .{ .dir = tmp.dir };
-    try testFileOperations(posix.storage());
+test "Linux positional I/O and directory operations" {
+    try test_storage.runPosix(testFileOperations);
 }
 
 test "simulated positional I/O and directory operations" {
-    var sim = @import("storage_sim.zig").init(std.testing.allocator, 1);
-    defer sim.deinit();
-
-    try testFileOperations(sim.storage());
+    try test_storage.runSim(1, testFileOperations);
 }

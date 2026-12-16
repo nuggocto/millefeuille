@@ -1,9 +1,9 @@
 const std = @import("std");
 const testing = std.testing;
+const TestLab = @import("test_lab.zig");
 const allocator = testing.allocator;
 const types = @import("../engine/types.zig");
 const Lab = @import("../engine/lab.zig");
-const PosixStorage = @import("../engine/storage_posix.zig");
 const Volume = @import("../engine/volume.zig");
 const Reference = @import("../engine/reference.zig");
 const Node = @import("node.zig");
@@ -20,10 +20,6 @@ const seven: types.BlockId = .{ .value = 7 };
 const other: types.BlockId = .{ .value = 3 };
 const a: types.Block = @splat('A');
 const b: types.Block = @splat('B');
-
-fn socketPath(tmp: *const testing.TmpDir, buffer: *[108]u8) ![:0]const u8 {
-    return std.fmt.bufPrintSentinel(buffer, ".zig-cache/tmp/{s}/node.sock", .{tmp.sub_path}, 0);
-}
 
 fn checkViews(client: *Client, reference: *Reference) !void {
     const status = try client.status();
@@ -53,20 +49,16 @@ fn checkViews(client: *Client, reference: *Reference) !void {
 }
 
 test "Unix socket workload and snapshots match the reference across a clean node restart" {
-    var tmp = testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var posix: PosixStorage = .{ .dir = tmp.dir };
-    const storage = posix.storage();
-    var path_buffer: [108]u8 = undefined;
-    const path = try socketPath(&tmp, &path_buffer);
+    var lab: TestLab = .init();
+    defer lab.deinit();
+    const storage = lab.posix.storage();
+    const path = &lab.node_path;
     var reference = try Reference.init(allocator, geometry.block_count);
     defer reference.deinit();
 
     {
-        const volume = try Volume.init(allocator, storage, geometry);
-        defer volume.close() catch @panic("close failed");
-        const node = try Node.init(allocator, testing.io, volume, .{ .socket_path = path });
-        defer node.deinit() catch @panic("node cleanup failed");
+        const node = try lab.start(geometry, .{ .socket_path = path });
+        defer TestLab.stop(node);
         var client = try Client.connect(path);
         defer client.close();
         var prng = std.Random.DefaultPrng.init(432);
@@ -123,61 +115,32 @@ test "Unix socket workload and snapshots match the reference across a clean node
     }
 
     reference.crash();
-    const volume = try Volume.open(allocator, storage);
-    defer volume.close() catch @panic("close failed");
-    const node = try Node.init(allocator, testing.io, volume, .{ .socket_path = path });
-    defer node.deinit() catch @panic("node cleanup failed");
+    const node = try lab.start(null, .{ .socket_path = path });
+    defer TestLab.stop(node);
     var client = try Client.connect(path);
     defer client.close();
     try checkViews(&client, &reference);
 }
 
-const Gate = struct {
-    posix: PosixStorage,
-    entered: std.Io.Event = .unset,
-    unblocked: std.Io.Event = .unset,
-
-    fn observe(posix: *PosixStorage, _: Socket.File, event: PosixStorage.Event) error{InputOutput}!void {
-        if (event != .before_sync) return;
-        const self: *Gate = @fieldParentPtr("posix", posix);
-        self.entered.set(testing.io);
-        self.unblocked.waitUncancelable(testing.io);
-    }
-
-    fn wait(self: *Gate) !void {
-        try self.entered.waitTimeout(testing.io, .{
-            .duration = .{ .clock = .awake, .raw = .fromSeconds(5) },
-        });
-    }
-
-    fn release(self: *Gate) void {
-        self.unblocked.set(testing.io);
-    }
-};
-
 test "a socket timeout disconnects while the executor retains queued direct write buffers" {
-    var tmp = testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var gate: Gate = .{ .posix = .{ .dir = tmp.dir } };
-    var path_buffer: [108]u8 = undefined;
-    const path = try socketPath(&tmp, &path_buffer);
-    const volume = try Volume.init(allocator, gate.posix.storage(), geometry);
-    defer volume.close() catch @panic("close failed");
-    gate.posix.observe = Gate.observe;
-    const node = try Node.init(allocator, testing.io, volume, .{
+    var lab: TestLab = .init();
+    defer lab.deinit();
+    const path = &lab.node_path;
+    const node = try lab.start(geometry, .{
         .socket_path = path,
         .max_in_flight = 2,
         .max_connections = 2,
     });
-    defer node.deinit() catch @panic("node cleanup failed");
-    defer gate.release();
+    defer TestLab.stop(node);
+    lab.blockSync();
+    defer lab.releaseSync();
 
     var client = try Client.connect(path);
     defer client.close();
     _ = try client.status();
     client.timeout_ns = 10 * std.time.ns_per_ms;
     try testing.expectError(error.OutcomeUnknown, client.fuaWrite(seven, &a));
-    try gate.wait();
+    try lab.waitForSync();
     try testing.expectError(error.ConnectionClosed, client.status());
 
     var queued: Protocol.Operation = .{ .fua_write = .{ .block_id = other, .data = b } };
@@ -188,7 +151,7 @@ test "a socket timeout disconnects while the executor retains queued direct writ
     var healthy = try Client.connect(path);
     defer healthy.close();
     try testing.expectError(error.QueueFull, healthy.status());
-    gate.release();
+    lab.releaseSync();
     node.waitIdle();
 
     const status = try healthy.status();
@@ -214,20 +177,16 @@ const Shutdown = struct {
 };
 
 test "shutdown rejects new work and waits for blocked and queued writes before restart" {
-    var tmp = testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var gate: Gate = .{ .posix = .{ .dir = tmp.dir } };
-    var path_buffer: [108]u8 = undefined;
-    const path = try socketPath(&tmp, &path_buffer);
-    const storage = gate.posix.storage();
+    var lab: TestLab = .init();
+    defer lab.deinit();
+    const path = &lab.node_path;
+    const storage = lab.posix.storage();
 
     {
-        const volume = try Volume.init(allocator, storage, geometry);
-        defer volume.close() catch @panic("volume close failed");
-        gate.posix.observe = Gate.observe;
-        const node = try Node.init(allocator, testing.io, volume, .{ .socket_path = path, .max_in_flight = 2 });
-        defer node.deinit() catch @panic("node cleanup failed");
-        defer gate.release();
+        const node = try lab.start(geometry, .{ .socket_path = path, .max_in_flight = 2 });
+        defer TestLab.stop(node);
+        lab.blockSync();
+        defer lab.releaseSync();
 
         var idle = try Client.connect(path);
         defer idle.close();
@@ -238,17 +197,17 @@ test "shutdown rejects new work and waits for blocked and queued writes before r
         const first: Protocol.Operation = .{ .fua_write = .{ .block_id = seven, .data = a } };
         const second: Protocol.Operation = .{ .fua_write = .{ .block_id = other, .data = b } };
         try testing.expectError(error.OutcomeUnknown, node.submit(first, timeout));
-        try gate.wait();
+        try lab.waitForSync();
         try testing.expectError(error.OutcomeUnknown, node.submit(second, timeout));
 
         var shutdown: Shutdown = .{ .node = node };
         const thread = try std.Thread.spawn(.{}, Shutdown.run, .{&shutdown});
         defer thread.join();
-        defer gate.release();
+        defer lab.releaseSync();
         node.waitForShutdown();
         try testing.expectError(error.ShuttingDown, node.submit(.flush, null));
         try testing.expect(!shutdown.done.isSet());
-        gate.release();
+        lab.releaseSync();
         shutdown.done.waitUncancelable(testing.io);
         try testing.expectError(error.FileNotFound, storage.statPath("node.sock"));
     }
@@ -264,15 +223,11 @@ test "shutdown rejects new work and waits for blocked and queued writes before r
 }
 
 test "bad frames close the offending connection and leave a healthy client usable" {
-    var tmp = testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var posix: PosixStorage = .{ .dir = tmp.dir };
-    var path_buffer: [108]u8 = undefined;
-    const path = try socketPath(&tmp, &path_buffer);
-    const volume = try Volume.init(allocator, posix.storage(), geometry);
-    defer volume.close() catch @panic("close failed");
-    const node = try Node.init(allocator, testing.io, volume, .{ .socket_path = path });
-    defer node.deinit() catch @panic("node cleanup failed");
+    var lab: TestLab = .init();
+    defer lab.deinit();
+    const path = &lab.node_path;
+    const node = try lab.start(geometry, .{ .socket_path = path });
+    defer TestLab.stop(node);
     var client = try Client.connect(path);
     defer client.close();
     _ = try client.fuaWrite(seven, &a);
@@ -326,12 +281,10 @@ test "bad frames close the offending connection and leave a healthy client usabl
 }
 
 test "connection limits refuse excess clients and a failed bind preserves the owner" {
-    var tmp = testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var posix: PosixStorage = .{ .dir = tmp.dir };
-    var path_buffer: [108]u8 = undefined;
-    const path = try socketPath(&tmp, &path_buffer);
-    const volume = try Volume.init(allocator, posix.storage(), geometry);
+    var lab: TestLab = .init();
+    defer lab.deinit();
+    const path = &lab.node_path;
+    const volume = try Volume.init(allocator, lab.posix.storage(), geometry);
     defer volume.close() catch @panic("close failed");
     try testing.expectError(error.InvalidConfig, Node.init(allocator, testing.io, volume, .{ .max_in_flight = 0 }));
     const config: Node.Config = .{ .socket_path = path, .max_connections = 1 };
@@ -353,21 +306,17 @@ test "connection limits refuse excess clients and a failed bind preserves the ow
 }
 
 test "wire shutdown bypasses a full queue and an admitted socket write still receives its reply" {
-    var tmp = testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var gate: Gate = .{ .posix = .{ .dir = tmp.dir } };
-    var path_buffer: [108]u8 = undefined;
-    const path = try socketPath(&tmp, &path_buffer);
-    const volume = try Volume.init(allocator, gate.posix.storage(), geometry);
-    defer volume.close() catch @panic("close failed");
-    gate.posix.observe = Gate.observe;
-    const node = try Node.init(allocator, testing.io, volume, .{
+    var lab: TestLab = .init();
+    defer lab.deinit();
+    const path = &lab.node_path;
+    const node = try lab.start(geometry, .{
         .socket_path = path,
         .max_in_flight = 1,
         .max_connections = 2,
     });
-    defer node.deinit() catch @panic("node cleanup failed");
-    defer gate.release();
+    defer TestLab.stop(node);
+    lab.blockSync();
+    defer lab.releaseSync();
 
     const writer = try Socket.connect(path);
     defer Socket.close(writer);
@@ -381,11 +330,11 @@ test "wire shutdown bypasses a full queue and an admitted socket write still rec
         .operation = .{ .fua_write = .{ .block_id = seven, .data = b } },
     };
     try Socket.sendAll(writer, Protocol.encodeRequest(&buffer, &request), false);
-    try gate.wait();
+    try lab.waitForSync();
     try testing.expectError(error.QueueFull, control.flush());
     try control.shutdown();
     try testing.expectError(error.ShuttingDown, node.submit(.status, null));
-    gate.release();
+    lab.releaseSync();
 
     const bytes = try Socket.receiveFrame(writer, &buffer, .{ .response = .fua_write }, std.time.ns_per_s);
     const response = try Protocol.decodeResponse(bytes, .fua_write);
@@ -394,7 +343,7 @@ test "wire shutdown bypasses a full queue and an admitted socket write still rec
     try testing.expectEqual(1, response.result.sequence.value);
 
     try node.shutdown();
-    try testing.expectEqual(1, volume.frontiers().durable.value);
+    try testing.expectEqual(1, node.volume.frontiers().durable.value);
 }
 
 fn startNode(memory: std.mem.Allocator, volume: *Volume, path: []const u8) !void {
@@ -404,12 +353,10 @@ fn startNode(memory: std.mem.Allocator, volume: *Volume, path: []const u8) !void
 }
 
 test "failed starts release allocations and leave an existing socket untouched" {
-    var tmp = testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var posix: PosixStorage = .{ .dir = tmp.dir };
-    var path_buffer: [108]u8 = undefined;
-    const path = try socketPath(&tmp, &path_buffer);
-    const volume = try Volume.init(allocator, posix.storage(), geometry);
+    var lab: TestLab = .init();
+    defer lab.deinit();
+    const path = &lab.node_path;
+    const volume = try Volume.init(allocator, lab.posix.storage(), geometry);
     defer volume.close() catch @panic("close failed");
 
     {
@@ -421,14 +368,13 @@ test "failed starts release allocations and leave an existing socket untouched" 
     }
 
     try testing.checkAllAllocationFailures(allocator, startNode, .{ volume, path });
-    try testing.expectError(error.FileNotFound, posix.storage().statPath("node.sock"));
+    try testing.expectError(error.FileNotFound, lab.posix.storage().statPath("node.sock"));
 }
 
 test "a bounded observer stops waiting for a silent Unix socket" {
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var buffer: [108]u8 = undefined;
-    const path = try socketPath(&tmp, &buffer);
+    var lab: TestLab = .init();
+    defer lab.deinit();
+    const path = &lab.node_path;
     const listener = try Socket.Listener.listen(path, 1);
     defer listener.deinit() catch @panic("listener cleanup failed");
 
@@ -439,10 +385,9 @@ test "a bounded observer stops waiting for a silent Unix socket" {
 }
 
 test "status observes an active relocation, a read pin and the sealed checkpoint" {
-    var tmp = testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var posix: PosixStorage = .{ .dir = tmp.dir };
-    const volume = try Volume.init(allocator, posix.storage(), geometry);
+    var lab: TestLab = .init();
+    defer lab.deinit();
+    const volume = try Volume.init(allocator, lab.posix.storage(), geometry);
     defer volume.close() catch @panic("close failed");
 
     _ = try volume.write(seven, &a);
@@ -456,8 +401,7 @@ test "status observes an active relocation, a read pin and the sealed checkpoint
     try testing.expectEqual(.copied, try volume.stepCompactionWithEpoch(.{ .value = 7 }));
     try testing.expectEqual(.relocated, try volume.stepCompactionWithEpoch(.{ .value = 7 }));
 
-    var buffer: [108]u8 = undefined;
-    const path = try socketPath(&tmp, &buffer);
+    const path = &lab.node_path;
     const node = try Node.init(allocator, testing.io, volume, .{ .socket_path = path });
     defer node.deinit() catch @panic("node cleanup failed");
     var client = try Client.connect(path);

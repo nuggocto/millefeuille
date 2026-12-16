@@ -1,4 +1,5 @@
 const std = @import("std");
+const Args = @import("args");
 const mf = @import("millefeuille");
 const Vfs = @import("sqlite");
 const c = Vfs.c;
@@ -35,90 +36,66 @@ const Options = struct {
     fence_s3: bool = false,
     fault_seeds: usize = 0,
     delay_ms: u32 = 0,
-    endpoint: ?[]const u8 = null,
-    bucket: ?[]const u8 = null,
-    prefix: ?[]const u8 = null,
+    s3: @import("s3.zig") = .{},
     timeout_ms: ?u32 = null,
     keep: bool = false,
 
-    fn parse(args: []const [:0]const u8) !Options {
-        const eql = std.mem.eql;
-        const number = std.fmt.parseInt;
+    fn keepObjects(self: Options) bool {
+        return self.keep and !self.probe_s3 and !self.fence_s3;
+    }
+
+    fn parse(argv: []const [:0]const u8) !Options {
         var options: Options = .{};
         var mock = false;
-        var i: usize = 0;
-        while (i < args.len) {
-            const key = args[i];
-            i += 1;
-            if (eql(u8, key, "--keep-objects")) {
-                options.keep = true;
-                continue;
-            }
-            if (eql(u8, key, "--probe-s3")) {
-                options.probe_s3 = true;
-                continue;
-            }
-            if (eql(u8, key, "--fence-s3")) {
-                options.fence_s3 = true;
-                continue;
-            }
-            if (eql(u8, key, "--sync-compaction")) {
-                options.async_compaction = false;
-                continue;
-            }
-            if (eql(u8, key, "--mock")) {
-                mock = true;
-                continue;
-            }
 
-            if (i == args.len or args[i].len == 0) return error.MissingValue;
-            const value = args[i];
-            i += 1;
-            if (eql(u8, key, "--mode")) {
-                if (eql(u8, value, "wal")) {
+        var args: Args = .{ .remaining = argv };
+        while (args.next()) |key| {
+            if (key.setFlag("--keep-objects", &options.keep, true)) continue;
+            if (key.setFlag("--probe-s3", &options.probe_s3, true)) continue;
+            if (key.setFlag("--fence-s3", &options.fence_s3, true)) continue;
+            if (key.setFlag("--sync-compaction", &options.async_compaction, false)) continue;
+            if (key.setFlag("--mock", &mock, true)) continue;
+
+            const value = try args.value(.nonempty);
+            if (key.is("--mode")) {
+                if (value.is("wal")) {
                     options.mode = .wal_exclusive;
-                } else if (eql(u8, value, "delete")) {
+                } else if (value.is("delete")) {
                     options.mode = .delete_extra;
                 } else return error.InvalidMode;
-            } else if (eql(u8, key, "--ops")) {
-                options.ops = try number(usize, value, 10);
-            } else if (eql(u8, key, "--wipes")) {
-                options.wipes = try number(usize, value, 10);
-            } else if (eql(u8, key, "--seed")) {
-                options.seed = try number(u64, value, 10);
-            } else if (eql(u8, key, "--blocks")) {
-                options.blocks = try number(u32, value, 10);
-            } else if (eql(u8, key, "--compact-after")) {
-                options.compact_after = try number(usize, value, 10);
-            } else if (eql(u8, key, "--cache-bytes")) {
-                options.cache_bytes = try number(usize, value, 10);
-            } else if (eql(u8, key, "--payload-bytes")) {
-                options.payload_bytes = try number(usize, value, 10);
-            } else if (eql(u8, key, "--fault-seeds")) {
-                options.fault_seeds = try number(usize, value, 10);
-            } else if (eql(u8, key, "--delay-ms")) {
-                options.delay_ms = try number(u32, value, 10);
-            } else if (eql(u8, key, "--s3-endpoint")) {
-                options.endpoint = value;
-            } else if (eql(u8, key, "--bucket")) {
-                options.bucket = value;
-            } else if (eql(u8, key, "--prefix")) {
-                options.prefix = value;
-            } else if (eql(u8, key, "--timeout-ms")) {
-                options.timeout_ms = try number(u32, value, 10);
-            } else return error.UnknownOption;
+            } else if (key.is("--ops")) {
+                options.ops = try value.number(usize);
+            } else if (key.is("--wipes")) {
+                options.wipes = try value.number(usize);
+            } else if (key.is("--seed")) {
+                options.seed = try value.number(u64);
+            } else if (key.is("--blocks")) {
+                options.blocks = try value.number(u32);
+            } else if (key.is("--compact-after")) {
+                options.compact_after = try value.number(usize);
+            } else if (key.is("--cache-bytes")) {
+                options.cache_bytes = try value.number(usize);
+            } else if (key.is("--payload-bytes")) {
+                options.payload_bytes = try value.number(usize);
+            } else if (key.is("--fault-seeds")) {
+                options.fault_seeds = try value.number(usize);
+            } else if (key.is("--delay-ms")) {
+                options.delay_ms = try value.number(u32);
+            } else if (key.is("--timeout-ms")) {
+                options.timeout_ms = try value.number(u32);
+            } else try options.s3.set(key.text, value.text);
         }
 
         if (options.ops == 0 or options.wipes > options.ops or options.compact_after == 0 or options.blocks < 2)
             return error.InvalidSchedule;
         if (@as(u8, @intFromBool(options.probe_s3)) + @intFromBool(options.fence_s3) + @intFromBool(options.fault_seeds != 0) > 1)
             return error.InvalidSchedule;
-        if (options.fault_seeds != 0 and options.endpoint != null)
+        if (options.fault_seeds != 0 and options.s3.endpoint != null)
             return error.InvalidS3Options;
-        if (options.endpoint != null) {
-            if (mock or options.delay_ms != 0 or options.bucket == null or options.prefix == null or options.timeout_ms == 0)
+        if (options.s3.endpoint != null) {
+            if (mock or options.delay_ms != 0 or options.s3.bucket == null or options.s3.prefix == null or options.timeout_ms == 0)
                 return error.InvalidS3Options;
-        } else if (options.probe_s3 or options.keep or options.bucket != null or options.prefix != null or options.timeout_ms != null)
+        } else if (options.probe_s3 or options.keep or options.s3.bucket != null or options.s3.prefix != null or options.timeout_ms != null)
             return error.MissingEndpoint;
         return options;
     }
@@ -521,15 +498,14 @@ fn runFaultSeeds(allocator: Allocator, io: Io, options: Options) !void {
         defer mock.deinit();
 
         var expected: [blocks]mf.types.Block = @splat(@splat(0));
-        var owner_id: u64 = 1;
-        const async_compact = (seed % 2) == 0;
-        var remote: ?*mf.Remote = try mf.Remote.create(allocator, mock.store(), .{
+        var config: mf.Remote.Config = .{
             .volume_id = seed + 1,
-            .owner_id = owner_id,
+            .owner_id = 1,
             .block_count = blocks,
             .compact_after_deltas = 4,
-            .async_compaction = async_compact,
-        });
+            .async_compaction = seed % 2 == 0,
+        };
+        var remote: ?*mf.Remote = try mf.Remote.create(allocator, mock.store(), config);
         defer if (remote) |active| active.abandon();
 
         for (0..steps_per_seed) |step| {
@@ -549,14 +525,8 @@ fn runFaultSeeds(allocator: Allocator, io: Io, options: Options) !void {
                 mock.inject(.fail_next_get, null);
                 get_errors += 1;
             } else if (action == 3) {
-                owner_id += 1;
-                const rival = try mf.Remote.takeover(allocator, mock.store(), .{
-                    .volume_id = seed + 1,
-                    .owner_id = owner_id,
-                    .block_count = blocks,
-                    .compact_after_deltas = 4,
-                    .async_compaction = async_compact,
-                });
+                config.owner_id += 1;
+                const rival = try mf.Remote.takeover(allocator, mock.store(), config);
                 rival.abandon();
                 stale_races += 1;
                 takeovers += 1;
@@ -579,14 +549,8 @@ fn runFaultSeeds(allocator: Allocator, io: Io, options: Options) !void {
 
                 remote.?.abandon();
                 remote = null;
-                owner_id += 1;
-                remote = try mf.Remote.takeover(allocator, mock.store(), .{
-                    .volume_id = seed + 1,
-                    .owner_id = owner_id,
-                    .block_count = blocks,
-                    .compact_after_deltas = 4,
-                    .async_compaction = async_compact,
-                });
+                config.owner_id += 1;
+                remote = try mf.Remote.takeover(allocator, mock.store(), config);
                 takeovers += 1;
 
                 var actual: mf.types.Block = undefined;
@@ -605,14 +569,8 @@ fn runFaultSeeds(allocator: Allocator, io: Io, options: Options) !void {
 
         remote.?.abandon();
         remote = null;
-        owner_id += 1;
-        remote = try mf.Remote.takeover(allocator, mock.store(), .{
-            .volume_id = seed + 1,
-            .owner_id = owner_id,
-            .block_count = blocks,
-            .compact_after_deltas = 4,
-            .async_compaction = async_compact,
-        });
+        config.owner_id += 1;
+        remote = try mf.Remote.takeover(allocator, mock.store(), config);
         takeovers += 1;
 
         var actual: mf.types.Block = undefined;
@@ -649,7 +607,7 @@ fn execute(allocator: Allocator, inner: Store, options: Options) !void {
         fenceS3(allocator, drill.store(), options)
     else
         run(allocator, drill.store(), options);
-    try drill.finish(options.keep and !options.probe_s3 and !options.fence_s3);
+    try drill.finish(options.keepObjects());
     try result;
 }
 
@@ -675,30 +633,18 @@ pub fn main(init: std.process.Init) !void {
     });
 
     const allocator = if (@import("builtin").mode == .debug) init.gpa else std.heap.c_allocator;
-    const endpoint = options.endpoint orelse {
+    if (options.s3.endpoint == null) {
         var mock = mf.MockRemoteStore.init(allocator, init.io);
         defer mock.deinit();
         defer report(mock.stats());
         return execute(allocator, mock.store(), options);
-    };
+    }
 
-    const namespace = try mf.R2.Namespace.init(options.bucket.?, options.prefix.?);
+    const namespace = try mf.R2.Namespace.init(options.s3.bucket.?, options.s3.prefix.?);
     const name = try randomName(init.io);
     const prefix = try std.mem.concat(arena, u8, &.{ namespace.prefix, "/", &name });
-    print("S3 prefix {s}/{s}/ keep_objects={}\n", .{ namespace.bucket, prefix, options.keep and !options.probe_s3 and !options.fence_s3 });
-    const env = init.environ_map;
-    var backend = try mf.R2.S3Store.init(.{
-        .allocator = allocator,
-        .io = init.io,
-        .endpoint = endpoint,
-        .bucket = namespace.bucket,
-        .prefix = prefix,
-        .access_key_id = env.get("R2_ACCESS_KEY_ID") orelse return error.MissingAccessKey,
-        .secret_access_key = env.get("R2_SECRET_ACCESS_KEY") orelse return error.MissingSecretKey,
-        .session_token = env.get("R2_SESSION_TOKEN"),
-        .region = env.get("R2_REGION") orelse "auto",
-        .timeout_ms = options.timeout_ms,
-    });
+    print("S3 prefix {s}/{s}/ keep_objects={}\n", .{ namespace.bucket, prefix, options.keepObjects() });
+    var backend = try options.s3.open(allocator, init.io, init.environ_map, prefix, options.timeout_ms);
     defer backend.deinit();
     defer report(backend.stats);
     try execute(allocator, backend.remoteStore(), options);

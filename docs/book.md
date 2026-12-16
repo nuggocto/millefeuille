@@ -105,6 +105,12 @@ the authority and coordinate it with write admission.
    epoch. Passing `null` skips the owner check. Verify the grant and
    adopt it on the affected volumes before resuming writes.
 
+The authority, replica state and local backup store all use
+`Storage.publishFile`. It writes and syncs a staging file, closes it,
+renames it into place and syncs the directory. A bounded volume counts
+a new replica state file at rename, even if the directory sync fails.
+Replacing that fixed-size file leaves the byte count unchanged.
+
 After a failed publication, reopen the authority and compare `current`
 and `lastEpoch` with the local fence. A lease change and local adoption
 commit independently. See [the ownership and recovery rules](decisions/0009-write-epochs-and-authority.md).
@@ -340,6 +346,11 @@ frames that the current base does not cover. When a new frame exceeds
 the remaining budget, the writer uploads it separately before updating
 the head. Set `max_inline_head_bytes = 0` to force this two-PUT path for
 new deltas. Each batch needs at most one upload before the head.
+
+A batch borrows retained inline frames from the current head until the
+writer confirms publication. The new head then takes ownership of those
+frames and any new inline frame. If publication fails, the writer frees
+the batch's new buffers and keeps the previous head intact.
 
 With `compact_after_deltas = N` (default 8), a worker starts at N external
 deltas or 4N total deltas. Inline frames cost no extra GETs. The total
@@ -1002,8 +1013,10 @@ for that signal with `node.waitForShutdown()` or initiate it locally with
 and joins. Stop external submitters before freeing the node. Close the
 volume last. Flush before shutdown if ordinary writes must survive restart.
 
-The socket tests use private temporary directories and pause real file
-syncs to exercise timeouts, saturation, disconnects and shutdown. See
+The binary and NBD socket tests share [TestLab](../src/node/test_lab.zig).
+Each lab keeps its temporary directory across node restarts. Tests can
+pause a write just before `fsync` to exercise timeouts, queue saturation,
+disconnects and shutdown. See
 [the wire format](decisions/0007-local-node-protocol-and-workers.md) for
 field offsets, operation tags and result codes.
 
@@ -1149,8 +1162,12 @@ returns caller-owned handles. Close them with `closeFile` and free the
 array returned by `listDir` with the supplied allocator. The caller must
 keep the backend alive while using its storage interface.
 
-`SimStorage.init` takes an allocator and a seed. Every storage call advances
-the step counter before the operation. Set `crash_at`, `tear_at`, or
+[`Storage`](../src/engine/storage.zig) checks paths and offsets before
+dispatching each operation to the selected backend. A rejected path or
+offset therefore consumes no simulator step.
+
+`SimStorage.init` takes an allocator and a seed. The simulator advances
+the step counter before each operation. Set `crash_at`, `tear_at`, or
 `fail_sync_at` to an absolute step. A tear persists a prefix chosen by the
 seed or by `tear_after_bytes`. A crash invalidates open handles and restores
 the last synced directory. With `reorder_on_crash`, a seeded subset of

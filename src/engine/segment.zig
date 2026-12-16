@@ -428,30 +428,22 @@ fn exerciseDamage(storage: Storage) !void {
     try testing.expectError(error.Truncated, scan(&lab, first_id, active.offset));
 }
 
+const test_storage = @import("test_storage.zig");
+
 test "Linux appends, verifies reads and rotates at the seal reserve" {
-    var tmp = testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var posix: @import("storage_posix.zig") = .{ .dir = tmp.dir };
-    try exerciseSegments(posix.storage());
+    try test_storage.runPosix(exerciseSegments);
 }
 
 test "Linux detects damaged payloads, stale seal digests and truncated tails" {
-    var tmp = testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var posix: @import("storage_posix.zig") = .{ .dir = tmp.dir };
-    try exerciseDamage(posix.storage());
+    try test_storage.runPosix(exerciseDamage);
 }
 
 test "simulator appends, verifies reads and rotates at the seal reserve" {
-    var sim = @import("storage_sim.zig").init(testing.allocator, 17);
-    defer sim.deinit();
-    try exerciseSegments(sim.storage());
+    try test_storage.runSim(17, exerciseSegments);
 }
 
 test "simulator detects damaged payloads, stale seal digests and truncated tails" {
-    var sim = @import("storage_sim.zig").init(testing.allocator, 31);
-    defer sim.deinit();
-    try exerciseDamage(sim.storage());
+    try test_storage.runSim(31, exerciseDamage);
 }
 
 test "power loss before the directory sync loses the segment entry" {

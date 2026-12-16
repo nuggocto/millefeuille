@@ -151,15 +151,7 @@ fn publish(self: *Authority, entries: []const Entry) !void {
     std.mem.writeInt(u32, bytes[end..][0..4], Crc32c.hash(bytes[0..end]), .little);
 
     errdefer self.failed = true;
-    const file = try self.storage.createFile(staging);
-    {
-        errdefer self.storage.closeFile(file) catch {};
-        try self.storage.writeAll(file, bytes, 0);
-        try Storage.requireSync(self.storage.fsyncFile(file));
-    }
-    try self.storage.closeFile(file);
-    try self.storage.rename(staging, path);
-    try Storage.requireSync(self.storage.fsyncDir());
+    try self.storage.publishFile(staging, path, bytes, null);
 }
 
 fn find(self: *const Authority, volume_id: VolumeId) ?Entry {

@@ -80,26 +80,17 @@ pub fn store(self: State, volume: *Volume) !void {
     std.mem.writeInt(u64, bytes[32..40], self.durable_seq, .little);
     std.mem.writeInt(u32, bytes[44..48], Crc.hash(bytes[0..44]), .little);
 
-    var growth: u64 = 0;
+    var charge_on_rename: ?*u64 = null;
     if (volume.lab.geometry.capacity_bytes != 0) {
         const status = Capacity.limits(volume.lab.geometry, volume.used_bytes);
         try status.admit(bytes.len, .maintenance);
         if (storage.statPath(path)) |_| {} else |err| switch (err) {
-            error.FileNotFound => growth = bytes.len,
+            error.FileNotFound => charge_on_rename = &volume.used_bytes,
             else => return err,
         }
     }
 
-    const file = try storage.createFile(staging);
-    {
-        errdefer storage.closeFile(file) catch {};
-        try storage.writeAll(file, &bytes, 0);
-        try Storage.requireSync(storage.fsyncFile(file));
-    }
-    try storage.closeFile(file);
-    try storage.rename(staging, path);
-    volume.used_bytes += growth;
-    try Storage.requireSync(storage.fsyncDir());
+    try storage.publishFile(staging, path, &bytes, charge_on_rename);
 }
 
 pub fn promote(volume: *Volume, epoch: types.WriteEpoch) !void {

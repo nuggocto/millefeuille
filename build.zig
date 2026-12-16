@@ -33,168 +33,83 @@ pub fn build(b: *std.Build) void {
             .{ .name = "sqlite3", .module = bindings.createModule() },
         },
     });
-    const wipe_options: std.Build.ExecutableOptions = .{
-        .name = "millefeuille-wipe-drill",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/cmd/wipe_drill.zig"),
-            .target = target,
-            .optimize = optimize,
-            .strip = strip,
-            .imports = &.{
-                .{ .name = "millefeuille", .module = module },
-                .{ .name = "sqlite", .module = sqlite },
-            },
-        }),
-    };
-    b.installArtifact(b.addExecutable(wipe_options));
-
-    const bench_options: std.Build.ExecutableOptions = .{
-        .name = "millefeuille-bench",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/cmd/bench.zig"),
-            .target = target,
-            .optimize = optimize,
-            .strip = strip,
-            .imports = &.{.{ .name = "millefeuille", .module = module }},
-        }),
-    };
-    b.installArtifact(b.addExecutable(bench_options));
-    const bench_tests = b.addTest(.{ .name = "bench-tests", .root_module = bench_options.root_module });
-
-    const node_options: std.Build.ExecutableOptions = .{
-        .name = "millefeuille-node",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/cmd/node.zig"),
-            .target = target,
-            .optimize = optimize,
-            .strip = strip,
-            .imports = &.{.{ .name = "millefeuille", .module = module }},
-        }),
-    };
-    const node = b.addExecutable(node_options);
-    b.installArtifact(node);
-
-    const vaxis = b.dependency("vaxis", .{ .target = target, .optimize = optimize });
-    const tui_options: std.Build.ExecutableOptions = .{
-        .name = "millefeuille-tui",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/tui/main.zig"),
-            .target = target,
-            .optimize = optimize,
-            .strip = strip,
-            .imports = &.{
-                .{ .name = "millefeuille", .module = module },
-                .{ .name = "vaxis", .module = vaxis.module("vaxis") },
-            },
-        }),
-    };
-    const tui = b.addExecutable(tui_options);
-    b.installArtifact(tui);
-
-    const demo_options: std.Build.ExecutableOptions = .{
-        .name = "millefeuille-demo",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/cmd/demo.zig"),
-            .target = target,
-            .optimize = optimize,
-            .strip = strip,
-            .imports = &.{.{ .name = "millefeuille", .module = module }},
-        }),
-    };
-    b.installArtifact(b.addExecutable(demo_options));
-
-    const drill_options: std.Build.ExecutableOptions = .{
-        .name = "millefeuille-r2-drill",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/cmd/r2_drill.zig"),
-            .target = target,
-            .optimize = optimize,
-            .strip = strip,
-            .imports = &.{.{ .name = "millefeuille", .module = module }},
-        }),
-    };
-    b.installArtifact(b.addExecutable(drill_options));
-
-    const interop_options: std.Build.ExecutableOptions = .{
-        .name = "millefeuille-nbd-interop",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/cmd/nbd_interop.zig"),
-            .target = target,
-            .optimize = optimize,
-            .strip = strip,
-            .imports = &.{.{ .name = "millefeuille", .module = module }},
-        }),
-    };
-    b.installArtifact(b.addExecutable(interop_options));
-
-    const crash_module = b.createModule(.{
-        .root_source_file = b.path("src/cmd/crash_lab.zig"),
-        .strip = strip,
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{.{ .name = "millefeuille", .module = module }},
-    });
-    const crash_options: std.Build.ExecutableOptions = .{
-        .name = "millefeuille-crash-lab",
-        .root_module = crash_module,
-    };
-
-    const smoke_options: std.Build.ExecutableOptions = .{
-        .name = "millefeuille-node-smoke",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/cmd/node_smoke.zig"),
-            .target = target,
-            .optimize = optimize,
-            .strip = strip,
-            .imports = &.{.{ .name = "millefeuille", .module = module }},
-        }),
-    };
-
-    const tests = b.addTest(.{ .name = "engine-tests", .root_module = module });
-    const tui_tests = b.addTest(.{ .name = "tui-tests", .root_module = tui_options.root_module });
-    const interop_tests = b.addTest(.{ .name = "interop-tests", .root_module = interop_options.root_module });
-    const sqlite_tests = b.addTest(.{ .name = "sqlite-tests", .root_module = sqlite });
-    const wipe_tests = b.addTest(.{ .name = "wipe-tests", .root_module = wipe_options.root_module });
 
     const check = b.step("check", "Check the library, node, TUI, tests and crash lab without emitting binaries");
-    check.dependOn(&tests.step);
-    check.dependOn(&b.addExecutable(smoke_options).step);
-    check.dependOn(&b.addExecutable(node_options).step);
-    check.dependOn(&b.addExecutable(tui_options).step);
-    check.dependOn(&tui_tests.step);
-    check.dependOn(&b.addExecutable(demo_options).step);
-    check.dependOn(&b.addExecutable(drill_options).step);
-    check.dependOn(&b.addExecutable(interop_options).step);
-    check.dependOn(&interop_tests.step);
-    check.dependOn(&b.addExecutable(crash_options).step);
+    const args = b.createModule(.{ .root_source_file = b.path("src/cmd/args.zig") });
+    const commands: Commands = .{
+        .b = b,
+        .check = check,
+        .defaults = .{
+            .target = target,
+            .optimize = optimize,
+            .strip = strip,
+            .imports = &.{
+                .{ .name = "millefeuille", .module = module },
+                .{ .name = "args", .module = args },
+            },
+        },
+    };
+    const wipe = commands.executable("wipe-drill", "src/cmd/wipe_drill.zig");
+    wipe.root_module.addImport("sqlite", sqlite);
 
-    check.dependOn(&sqlite_tests.step);
-    check.dependOn(&b.addExecutable(wipe_options).step);
-    check.dependOn(&b.addExecutable(bench_options).step);
-    check.dependOn(&bench_tests.step);
+    const vaxis = b.dependency("vaxis", .{ .target = target, .optimize = optimize });
+    const tui = commands.executable("tui", "src/tui/main.zig");
+    tui.root_module.addImport("vaxis", vaxis.module("vaxis"));
 
-    check.dependOn(&wipe_tests.step);
-    const wipe_run = b.addRunArtifact(wipe_tests);
+    const node = commands.executable("node", "src/cmd/node.zig");
+    const bench = commands.executable("bench", "src/cmd/bench.zig");
+    const demo = commands.executable("demo", "src/cmd/demo.zig");
+    const drill = commands.executable("r2-drill", "src/cmd/r2_drill.zig");
+    const interop = commands.executable("nbd-interop", "src/cmd/nbd_interop.zig");
+    const crash = commands.executable("crash-lab", "src/cmd/crash_lab.zig");
+    const smoke = commands.executable("node-smoke", "src/cmd/node_smoke.zig");
 
-    const sqlite_run = b.addRunArtifact(sqlite_tests);
+    for ([_]*std.Build.Step.Compile{ wipe, bench, node, tui, demo, drill, interop }) |exe| {
+        b.installArtifact(exe);
+    }
+
     const sqlite_step = b.step("test-sqlite", "Run SQLite recovery and drill tests");
-    sqlite_step.dependOn(&sqlite_run.step);
-    sqlite_step.dependOn(&wipe_run.step);
-
-    const crash_lab = b.addRunArtifact(b.addExecutable(crash_options));
-    crash_lab.has_side_effects = true;
-
-    const smoke = b.addRunArtifact(b.addExecutable(smoke_options));
-    smoke.addArtifactArg(node);
-    smoke.addArtifactArg(tui);
-    smoke.has_side_effects = true;
+    addTests(b, check, sqlite_step, "sqlite-tests", sqlite);
+    addTests(b, check, sqlite_step, "wipe-tests", wipe.root_module);
 
     const test_step = b.step("test", "Run unit, simulation, node, TUI and Linux process crash tests");
     test_step.dependOn(sqlite_step);
-    test_step.dependOn(&b.addRunArtifact(bench_tests).step);
-    test_step.dependOn(&b.addRunArtifact(tests).step);
-    test_step.dependOn(&b.addRunArtifact(tui_tests).step);
-    test_step.dependOn(&b.addRunArtifact(interop_tests).step);
+    addTests(b, check, test_step, "bench-tests", bench.root_module);
+    addTests(b, check, test_step, "engine-tests", module);
+    addTests(b, check, test_step, "tui-tests", tui.root_module);
+    addTests(b, check, test_step, "interop-tests", interop.root_module);
+
+    const crash_lab = b.addRunArtifact(crash);
+    crash_lab.has_side_effects = true;
     test_step.dependOn(&crash_lab.step);
-    test_step.dependOn(&smoke.step);
+
+    const smoke_run = b.addRunArtifact(smoke);
+    smoke_run.addArtifactArg(node);
+    smoke_run.addArtifactArg(tui);
+    smoke_run.has_side_effects = true;
+    test_step.dependOn(&smoke_run.step);
+}
+
+const Commands = struct {
+    b: *std.Build,
+    check: *std.Build.Step,
+    defaults: std.Build.Module.CreateOptions,
+
+    fn executable(self: Commands, comptime name: []const u8, path: []const u8) *std.Build.Step.Compile {
+        var options = self.defaults;
+        options.root_source_file = self.b.path(path);
+
+        const exe: std.Build.ExecutableOptions = .{
+            .name = "millefeuille-" ++ name,
+            .root_module = self.b.createModule(options),
+        };
+        self.check.dependOn(&self.b.addExecutable(exe).step);
+        return self.b.addExecutable(exe);
+    }
+};
+
+fn addTests(b: *std.Build, check: *std.Build.Step, run: *std.Build.Step, name: []const u8, module: *std.Build.Module) void {
+    const tests = b.addTest(.{ .name = name, .root_module = module });
+    check.dependOn(&tests.step);
+    run.dependOn(&b.addRunArtifact(tests).step);
 }

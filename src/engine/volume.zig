@@ -773,23 +773,8 @@ const a: types.Block = @splat('A');
 const b: types.Block = @splat('B');
 const zero: types.Block = @splat(0);
 
-fn runBoth(comptime exercise: anytype) !void {
-    var sim = SimStorage.init(testing.allocator, 17);
-    defer sim.deinit();
-    try exercise(sim.storage());
-
-    var tmp = testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var posix: PosixStorage = .{ .dir = tmp.dir };
-    try exercise(posix.storage());
-}
-
-fn restart(volume: *Volume) !*Volume {
-    const storage = volume.lab.storage;
-    try volume.close();
-    if (storage.backend == .sim) storage.backend.sim.crash();
-    return open(testing.allocator, storage);
-}
+const test_storage = @import("test_storage.zig");
+const restart = test_storage.restart;
 
 fn expectBlock(volume: *const Volume, block_id: types.BlockId, expected: *const types.Block) !void {
     var out: types.Block = undefined;
@@ -835,7 +820,7 @@ fn firstExperiment(storage: Storage) !void {
 }
 
 test "block seven recovers A after flush and an unflushed overwrite with B" {
-    try runBoth(firstExperiment);
+    try test_storage.runBoth(17, firstExperiment);
 }
 
 fn exerciseFua(storage: Storage) !void {
@@ -868,7 +853,7 @@ fn exerciseFua(storage: Storage) !void {
 }
 
 test "FUA persists earlier writes and only absent or discarded blocks read as zero" {
-    try runBoth(exerciseFua);
+    try test_storage.runBoth(17, exerciseFua);
 }
 
 fn exerciseRotation(storage: Storage) !void {
@@ -900,7 +885,7 @@ fn exerciseRotation(storage: Storage) !void {
 }
 
 test "an unpublished rotation loses its seal and only canonical orphan names are removed" {
-    try runBoth(exerciseRotation);
+    try test_storage.runBoth(17, exerciseRotation);
 }
 
 fn exerciseCheckpoint(storage: Storage) !void {
@@ -938,7 +923,7 @@ fn exerciseCheckpoint(storage: Storage) !void {
 }
 
 test "checkpoint plus rotated tail agrees with full replay and the logical reference" {
-    try runBoth(exerciseCheckpoint);
+    try test_storage.runBoth(17, exerciseCheckpoint);
 }
 
 fn exerciseDamage(storage: Storage) !void {
@@ -981,7 +966,7 @@ fn exerciseDamage(storage: Storage) !void {
 }
 
 test "missing or corrupt selected checkpoint, live older segment and committed tail fail closed" {
-    try runBoth(exerciseDamage);
+    try test_storage.runBoth(17, exerciseDamage);
 }
 
 fn exerciseBadRoot(storage: Storage) !void {
@@ -1012,7 +997,7 @@ fn exerciseBadRoot(storage: Storage) !void {
 }
 
 test "root mismatch prevents manifest repair, tail truncation and orphan removal" {
-    try runBoth(exerciseBadRoot);
+    try test_storage.runBoth(17, exerciseBadRoot);
 }
 
 test "replay rejects sequence gaps, duplicates across segments and missing intermediate seals" {
@@ -1314,7 +1299,7 @@ fn exercisePartialSnapshot(storage: Storage) !void {
 }
 
 test "partial segments seal before publication and only a changed page splits across restart" {
-    try runBoth(exercisePartialSnapshot);
+    try test_storage.runBoth(17, exercisePartialSnapshot);
 }
 
 fn exerciseSnapshotLimit(storage: Storage) !void {
@@ -1368,7 +1353,7 @@ fn exerciseSnapshotLimit(storage: Storage) !void {
 }
 
 test "snapshot capacity, ordering and high-water ID survive deletion and restart" {
-    try runBoth(exerciseSnapshotLimit);
+    try test_storage.runBoth(17, exerciseSnapshotLimit);
 }
 
 fn exerciseSnapshotDamage(storage: Storage) !void {
@@ -1417,7 +1402,7 @@ fn exerciseSnapshotDamage(storage: Storage) !void {
 }
 
 test "missing snapshot, corrupt snapshot or damage to its only retained block fails closed" {
-    try runBoth(exerciseSnapshotDamage);
+    try test_storage.runBoth(17, exerciseSnapshotDamage);
 }
 
 test "recovery checks each changed location across overlapping snapshots and the live checkpoint" {
@@ -1596,7 +1581,7 @@ fn exerciseSnapshotAllocations(storage: Storage) !void {
 }
 
 test "snapshot recovery releases shared pages and locks at every allocation failure" {
-    try runBoth(exerciseSnapshotAllocations);
+    try test_storage.runBoth(17, exerciseSnapshotAllocations);
 }
 
 fn exerciseSubstitutedRoots(storage: Storage) !void {
@@ -1627,7 +1612,7 @@ fn exerciseSubstitutedRoots(storage: Storage) !void {
 }
 
 test "valid checksums cannot substitute another snapshot map or silently drop a committed root" {
-    try runBoth(exerciseSubstitutedRoots);
+    try test_storage.runBoth(17, exerciseSubstitutedRoots);
 }
 
 fn expectWrongEpoch(volume: *Volume, epoch: WriteEpoch, expected: anyerror) !void {
@@ -1725,7 +1710,7 @@ fn exerciseEpochs(storage: Storage) !void {
 }
 
 test "epoch adoption fences data snapshots and maintenance across restarts" {
-    try runBoth(exerciseEpochs);
+    try test_storage.runBoth(17, exerciseEpochs);
 }
 
 test "a failed epoch sync blocks adoption and all mutations until recovery" {

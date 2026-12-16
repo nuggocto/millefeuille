@@ -1,16 +1,14 @@
 const std = @import("std");
 const testing = std.testing;
+const TestLab = @import("test_lab.zig");
 const allocator = testing.allocator;
 const types = @import("../engine/types.zig");
 const Lab = @import("../engine/lab.zig");
-const Volume = @import("../engine/volume.zig");
 const Reference = @import("../engine/reference.zig");
-const PosixStorage = @import("../engine/storage_posix.zig");
 const Node = @import("node.zig");
 const Nbd = @import("nbd.zig");
 const Client = @import("node_client.zig");
 const NbdClient = @import("nbd_test.zig").Client;
-const Gate = @import("nbd_test.zig").Gate;
 
 const geometry: Lab.Geometry = .{
     .volume_id = @splat(0x43),
@@ -21,45 +19,32 @@ const geometry: Lab.Geometry = .{
 const deadline: std.Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } };
 
 const Pair = struct {
-    volume: *Volume,
-    node: *Node,
     server: *Nbd,
     binary: Client,
     disk: NbdClient,
 
-    fn start(tmp: *const testing.TmpDir, posix: *PosixStorage, initialize: bool) !Pair {
-        var control_buf: [108]u8 = undefined;
-        var disk_buf: [108]u8 = undefined;
-        const control_path = try std.fmt.bufPrint(&control_buf, ".zig-cache/tmp/{s}/node.sock", .{tmp.sub_path});
-        const disk_path = try std.fmt.bufPrint(&disk_buf, ".zig-cache/tmp/{s}/nbd.sock", .{tmp.sub_path});
-
-        const volume = if (initialize) try Volume.init(allocator, posix.storage(), geometry) else try Volume.open(allocator, posix.storage());
-        errdefer volume.close() catch @panic("close failed");
-        const node = try Node.init(allocator, testing.io, volume, .{
-            .socket_path = control_path,
+    fn start(lab: *TestLab, initialize: bool) !Pair {
+        const server = try lab.startNbd(if (initialize) geometry else null, .{
+            .socket_path = &lab.node_path,
             .max_connections = 2,
             .max_in_flight = 2,
-        });
-        errdefer node.deinit() catch @panic("node cleanup failed");
-        const server = try Nbd.init(allocator, node, .{ .socket_path = disk_path, .max_connections = 2 });
-        errdefer server.deinit() catch @panic("NBD cleanup failed");
+        }, .{ .socket_path = &lab.nbd_path, .max_connections = 2 });
+        errdefer TestLab.stopNbd(server);
 
-        var binary = try Client.connect(control_path);
+        var binary = try Client.connect(&lab.node_path);
         errdefer binary.close();
         binary.timeout_ns = 5 * std.time.ns_per_s;
-        const disk = try NbdClient.connect(disk_path, 3);
+        const disk = try NbdClient.connect(&lab.nbd_path, 3);
         errdefer disk.close();
         try disk.info(7, "", geometry.block_count * types.block_size);
 
-        return .{ .volume = volume, .node = node, .server = server, .binary = binary, .disk = disk };
+        return .{ .server = server, .binary = binary, .disk = disk };
     }
 
     fn close(self: *Pair) void {
         self.binary.close();
         self.disk.close();
-        self.server.deinit() catch @panic("NBD cleanup failed");
-        self.node.deinit() catch @panic("node cleanup failed");
-        self.volume.close() catch @panic("close failed");
+        TestLab.stopNbd(self.server);
     }
 
     fn verify(self: *Pair, model: *const Reference) !void {
@@ -199,14 +184,13 @@ fn concurrentRound(pair: *Pair, model: *Reference, seed: u64, overlap: bool) !vo
 }
 
 fn restartWorkload(overlap: bool) !void {
-    var tmp = testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var posix: PosixStorage = .{ .dir = tmp.dir };
+    var lab: TestLab = .init();
+    defer lab.deinit();
     var model = try Reference.init(allocator, geometry.block_count);
     defer model.deinit();
 
     for (0..4) |round| {
-        var pair = try Pair.start(&tmp, &posix, round == 0);
+        var pair = try Pair.start(&lab, round == 0);
         defer pair.close();
         try pair.verify(&model);
         if (round == 3) break;
@@ -231,13 +215,12 @@ test "overlapping binary and NBD writes recover in the order assigned by the exe
 }
 
 const Drain = struct {
-    node: *Node,
     server: *Nbd,
     done: std.Io.Event = .unset,
 
     fn run(self: *Drain) void {
         self.server.shutdown() catch @panic("NBD shutdown failed");
-        self.node.shutdown() catch @panic("node shutdown failed");
+        self.server.node.shutdown() catch @panic("node shutdown failed");
         self.done.set(testing.io);
     }
 };
@@ -261,37 +244,36 @@ fn waitForBoth(node: *Node) !void {
 
 test "coordinated shutdown drains an NBD FUA and a binary FUA blocked on the same executor" {
     const Socket = @import("unix_socket.zig");
-    var tmp = testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var gate: Gate = .{ .posix = .{ .dir = tmp.dir } };
-    const storage = gate.posix.storage();
+    var lab: TestLab = .init();
+    defer lab.deinit();
+    const storage = lab.posix.storage();
     const a: types.Block = @splat('A');
     const b: types.Block = @splat('B');
 
     {
-        var pair = try Pair.start(&tmp, &gate.posix, true);
+        var pair = try Pair.start(&lab, true);
         defer pair.close();
-        defer gate.released.set(testing.io);
-        gate.posix.observe = Gate.observe;
+        lab.blockSync();
+        defer lab.releaseSync();
         try pair.disk.request(1, 1, 0, types.block_size);
         try Socket.sendAll(pair.disk.fd, &a, false);
-        try gate.entered.waitTimeout(testing.io, deadline);
+        try lab.waitForSync();
 
         var write: DurableWrite = .{ .client = &pair.binary, .data = b };
         {
             const writer = try std.Thread.spawn(.{}, DurableWrite.run, .{&write});
             defer writer.join();
-            errdefer gate.released.set(testing.io);
-            try waitForBoth(pair.node);
-            try testing.expectError(error.QueueFull, pair.node.submit(.status, null));
+            errdefer lab.releaseSync();
+            try waitForBoth(pair.server.node);
+            try testing.expectError(error.QueueFull, pair.server.node.submit(.status, null));
 
-            var drain: Drain = .{ .node = pair.node, .server = pair.server };
+            var drain: Drain = .{ .server = pair.server };
             const stopper = try std.Thread.spawn(.{}, Drain.run, .{&drain});
             defer stopper.join();
-            defer gate.released.set(testing.io);
+            defer lab.releaseSync();
             try pair.server.stopping.waitTimeout(testing.io, deadline);
             try testing.expect(!drain.done.isSet());
-            gate.released.set(testing.io);
+            lab.releaseSync();
             try pair.disk.result(0);
             try drain.done.waitTimeout(testing.io, deadline);
         }
@@ -304,7 +286,7 @@ test "coordinated shutdown drains an NBD FUA and a binary FUA blocked on the sam
     defer model.deinit();
     _ = try model.fuaWrite(0, &a);
     _ = try model.fuaWrite(1, &b);
-    var reopened = try Pair.start(&tmp, &gate.posix, false);
+    var reopened = try Pair.start(&lab, false);
     defer reopened.close();
     try reopened.verify(&model);
 }

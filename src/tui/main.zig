@@ -1,4 +1,5 @@
 const std = @import("std");
+const Args = @import("args");
 const linux = std.os.linux;
 const mf = @import("millefeuille");
 const vaxis = @import("vaxis");
@@ -23,32 +24,21 @@ const Options = struct {
     theme: Palette.Preference = .auto,
     once: bool = false,
 
-    fn parse(args: []const [:0]const u8) !Options {
+    fn parse(argv: []const [:0]const u8) !Options {
         var options: Options = .{ .model = .{ .socket = "" } };
-        var index: usize = 0;
-        while (index < args.len) {
-            const flag = args[index];
-            index += 1;
-            if (std.mem.eql(u8, flag, "--once")) {
-                options.once = true;
-                continue;
-            }
+        var args: Args = .{ .remaining = argv };
+        while (args.next()) |key| {
+            if (key.setFlag("--once", &options.once, true)) continue;
+            if (key.setFlag("--no-motion", &options.model.motion, false)) continue;
 
-            if (std.mem.eql(u8, flag, "--no-motion")) {
-                options.model.motion = false;
-                continue;
-            }
-
-            if (index == args.len) return error.MissingValue;
-            const value = args[index];
-            index += 1;
-            if (std.mem.eql(u8, flag, "--socket")) {
-                options.model.socket = value;
-            } else if (std.mem.eql(u8, flag, "--interval-ms")) {
-                options.model.interval_ms = try std.fmt.parseUnsigned(u32, value, 10);
+            const value = try args.value(.any);
+            if (key.is("--socket")) {
+                options.model.socket = value.text;
+            } else if (key.is("--interval-ms")) {
+                options.model.interval_ms = try value.unsigned(u32);
                 if (options.model.interval_ms < 25) return error.IntervalTooShort;
-            } else if (std.mem.eql(u8, flag, "--theme")) {
-                options.theme = try Palette.parsePreference(value);
+            } else if (key.is("--theme")) {
+                options.theme = try Palette.parsePreference(value.text);
             } else return error.UnknownOption;
         }
 

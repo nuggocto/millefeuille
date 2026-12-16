@@ -1,4 +1,5 @@
 const std = @import("std");
+const Args = @import("args");
 const mf = @import("millefeuille");
 const R2 = mf.R2;
 const CfR2Store = mf.CfR2Store;
@@ -14,35 +15,24 @@ const usage =
 const Options = struct {
     cf_bucket: ?[]const u8 = null,
     cf_bin: ?[]const u8 = null,
-    endpoint: ?[]const u8 = null,
-    bucket: ?[]const u8 = null,
-    prefix: []const u8 = "",
+    s3: @import("s3.zig") = .{},
 
-    fn parse(args: []const [:0]const u8) !Options {
+    fn parse(argv: []const [:0]const u8) !Options {
         var options: Options = .{};
-        var i: usize = 0;
-        while (i < args.len) : (i += 2) {
-            if (i + 1 == args.len) return error.MissingValue;
-            const key = args[i];
-            const value = args[i + 1];
-            if (value.len == 0) return error.MissingValue;
-            if (std.mem.eql(u8, key, "--cf-bucket")) {
-                options.cf_bucket = value;
-            } else if (std.mem.eql(u8, key, "--cf-bin")) {
-                options.cf_bin = value;
-            } else if (std.mem.eql(u8, key, "--s3-endpoint")) {
-                options.endpoint = value;
-            } else if (std.mem.eql(u8, key, "--bucket")) {
-                options.bucket = value;
-            } else if (std.mem.eql(u8, key, "--prefix")) {
-                options.prefix = value;
-            } else return error.UnknownOption;
+        var args: Args = .{ .remaining = argv };
+        while (args.next()) |key| {
+            const value = try args.value(.nonempty);
+            if (key.is("--cf-bucket")) {
+                options.cf_bucket = value.text;
+            } else if (key.is("--cf-bin")) {
+                options.cf_bin = value.text;
+            } else try options.s3.set(key.text, value.text);
         }
 
-        if (options.prefix.len == 0) return error.MissingPrefix;
+        if (options.s3.prefix == null) return error.MissingPrefix;
         if (options.cf_bucket != null) {
-            if (options.endpoint != null or options.bucket != null) return error.ConflictingBackends;
-        } else if (options.endpoint == null or options.bucket == null or options.cf_bin != null) {
+            if (options.s3.endpoint != null or options.s3.bucket != null) return error.ConflictingBackends;
+        } else if (options.s3.endpoint == null or options.s3.bucket == null or options.cf_bin != null) {
             return error.InvalidBackend;
         }
         return options;
@@ -75,7 +65,7 @@ pub fn main(init: std.process.Init) !void {
         return err;
     };
 
-    const namespace = try R2.Namespace.init(options.cf_bucket orelse options.bucket.?, options.prefix);
+    const namespace = try R2.Namespace.init(options.cf_bucket orelse options.s3.bucket.?, options.s3.prefix.?);
     var nonce: [16]u8 = undefined;
     try init.io.randomSecure(&nonce);
     const name = try std.fmt.allocPrint(arena, "millefeuille-r2-{s}", .{std.fmt.bytesToHex(nonce, .lower)});
@@ -100,18 +90,7 @@ pub fn main(init: std.process.Init) !void {
         return execute(init.gpa, init.io, dir, &backend);
     }
 
-    const env = init.environ_map;
-    var backend = try R2.S3Store.init(.{
-        .allocator = init.gpa,
-        .io = init.io,
-        .endpoint = options.endpoint.?,
-        .bucket = options.bucket.?,
-        .prefix = prefix,
-        .access_key_id = env.get("R2_ACCESS_KEY_ID") orelse return error.MissingAccessKey,
-        .secret_access_key = env.get("R2_SECRET_ACCESS_KEY") orelse return error.MissingSecretKey,
-        .session_token = env.get("R2_SESSION_TOKEN"),
-        .region = env.get("R2_REGION") orelse "auto",
-    });
+    var backend = try options.s3.open(init.gpa, init.io, init.environ_map, prefix, null);
     defer backend.deinit();
     try execute(init.gpa, init.io, dir, &backend);
 }

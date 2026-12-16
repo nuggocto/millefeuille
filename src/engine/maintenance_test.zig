@@ -11,7 +11,6 @@ const Segment = @import("segment.zig");
 const Checkpoint = @import("checkpoint.zig");
 const Capacity = @import("capacity.zig");
 const SimStorage = @import("storage_sim.zig");
-const PosixStorage = @import("storage_posix.zig");
 
 const geometry: Lab.Geometry = .{
     .volume_id = @splat(73),
@@ -24,23 +23,8 @@ const other: types.BlockId = .{ .value = 2 };
 const a: types.Block = @splat('A');
 const b: types.Block = @splat('B');
 
-fn runBoth(comptime exercise: anytype) !void {
-    var sim = SimStorage.init(allocator, 37);
-    defer sim.deinit();
-    try exercise(sim.storage());
-
-    var tmp = testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var posix: PosixStorage = .{ .dir = tmp.dir };
-    try exercise(posix.storage());
-}
-
-fn restart(volume: *Volume) !*Volume {
-    const storage = volume.lab.storage;
-    try volume.close();
-    if (storage.backend == .sim) storage.backend.sim.crash();
-    return Volume.open(allocator, storage);
-}
+const test_storage = @import("test_storage.zig");
+const restart = test_storage.restart;
 
 fn expectViews(volume: *const Volume, model: *const Reference, snapshot: types.SnapshotId) !void {
     try testing.expectEqual(model.snapshotCount(), volume.snapshotCount());
@@ -104,7 +88,7 @@ fn exerciseRace(storage: Storage) !void {
 }
 
 test "overwrite and discard after staging both skip relocation without appending" {
-    try runBoth(exerciseRace);
+    try test_storage.runBoth(37, exerciseRace);
 }
 
 fn contains(plan: *const Volume.GcPlan, id: u64) bool {
@@ -174,7 +158,7 @@ fn exercisePins(storage: Storage) !void {
 }
 
 test "snapshots and overlapping read pins retain roots and the original replay interval" {
-    try runBoth(exercisePins);
+    try test_storage.runBoth(37, exercisePins);
 }
 
 fn exercisePending(storage: Storage) !void {
@@ -206,7 +190,7 @@ fn exercisePending(storage: Storage) !void {
 }
 
 test "GC protects an unflushed overwrite's durable predecessor and a staged source" {
-    try runBoth(exercisePending);
+    try test_storage.runBoth(37, exercisePending);
 }
 
 fn exerciseSelection(storage: Storage) !void {
@@ -242,7 +226,7 @@ fn exerciseSelection(storage: Storage) !void {
 }
 
 test "automatic compaction picks the most dead bytes and GC accounts each superseded file" {
-    try runBoth(exerciseSelection);
+    try test_storage.runBoth(37, exerciseSelection);
 }
 
 fn compactAndCollect(volume: *Volume) !void {
@@ -455,7 +439,7 @@ fn exerciseCapacity(storage: Storage) !void {
 }
 
 test "snapshot-pinned bytes count through low space, hard refusal and reserve-funded recovery" {
-    try runBoth(exerciseCapacity);
+    try test_storage.runBoth(37, exerciseCapacity);
 }
 
 fn exerciseReserve(storage: Storage) !void {
@@ -488,7 +472,7 @@ fn exerciseReserve(storage: Storage) !void {
 }
 
 test "the reserve caps both watermarks and maintenance stops at the actual capacity" {
-    try runBoth(exerciseReserve);
+    try test_storage.runBoth(37, exerciseReserve);
 }
 
 fn exerciseMissingSource(storage: Storage) !void {
@@ -510,7 +494,7 @@ fn exerciseMissingSource(storage: Storage) !void {
 }
 
 test "unsealed sources cannot be compacted and missing live segments are corruption" {
-    try runBoth(exerciseMissingSource);
+    try test_storage.runBoth(37, exerciseMissingSource);
 }
 
 fn allocateMaintenance(memory: std.mem.Allocator, storage: Storage) !void {

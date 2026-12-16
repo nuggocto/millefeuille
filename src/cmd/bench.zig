@@ -1,4 +1,5 @@
 const std = @import("std");
+const Args = @import("args");
 const mf = @import("millefeuille");
 const DrillStore = @import("drill_store.zig");
 const Allocator = std.mem.Allocator;
@@ -37,72 +38,53 @@ const Options = struct {
     remote_ops: u32 = 64,
     workers: []const usize = &.{ 1, 4, 8, 16 },
     delay_ms: u32 = 10,
-    endpoint: ?[]const u8 = null,
-    bucket: ?[]const u8 = null,
-    prefix: ?[]const u8 = null,
+    s3: @import("s3.zig") = .{},
     timeout_ms: ?u32 = null,
     json: bool = false,
 
-    fn parse(arena: Allocator, args: []const [:0]const u8) !Options {
-        const eql = std.mem.eql;
-        const number = std.fmt.parseInt;
+    fn parse(arena: Allocator, argv: []const [:0]const u8) !Options {
         var options: Options = .{};
         var explicit_delay = false;
 
-        var i: usize = 0;
-        while (i < args.len) {
-            const key = args[i];
-            i += 1;
-            if (eql(u8, key, "--json")) {
-                options.json = true;
-                continue;
-            }
+        var args: Args = .{ .remaining = argv };
+        while (args.next()) |key| {
+            if (key.setFlag("--json", &options.json, true)) continue;
 
-            if (i == args.len or args[i].len == 0 or std.mem.startsWith(u8, args[i], "--"))
-                return error.MissingValue;
-            const value = args[i];
-            i += 1;
-
-            if (eql(u8, key, "--suite")) {
-                options.suite = std.meta.stringToEnum(Suite, value) orelse return error.InvalidSuite;
-            } else if (eql(u8, key, "--dir")) {
-                options.dir = value;
-            } else if (eql(u8, key, "--ops")) {
-                options.ops = try number(u32, value, 10);
-            } else if (eql(u8, key, "--recovery-snapshots")) {
-                options.recovery_snapshots = try number(usize, value, 10);
+            const value = try args.value(.non_flag);
+            if (key.is("--suite")) {
+                options.suite = std.meta.stringToEnum(Suite, value.text) orelse return error.InvalidSuite;
+            } else if (key.is("--dir")) {
+                options.dir = value.text;
+            } else if (key.is("--ops")) {
+                options.ops = try value.number(u32);
+            } else if (key.is("--recovery-snapshots")) {
+                options.recovery_snapshots = try value.number(usize);
                 if (options.recovery_snapshots > mf.types.max_snapshots) return error.InvalidSnapshotCount;
-            } else if (eql(u8, key, "--remote-ops")) {
-                options.remote_ops = try number(u32, value, 10);
-            } else if (eql(u8, key, "--workers")) {
+            } else if (key.is("--remote-ops")) {
+                options.remote_ops = try value.number(u32);
+            } else if (key.is("--workers")) {
                 var levels: std.ArrayList(usize) = .empty;
-                var parts = std.mem.splitScalar(u8, value, ',');
+                var parts = std.mem.splitScalar(u8, value.text, ',');
                 while (parts.next()) |part| {
-                    const count = try number(usize, part, 10);
+                    const count = try std.fmt.parseInt(usize, part, 10);
                     if (count == 0 or count > remote_blocks) return error.InvalidWorkerCount;
                     try levels.append(arena, count);
                 }
                 options.workers = levels.items;
-            } else if (eql(u8, key, "--delay-ms")) {
-                options.delay_ms = try number(u32, value, 10);
+            } else if (key.is("--delay-ms")) {
+                options.delay_ms = try value.number(u32);
                 explicit_delay = true;
-            } else if (eql(u8, key, "--s3-endpoint")) {
-                options.endpoint = value;
-            } else if (eql(u8, key, "--bucket")) {
-                options.bucket = value;
-            } else if (eql(u8, key, "--prefix")) {
-                options.prefix = value;
-            } else if (eql(u8, key, "--timeout-ms")) {
-                options.timeout_ms = try number(u32, value, 10);
-            } else return error.UnknownOption;
+            } else if (key.is("--timeout-ms")) {
+                options.timeout_ms = try value.number(u32);
+            } else try options.s3.set(key.text, value.text);
         }
 
         if (options.ops == 0 or options.remote_ops == 0) return error.InvalidOperationCount;
-        if (options.endpoint != null) {
-            if (options.suite == .local or options.bucket == null or options.prefix == null or
+        if (options.s3.endpoint != null) {
+            if (options.suite == .local or options.s3.bucket == null or options.s3.prefix == null or
                 options.timeout_ms == 0 or (explicit_delay and options.delay_ms != 0)) return error.InvalidS3Options;
             options.delay_ms = 0;
-        } else if (options.bucket != null or options.prefix != null or options.timeout_ms != null)
+        } else if (options.s3.bucket != null or options.s3.prefix != null or options.timeout_ms != null)
             return error.MissingEndpoint;
 
         return options;
@@ -617,7 +599,7 @@ fn groupCommit(
     const puts = after.puts - before.puts;
     return .{
         .workers = count,
-        .delay_ms = if (options.endpoint == null) options.delay_ms else null,
+        .delay_ms = if (options.s3.endpoint == null) options.delay_ms else null,
         .total_flushes = total,
         .wall_us = ratio(ns, 1000),
         .flushes_per_s = perSecond(total, ns),
@@ -647,29 +629,18 @@ fn remoteLevel(
 }
 
 fn remote(allocator: Allocator, io: Io, env: *const std.process.Environ.Map, options: Options, count: usize) !RemoteResult {
-    const endpoint = options.endpoint orelse {
+    if (options.s3.endpoint == null) {
         var mock = mf.MockRemoteStore.init(allocator, io);
         defer mock.deinit();
         return remoteLevel(allocator, mock.store(), &mock.counters, options, count);
-    };
+    }
 
-    const namespace = try mf.R2.Namespace.init(options.bucket.?, options.prefix.?);
+    const namespace = try mf.R2.Namespace.init(options.s3.bucket.?, options.s3.prefix.?);
     const name = try randomName(io);
     const prefix = try std.mem.concat(allocator, u8, &.{ namespace.prefix, "/", &name });
     defer allocator.free(prefix);
 
-    var backend = try mf.R2.S3Store.init(.{
-        .allocator = allocator,
-        .io = io,
-        .endpoint = endpoint,
-        .bucket = namespace.bucket,
-        .prefix = prefix,
-        .access_key_id = env.get("R2_ACCESS_KEY_ID") orelse return error.MissingAccessKey,
-        .secret_access_key = env.get("R2_SECRET_ACCESS_KEY") orelse return error.MissingSecretKey,
-        .session_token = env.get("R2_SESSION_TOKEN"),
-        .region = env.get("R2_REGION") orelse "auto",
-        .timeout_ms = options.timeout_ms,
-    });
+    var backend = try options.s3.open(allocator, io, env, prefix, options.timeout_ms);
     defer backend.deinit();
     errdefer std.debug.print("S3 benchmark prefix {s}/{s}/\n", .{ namespace.bucket, prefix });
 
@@ -845,9 +816,7 @@ test "signed S3 requests recover concurrent writes and delete the temporary obje
     try env.put("R2_REGION", "auto");
 
     const level = try remote(testing.allocator, testing.io, &env, .{
-        .endpoint = s3.endpoint,
-        .bucket = "test-bucket",
-        .prefix = "lab/drill",
+        .s3 = .{ .endpoint = s3.endpoint, .bucket = "test-bucket", .prefix = "lab/drill" },
         .remote_ops = 1,
         .delay_ms = 0,
         .timeout_ms = 5000,
