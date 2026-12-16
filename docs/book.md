@@ -26,7 +26,18 @@ The specification lives in `PROJECT.md` and repository rules live in
 - **Type check:** `zig build check` (or `mise run check`)
 - **Tests:** `zig build test` and `zig build test -Doptimize=safe` (or `mise run test`, `mise run test:safe`)
 - **Build:** `zig build` and `zig build -Doptimize=safe` (or `mise run build`, `mise run build:safe`)
-- **Task runner (`mise.toml`):** run `mise tasks` to list shortcuts (`mise run ci`, `mise run bench`, `mise run wipe:drill`, `mise run demo`, `mise run node`, `mise run tui`, `mise run tui:once`, `mise run node:reset`, `mise run nbd:interop`, `mise run r2:drill -- ...`). Set `MILLEFEUILLE_LAB` to override the default `/tmp/millefeuille-lab` directory.
+
+Executables keep debug symbols by default. Use
+`zig build -Doptimize=safe -Dstrip=true` to omit them. The build installs
+executables in `zig-out/bin`. Import the Zig module for library use.
+
+Run `mise tasks` to list shortcuts. The node and TUI share
+`$HOME/.local/state/millefeuille/lab` unless you set `MILLEFEUILLE_LAB`.
+`mise run clean` removes only `.zig-cache` and `zig-out`.
+Stop the node before running `mise run node:reset`. Reset validates
+`volume.mf`, obtains the exclusive lock and checks every entry before
+deleting known volume files. A socket, an unknown file or a subdirectory
+blocks reset. The empty lab directory remains for the next initialization.
 
 ## Using the package
 
@@ -47,10 +58,17 @@ does not establish which generation committed.
 `checkpoint()` flushes, rotates to a new synced segment, writes a
 checksummed map file such as `chk-0000000000000001.mf` and publishes it.
 Opening verifies the checkpoint and its snapshots, replays the committed
-tail, checks the combined root and reads every retained block. Only then
-can recovery repair manifest copies, truncate uncommitted bytes and
-remove orphan files. A corrupt committed root or block makes `open`
-return `Corrupt`.
+tail and checks the combined root. Recovery checks each snapshot's map
+digest against the catalog. For each block it can reuse the previous
+snapshot's verification only when the block ID, segment, offset and
+sequence all match. The live map can reuse the last snapshot's checks.
+Replay already verifies every record in the tail. For older records,
+recovery keeps one segment file open until the next read needs a different
+segment or the map ends.
+
+Only after these checks can recovery repair manifest copies, truncate
+uncommitted bytes and remove orphan files. A corrupt committed root or
+block makes `open` return `Corrupt`.
 
 `replayFullLog(allocator)` rebuilds a caller-owned flat map from committed
 records starting at segment one. It combines that map's digest with the
@@ -173,8 +191,9 @@ and deleting a missing key succeeds.
 1. Choose a fresh positive `Backup.BackupId`. Call
    `Backup.begin(allocator, volume, local.store(), id, epoch)` with
    the current write epoch, or `null` for an unfenced volume. Reserve
-   one free snapshot slot. Record `job.baseline` for cleanup if the
-   process exits during upload.
+   one free snapshot slot. A second job on the same volume returns
+   `BackupInProgress`. Record `job.baseline` for cleanup if the process
+   exits during upload.
 2. Call `job.step()` until it returns `.committed`, or use `job.run()`.
    Between steps, the source can accept writes, discard blocks, change
    snapshots, compact and collect garbage. The backup retains exactly
@@ -186,11 +205,20 @@ and deleting a missing key succeeds.
    `Backup.readManifest(allocator, store, id)`. A source crash or
    cleanup error can leave the temporary snapshot for the owner to
    delete after recovery.
-4. Call `Backup.restore(allocator, fresh_storage, store, id)` in a
+4. For an optional integrity check, run `Backup.verify(allocator, store, id)`.
+   Upload skips objects that already exist. Verification reads the manifest,
+   every map and each referenced block, checks lengths and digests, and
+   recomputes the logical digest of each image. It needs no restore directory.
+5. Call `Backup.restore(allocator, fresh_storage, store, id)` in a
    fresh empty lab directory. Close the returned volume normally.
    Restore verifies every image and preserves geometry, volume ID,
    epoch, snapshot IDs and the highest user snapshot ID, including
    deleted IDs. The new log has independent sequence numbers.
+6. Obtain a fresh authority lease before starting a restored primary.
+   `Primary.init` rejects the saved nonzero epoch with `StaleEpoch` after a
+   restore or reopen. A populated follower must resync. An ordinary
+   restart with the original log can reuse the old lease. See
+   [the restore fence](decisions/0020-fence-restored-primaries.md).
 
 Missing objects return `BackupIncomplete`. Damaged data returns
 `CorruptBackup`. A failed restore can leave staged files in the
@@ -200,16 +228,18 @@ manifest only appears after verification. See the
 
 ## R2 object stores
 
-Pass either adapter's `store()` to `Backup.begin`, `Backup.readManifest`
-or `Backup.restore`. Keep the adapter and its configuration strings alive
+Pass either adapter's `store()` to `Backup.begin`, `Backup.readManifest`,
+`Backup.verify` or `Backup.restore`. Keep the adapter and its configuration strings alive
 until the job finishes. Use a relative prefix such as `lab/backups`.
 The adapters insert a single slash before each flat key.
 
 - Initialize `R2.S3Store` with `allocator`, `io`, an HTTPS endpoint
   without a bucket or path, `bucket`, `prefix`, `access_key_id` and
   `secret_access_key`. Optional fields include `session_token`, `region`
-  (default `auto`) and `timeout_ms`. An immutable PUT uses a conditional
-  request. Call `deinit()` when done.
+  (default `auto`), `timeout_ms` and `max_get_bytes`. GET bodies larger
+  than the limit (256 MiB by default) return `StreamTooLong`. Raise it
+  before using a larger base or map. Immutable PUTs use conditional
+  requests. Call `deinit()` when done.
 - Initialize `CfR2Store` with `allocator`, `io`, `bucket`, `prefix` and
   a writable `scratch_dir`. The default `cf_bin` is `cf`. Configure
   CLI authentication and account selection first. The CLI checks a
@@ -266,7 +296,7 @@ cloud credentials and never launches the live drill.
 ## Remote durable flush
 
 Give each volume its own S3 prefix. Reserve it for the volume's `head`,
-commits, bases and deltas. Use a thread-safe allocator and keep the S3
+bases and external deltas. Use a thread-safe allocator and keep the S3
 client alive until all volume operations finish. For in-memory tests,
 use `MockRemoteStore.init(allocator, io)` and pass `mock.store()` in
 place of `s3.remoteStore()`. Call `mock.deinit()` after the volume closes.
@@ -304,19 +334,24 @@ before that call. Concurrent callers share uploads. The default 16 MiB
 and work already in flight. On `UnackedLimitExceeded`, flush before
 submitting more changes.
 
-The default `max_in_flight_uploads` of 2 lets the foreground payload
-and commit upload together. Use 1 to serialize those two PUTs.
-By default, a separate worker starts after `compact_after_deltas`
-published deltas (8). It replays the committed objects, checks the
-digest and uploads a base. The next flush adopts the base and keeps
-any newer deltas. Use a thread-safe allocator and store with this mode.
+A small batch takes one conditional PUT to `head`. By default, the head
+can hold 256 KiB of encoded delta frames. Each update resends the inline
+frames that the current base does not cover. When a new frame exceeds
+the remaining budget, the writer uploads it separately before updating
+the head. Set `max_inline_head_bytes = 0` to force this two-PUT path for
+new deltas. Each batch needs at most one upload before the head.
 
-At twice the threshold, the next flush waits for compaction. With the
-defaults, cold recovery reads one head, up to one commit and one base,
-and at most 16 deltas. A failed rebuild can make a flush at the limit
-return an error while the writes remain pending. Set
-`async_compaction = false` for inline compaction. This writes a base in
-the batch that would reach the threshold and avoids the worker's GETs.
+With `compact_after_deltas = N` (default 8), a worker starts at N external
+deltas or 4N total deltas. Inline frames cost no extra GETs. The total
+limit still bounds replay work. The worker replays committed objects,
+checks the digest and uploads a base. The next flush adopts that base
+and keeps later deltas. Use a thread-safe allocator and store.
+
+At 2N external or 8N total deltas, the next flush waits for compaction.
+With the defaults, cold recovery reads one head, at most one base and
+up to 16 external deltas. A rebuild error at the limit leaves the writes
+pending. Set `async_compaction = false` to publish a base in the batch
+that would reach either starting threshold and avoid the worker's GETs.
 
 Leave `cache_bytes` unset to keep every nonzero block in memory. Set it
 to at least 4096 to limit each tree to `cache_bytes / 4096` resident
@@ -333,16 +368,18 @@ The page digest table costs 32 bytes per group, including empty groups,
 or 8 KiB for a 64 MiB volume. A nonzero write hashes one 4 KiB block.
 `logicalDigest()` refreshes dirty pages and hashes the entire digest
 table with the volume geometry. The cache budget excludes metadata,
-pending operations and transfer buffers. During compaction the worker
-has its own cache, sorted live addresses and a full sparse base buffer.
+inline frames, pending operations and transfer buffers. During compaction
+the worker has its own copy of the head and inline frames, a separate
+cache, sorted live addresses and a full sparse base buffer.
 See [block residency and publication](decisions/0018-bounded-lru-cache-and-async-compaction.md).
 
-Remote format version 2 uses the
+Remote format version 3 uses the
 [`MFRT` page tree](decisions/0017-sparse-remote-volume-and-merkle-digest.md).
-Opening a version 1 head returns `Corrupt`. Use a fresh prefix for new
-volumes. The local engine still uses its original logical digest.
+Opening a version 1 or 2 head returns `Corrupt`. Use a fresh prefix for
+new volumes. The local engine still uses its original logical digest.
 
-On a lost publication reply, the writer checks the head and commit.
+On a lost publication reply, the writer fetches the head once. An exact
+byte match with the proposed head confirms that the batch landed.
 `Fenced` means ownership changed. `OutcomeUnknown` means the writer could
 not confirm publication. If verification fails, the writer returns the
 read or verification error. Stop using a failed writer that reports
@@ -352,10 +389,14 @@ Join all callers before `close()` or `abandon()`. Both consume the handle,
 even when close returns an error. Both stop and join the worker. Close
 flushes pending writes, publishes any ready base and releases ownership.
 A fenced or uncertain close leaves the remote head alone. Abandon
-discards local state without starting remote cleanup.
+discards local state without starting remote cleanup. The delete queue
+reuses space as the worker drains it. A crash or abandon can leave
+unreachable objects. Only an external prefix cleanup can find those
+objects because `RemoteStore` has no listing operation.
 
-See [the remote head protocol](decisions/0015-remote-durable-flush-and-head-protocol.md)
-for record layouts, publication order and failure handling.
+See [the inline head format](decisions/0019-inline-head-single-rtt-commits.md)
+for the wire layout and [the remote head protocol](decisions/0015-remote-durable-flush-and-head-protocol.md)
+for ownership and fencing.
 
 ## Qualification benchmarks
 
@@ -401,10 +442,40 @@ checkpoint and again after at least 512 flushed writes across multiple
 segments without another checkpoint. Both opens must reproduce the
 pre-close logical digest. Digest checks run outside the timers.
 
+Use `--recovery-snapshots N` to retain up to 16 snapshots for both opens.
+The default is zero. The benchmark changes one block on a different map
+page before each snapshot. After each open it checks the snapshot count
+and reads back each changed block outside the timer. To measure a full
+64 MiB volume with mostly shared snapshots, run
+
+```sh
+mise run bench -- --suite local --dir /tmp --ops 16384 --recovery-snapshots 16
+```
+
+Compare `recovery.checkpoint_us` and `recovery.tail_us` separately. The
+second open also replays 16,384 writes on this workload.
+
+Both engines ran the same benchmark on Linux tmpfs with Zig 0.17.1
+`-Doptimize=safe`, pinned to CPU 3 on an Intel Core Ultra 9 288V.
+Each value is the median of five runs, alternating which engine ran
+first. The earlier engine reread every block in every map and opened
+the segment file for each read.
+
+| Retained snapshots | Open after | Before | With verification reuse | Speedup |
+| ---: | --- | ---: | ---: | ---: |
+| 16 | Checkpoint | 457.4 ms | 27.3 ms | 16.7× |
+| 16 | Checkpoint and 16,384 writes | 553.2 ms | 115.4 ms | 4.8× |
+| 0 | Checkpoint | 29.7 ms | 15.5 ms | 1.9× |
+| 0 | Checkpoint and 16,384 writes | 126.0 ms | 93.3 ms | 1.4× |
+
+The largest gain depends on how many records the snapshots share.
+When every block changes between snapshots, recovery must read each
+version.
+
 ### Remote group commit
 
 Each level starts a fresh 1,024-block volume with background compaction
-after 32 deltas. The defaults split 64 flushes across 1, 4, 8 and 16
+at 32 external or 128 total deltas. The defaults split 64 flushes across 1, 4, 8 and 16
 workers per run. Each worker gets at least one flush and writes to its
 own blocks. The mock adds 10 ms per request. Use `--delay-ms 0` to
 disable the delay.
@@ -433,14 +504,17 @@ failed cleanup on stderr with the affected prefix.
 ### Recorded qualification measurements
 
 All runs below used Zig `0.17.1` (`-Doptimize=safe`) on Linux `x86_64` with an
-Intel Core Ultra 9 288V.
+Intel Core Ultra 9 288V. The remote group-commit and SQLite tables use
+format v3 with inline deltas. The historical comparisons also include v2.
+The recorded live runs predate the change to count external deltas
+separately when scheduling compaction.
 
 #### Local storage engine (NVMe `btrfs` vs. `tmpfs`)
 
 The local suite ran at four scales — Small (`2,000` ops), Medium (`10,000` ops),
 Huge (`25,000` ops) and Endurance (`100,000` ops = `400 MiB` overwritten onto a
 `1 MiB` working set) — on `/home` (`btrfs` on `/dev/nvme0n1p2`, real disk
-`fdatasync`) and `/tmp` (`tmpfs`, memory-backed):
+`fsync`) and `/tmp` (`tmpfs`, memory-backed):
 
 | Local tier (64 MiB volume) | Backend | Seq write IOPS (MiB/s) | Rand read IOPS (p50 µs) | Rand FUA p50 / p99 (ms) | Write amp | Space amp (before → after GC) | Compact + GC (ms) | Clean / dirty recovery (ms) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -457,25 +531,28 @@ collapsed `394.12×` dead-segment overhead back to `1.03×` in `52.2 ms` on NVMe
 snapshot creation took `8.2–9.6 ms` on NVMe (`33–39 µs` on `tmpfs`) with
 `21–46 µs` first-write CoW p50, and every clean and dirty recovery matched the
 pre-close logical BLAKE3 digest. The NVMe FUA column (`4.88–6.83 ms` p50)
-reflects real `btrfs` `fdatasync` barriers, while buffered reads hit the OS
+reflects real `btrfs` `fsync` barriers, while buffered reads hit the OS
 page cache (`1.5–2.1 µs` p50).
 
 #### Deterministic crash-fault campaign (`--fault-seeds 5000`)
 
-Running `millefeuille-wipe-drill --fault-seeds 5000 --seed 1` in `ReleaseSafe`
-executed `5,000` distinct PRNG seeds (`16` steps/seed, alternating sync and
-async compaction) with injected post-commit dropped replies, pre-commit dropped
-writes, GET timeouts, and mid-run split-brain takeovers:
+`millefeuille-wipe-drill --fault-seeds 5000 --seed 1` ran 16 steps for
+each of 5,000 seeds. The stripped safe build completed 63,882 acknowledged
+flushes and 29,200 takeovers in 10.515 seconds. It found zero corruptions
+and zero lost acknowledgements.
 
-- `5,000` seeds completed in `7.57 s` (`63,560` acknowledged flushes, `7,955`
-  post-commit dropped replies, `8,036` pre-commit drops, `7,961` GET errors,
-  `8,082` split-brain stale races, `29,522` crash takeovers).
-- **`0` corruptions, `0` lost acknowledged flushes.**
-- Running this campaign in `ReleaseSafe` also uncovered and fixed a real race
-  in `src/remote/volume.zig`: when lost-reply reconciliation briefly set
-  `status = .recovery_required`, a concurrent background compaction aborted
-  with `error.Canceled` and stored it in `compaction_error`, poisoning a later
-  flush under backpressure even after reconciliation restored `.active`.
+| Fault | Scheduled | Consumed |
+| --- | ---: | ---: |
+| Lost reply after publication | 7,955 | 7,955 |
+| Drop before publication | 8,036 | 8,036 |
+| GET timeout | 7,961 | 0 |
+| Stale writer after takeover | 8,082 | 8,082 |
+| Total | 32,034 | 24,073 |
+
+The mock clears any unused fault after each flush. No matching GET ran
+while a timeout was armed in this campaign. Separate recovery tests force
+GET failures during lost-reply readback and background rebuilds. Earlier reports
+counted all scheduled faults as exercised.
 
 #### Remote group-commit saturation (25 ms mock RTT and live Cloudflare R2)
 
@@ -489,19 +566,19 @@ crash takeover:
 
 | Store | Workers | Flushes | Wall (s) | Flushes/s | Flush p50 / p99 (ms) | Batches | Batch ratio | PUTs / flush | List cost / 100k | Uploaded (MiB) |
 | --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| Mock (25 ms RTT) | 1 | 128 | 12.16 | 10.53 | 75.9 / 906.2 | 128 | 1.00× | 3.023 | $1.36 | 1.62 |
-| Mock (25 ms RTT) | 4 | 128 | 5.34 | 23.97 | 150.2 / 956.0 | 60 | 2.13× | 1.414 | $0.64 | 0.96 |
-| Mock (25 ms RTT) | 8 | 128 | 2.41 | 53.09 | 151.6 / 153.4 | 32 | 4.00× | 0.750 | $0.34 | 0.56 |
-| Mock (25 ms RTT) | 16 | 128 | 1.20 | 106.61 | 152.2 / 155.2 | 16 | 8.00× | 0.375 | $0.17 | 0.52 |
-| Mock (25 ms RTT) | 32 | 128 | 0.59 | 216.64 | 151.7 / 155.8 | 8 | 16.00× | 0.188 | $0.08 | 0.51 |
-| Live R2 (`weur`) | 1 | 256 | 80.16 | 3.19 | 305.3 / 513.7 | 256 | 1.00× | 3.027 | $1.36 | 5.32 |
-| Live R2 (`weur`) | 4 | 256 | 36.86 | 6.94 | 574.7 / 991.5 | 112 | 2.29× | 1.324 | $0.60 | 3.18 |
-| Live R2 (`weur`) | 8 | 256 | 20.02 | 12.79 | 609.5 / 764.6 | 63 | 4.06× | 0.742 | $0.33 | 1.71 |
-| Live R2 (`weur`) | 16 | 256 | 11.00 | 23.28 | 659.0 / 1,065.9 | 32 | 8.00× | 0.375 | $0.17 | 1.07 |
-| Live R2 (`weur`) | 32 | 256 | 5.48 | 46.70 | 663.7 / 799.6 | 16 | 16.00× | 0.188 | $0.08 | 1.02 |
-| Live R2 (`weur`) | 64 | 256 | 2.92 | 87.58 | 684.7 / 786.5 | 8 | 32.00× | 0.094 | $0.04 | 1.01 |
-| Live R2 (`weur`) | 128 | 256 | 1.42 | 180.33 | 685.5 / 735.2 | 4 | 64.00× | 0.047 | $0.02 | 1.01 |
-| Live R2 (`weur`, Giga) | 128 | 10,000 | 64.43 | 155.20 | 767.7 / 1,661.7 | 158 | 63.29× | 0.048 | $0.02 | 55.87 |
+| Mock (25 ms RTT) | 1 | 128 | 3.31 | 38.64 | 25.8 / 26.9 | 128 | 1.00× | 1.023 | $0.46 | 10.23 |
+| Mock (25 ms RTT) | 4 | 128 | 1.72 | 74.26 | 51.7 / 104.5 | 57 | 2.25× | 0.523 | $0.24 | 8.25 |
+| Mock (25 ms RTT) | 8 | 128 | 1.31 | 97.62 | 53.3 / 106.4 | 32 | 4.00× | 0.391 | $0.18 | 6.51 |
+| Mock (25 ms RTT) | 16 | 128 | 0.60 | 212.03 | 78.4 / 104.5 | 16 | 8.00× | 0.180 | $0.08 | 3.20 |
+| Mock (25 ms RTT) | 32 | 128 | 0.29 | 437.26 | 77.5 / 82.0 | 8 | 16.00× | 0.086 | $0.04 | 1.37 |
+| Live R2 (`weur`) | 1 | 256 | 50.81 | 5.04 | 167.0 / 509.1 | 256 | 1.00× | 1.027 | $0.46 | 22.98 |
+| Live R2 (`weur`) | 4 | 256 | 27.87 | 9.19 | 347.7 / 1,198.3 | 116 | 2.21× | 0.527 | $0.24 | 18.75 |
+| Live R2 (`weur`) | 8 | 256 | 19.25 | 13.30 | 452.9 / 1,023.2 | 62 | 4.13× | 0.371 | $0.17 | 12.96 |
+| Live R2 (`weur`) | 16 | 256 | 9.46 | 27.05 | 561.6 / 1,082.8 | 32 | 8.00× | 0.215 | $0.10 | 7.53 |
+| Live R2 (`weur`) | 32 | 256 | 5.23 | 48.98 | 569.5 / 935.6 | 16 | 16.00× | 0.090 | $0.04 | 3.36 |
+| Live R2 (`weur`) | 64 | 256 | 2.56 | 99.81 | 612.8 / 732.8 | 8 | 32.00× | 0.047 | $0.02 | 1.27 |
+| Live R2 (`weur`) | 128 | 256 | 1.53 | 167.55 | 737.6 / 783.7 | 4 | 64.00× | 0.023 | $0.011 | 1.10 |
+| Live R2 (`weur`, Giga) | 128 | 10,000 | 53.54 | 186.77 | 680.0 / 1,032.1 | 158 | 63.29× | 0.030 | $0.013 | 85.96 |
 
 Moving best-effort superseded-object `DELETE`s off the foreground commit path
 into a background queue drained on `close()` dramatically improved live R2
@@ -520,7 +597,12 @@ tail latency and throughput:
 Run the drill with synthetic data on the in-memory conditional store.
 The default run uses exclusive WAL, 40 inserts, five wipes, seed 1 and
 1024 blocks (4 MiB). Each insert commits separately. The default compaction
-threshold is eight deltas.
+threshold is eight external or 32 total deltas.
+
+Optimized builds of the wipe drill use the libc allocator for the SQLite
+workload and object store. Debug builds and the fault simulator keep Zig's
+default allocator. This matters when comparing local timings because Zig
+0.17.1 uses `SafeAllocator` even in safe mode.
 
 ```sh
 mise run wipe:drill
@@ -551,7 +633,10 @@ Use `--cache-bytes 4194304` for a 4 MiB block cache per tree. Add
 `--sync-compaction` to measure inline compaction with the same schedule.
 Use `--fence-s3` to run a five-round split-brain zombie-writer fencing test
 against either the mock or live S3, and `--fault-seeds N` to run `N` seeded
-deterministic fault-injection rounds on the mock store.
+deterministic fault-injection rounds on the mock store. Replay a single
+seed with `--seed N --fault-seeds 1`. Even seeds use the background worker
+and odd seeds use synchronous compaction. The mock counts a scheduled
+fault as consumed only when a matching request reaches it.
 
 Each wipe disables writes during SQLite close, abandons the local
 image and any spill file, then checks the contents of
@@ -576,6 +661,35 @@ with an unbounded image. `compactions` counts published bases.
 Byte totals count object bodies. The mock measures local execution and
 any requested delay.
 
+### SQLite metadata writes on the mock store
+
+The same 100 WAL inserts took longer on larger volumes because each file
+extension queued the entire allocation table. The table scales with
+volume capacity even when most of it contains zeroes. The VFS now queues
+only the blocks whose bytes changed.
+
+| Volume capacity | Full table, commits/s | Changed blocks, commits/s | Full drill before → after |
+| --- | ---: | ---: | ---: |
+| 4 MiB | 4,869 | 4,786 | 30 → 30 ms |
+| 64 MiB | 3,665 | 4,810 | 39 → 31 ms |
+| 1 GiB | 712 | 3,492 | 182 → 41 ms |
+| 4 GiB | 183 | 1,948 | 697 → 73 ms |
+
+Each column reports the median of seven runs, alternating the two builds
+on an Intel Core Ultra 9 288V with Linux x86_64, Zig 0.17.1 safe mode,
+SQLite 3.55.0 and the libc allocator in both builds. Full drill time
+includes startup, all five wipes and verification. Every run recovered
+all acknowledged rows and passed `integrity_check`. The mock adds no
+network delay. These timings do not predict live R2 latency.
+
+```sh
+zig build -Doptimize=safe
+for blocks in 1024 16384 262144 1048576; do
+  taskset -c 0-3 ./zig-out/bin/millefeuille-wipe-drill --mock --mode wal \
+    --ops 100 --wipes 5 --seed 1 --blocks "$blocks"
+done
+```
+
 ### Live Cloudflare R2 verification and wiped-disk drills
 
 The S3 client (`std.http.Client` + TLS + SigV4) and SQLite wiped-disk drills
@@ -588,55 +702,57 @@ precondition required by the head protocol (`4` PUTs, `2` GETs, `1` DELETE):
 
 | Probe step | Expected result | Measured latency (ms) |
 | --- | --- | ---: |
-| `PutObject` with `If-None-Match: *` (create) | `200 OK` + ETag | 550.6 |
-| `PutObject` with `If-None-Match: *` (duplicate) | `412 Precondition Failed` | 104.3 |
-| `GetObject` + ETag verification | `200 OK`, body & ETag match | 350.8 |
-| `PutObject` with stale `If-Match` | `412 Precondition Failed` | 97.2 |
-| `PutObject` with current `If-Match` (CAS advance) | `200 OK`, new ETag | 310.2 |
-| `DeleteObject` + post-delete `404` check | `204` / `404` | 98.0 |
+| `PutObject` with `If-None-Match: *` (create) | `200 OK` + ETag | 446.1 |
+| `PutObject` with `If-None-Match: *` (duplicate) | `412 Precondition Failed` | 83.7 |
+| `GetObject` + ETag verification | `200 OK`, body & ETag match | 222.9 |
+| `PutObject` with stale `If-Match` | `412 Precondition Failed` | 97.6 |
+| `PutObject` with current `If-Match` (CAS advance) | `200 OK`, new ETag | 219.6 |
+| `DeleteObject` + post-delete `404` check | `204` / `404` | 90.8 |
 
-Rejected preconditions (`412`) returned in ~97–104 ms while durable conditional
-writes (`If-Match` CAS) took ~310 ms, reflecting R2's durable write path from a
-residential link; the initial `If-None-Match: *` create also includes DNS/TLS
-setup.
+The successful conditional update took 219.6 ms in this probe. The
+first create also includes connection setup. Network timings varied
+between sessions on the residential link. The probe and benchmark
+tables come from separate runs, so a change in median latency cannot
+be attributed entirely to the engine. Request counts show the effect
+of combining small writes into one PUT more directly.
 
 Next, `millefeuille-wipe-drill --fence-s3` ran five consecutive split-brain
 rounds against live R2: Owner `k` committed `5` rows and paused, Owner `k+1`
 took over and advanced the head, and Owner `k` woke up and attempted a zombie
 SQLite commit. Every zombie commit (`5/5`) was rejected with `error.Fenced`
 via live R2 `If-Match` `412 Precondition Failed`, leaving all `25/25`
-legitimate rows intact and `PRAGMA integrity_check = ok` (`49.8 s`, `145`
-PUTs, `173` GETs, `94` DELETEs).
+legitimate rows intact and `PRAGMA integrity_check = ok` (`14.4 s`, `61`
+PUTs, `26` GETs, `10` DELETEs).
 
 Wiped-disk SQLite drills then ran against live Cloudflare R2 across Small,
 Medium, Huge and Giga scales plus a `DELETE + EXTRA` baseline (`seed=1`,
-background compaction enabled). Every wipe deleted the local directory, took
-over from a fresh owner, passed `PRAGMA integrity_check`, and matched every
-acknowledged row and payload byte with zero data loss:
+format v3 inline `head` and background compaction enabled). Every wipe deleted
+the local directory, took over from a fresh owner, passed
+`PRAGMA integrity_check`, and matched every acknowledged row and payload byte
+with zero data loss:
 
 | Live R2 tier (`weur`) | Mode & payload | Rows | Wipes | Lost | Live / res. blocks (~MiB) | Cache evictions | Commit p50 / p95 / p99 / max (ms) | TPS | Cold p50 / max (s) | PUT / GET / DELETE |
 | --- | --- | ---: | ---: | ---: | --- | ---: | --- | ---: | --- | --- |
-| Baseline (64 MiB) | `DELETE + EXTRA`, 0 B | 10 | 2 | 0 | 4 / 4 (<0.1) | 0 | 1904.9 / 3678.7 / 3678.7 / 3678.7 | 0.47 | 1.87 / 2.40 | 137 / 66 / 91 |
-| Small (64 MiB) | `WAL + FULL`, 0 B | 50 | 5 | 0 | 102 / 102 (0.4) | 0 | 504.0 / 994.6 / 3247.0 / 3247.0 | 1.67 | 2.51 / 3.33 | 173 / 161 / 113 |
-| Medium (64 MiB, async del) | `WAL + FULL`, 4 KiB + idx, 4 MiB cache | 200 | 10 | 0 | 1,235 / 1,024 (4.8) | 459 | 343.0 / 562.9 / 1489.4 / 5858.1 | 2.50 | 4.52 / 6.62 | 644 / 558 / 425 |
-| Huge (64 MiB, async del) | `WAL + FULL`, 8 KiB + idx, 4 MiB cache | 500 | 15 | 0 | 2,060 / 1,024 (8.0) | 12,303 | 366.5 / 595.7 / 1436.8 / 10007.2 | 2.24 | 7.44 / 10.98 | 1,573 / 1,269 / 1,043 |
-| Giga (128 MiB) | `WAL + FULL`, 16 KiB + idx, 4 MiB cache | 1,500 | 20 | 0 | 7,119 / 1,024 (27.8) | 229,514 | 792.7 / 1455.0 / 10386.6 / 38626.4 | 0.98 | 15.10 / 23.93 | 4,690 / 3,021 / 3,124 |
+| Baseline (64 MiB) | `DELETE + EXTRA`, 0 B | 10 | 2 | 0 | 4 / 4 (<0.1) | 0 | 721.9 / 1633.2 / 1633.2 / 1633.2 | 1.03 | 0.61 / 0.90 | 61 / 15 / 14 |
+| Small (64 MiB) | `WAL + FULL`, 0 B | 50 | 5 | 0 | 102 / 102 (0.4) | 0 | 325.7 / 657.4 / 762.2 / 762.2 | 3.18 | 1.28 / 1.52 | 94 / 80 / 33 |
+| Medium (64 MiB, v3) | `WAL + FULL`, 4 KiB + idx, 4 MiB cache | 200 | 10 | 0 | 1,235 / 1,024 (4.8) | 459 | 341.6 / 543.7 / 684.8 / 2828.3 | 2.85 | 1.48 / 3.06 | 390 / 280 / 170 |
+| Huge (64 MiB, v3) | `WAL + FULL`, 8 KiB + idx, 4 MiB cache | 500 | 15 | 0 | 2,060 / 1,024 (8.0) | 12,435 | 367.1 / 566.3 / 1610.2 / 3400.1 | 2.53 | 2.89 / 4.67 | 970 / 636 / 439 |
+| Giga (128 MiB, v3) | `WAL + FULL`, 16 KiB + idx, 4 MiB cache | 1,500 | 20 | 0 | 7,119 / 1,024 (27.8) | 225,635 | 393.7 / 1319.7 / 4891.3 / 11250.4 | 1.78 | 3.80 / 11.42 | 2,992 / 1,703 / 1,425 |
 
-Key observations across the live R2 tiers:
+Exclusive WAL needed one remote flush per steady commit. DELETE with
+EXTRA used four. Median WAL commit latency ranged from 326 to 367 ms
+through 8.0 MiB and reached 393.7 ms at 27.8 MiB. The largest run
+recorded 225,635 evictions and 148,448 spill reloads with a 4 MiB block
+cache per tree.
 
-- Switching from `DELETE + EXTRA` (`4` remote flushes/commit) to exclusive
-  `WAL + FULL` (`1` remote flush/commit) cut live R2 commit p50 by **~4×**.
-- Growing the live database from `0.4 MiB` to `8.0 MiB` kept commit `p50` flat
-  (`476–504 ms`) because sparse `BlockTree` delta commits touch only modified
-  pages. At `27.8 MiB` (`7×` larger than the `4 MiB` RAM cap, `229,514`
-  evictions, `145,437` spill reloads, `673 MiB` uploaded and `1.25 GiB`
-  downloaded), larger `16 KiB` deltas and cache spill activity raised `p50` to
-  `792.7 ms` and `p99` to `10.39 s` during compaction cleanup, with `0` lost
-  rows across all `20` full wipes.
-- Cold-start time scales with compacted base size (`2.51 s` at `0.4 MiB`,
-  `5.53 s` at `8.0 MiB`, `15.10 s` p50 at `27.8 MiB` over a residential link)
-  and drops sharply immediately after a compaction (wipe 19 used `96` GETs in
-  `20.67 s`; wipe 20 after compaction dropped to `19` GETs in `10.95 s`).
+Giga uploaded 2,674 MiB and downloaded 3,022 MiB across 149 compactions
+(down from 176 compactions / 3,037 MiB before separating external delta
+counts from inline deltas). Each head update also resends up to 256 KiB
+of retained inline frames until compaction covers them.
+
+A cold start fetches inline frames with the head. Median recovery at
+27.8 MiB took 3.80 s (max 11.42 s) in v1.0.0 versus 15.10 s (max 23.93 s)
+in the v2 run.
 
 #### Fair 3-way live Cloudflare R2 container shootout (Millefeuille vs. Litestream)
 
@@ -648,7 +764,7 @@ at both its default `sync-interval: 1s` and an aggressive `sync-interval: 100ms`
 
 | Engine (ephemeral container → live R2 `weur`) | Schedule | Acknowledged | Recovered | Lost | Integrity | Commit p50 (ms) | Cold restore (s) |
 | --- | --- | ---: | ---: | ---: | --- | ---: | ---: |
-| Millefeuille (`WAL + FULL`, sync CAS) | 40 ops, 5 wipes | 40 | 40 | **0** | ok | 534.8 | 2.86 (p50) |
+| Millefeuille (`WAL + FULL`, sync CAS, v3) | 40 ops, 5 wipes | 40 | 40 | **0** | ok | 226.2 | 0.86 (p50) |
 | Litestream `v0.5.20` (default `1s`, burst) | 40 ops, 5 wipes | 40 | 0 | **40** | no replica | local disk | 2.31 |
 | Litestream `v0.5.20` (default `1s`, 200 ms pace) | 40 ops, 5 wipes | 40 | 29 | **11** | ok | local disk | 1.86 |
 | Litestream `v0.5.20` (aggressive `100ms`, burst) | 40 ops, 5 wipes | 40 | 0 | **40** | no replica | local disk | 2.36 |
@@ -698,11 +814,17 @@ gives `RPO = 0`, at the cost of network latency on unbatched writes.
   a background cleanup queue (drained on `close()`, skipped on `abandon()`)
   subsequently cut live R2 `p99` latency by `62%–89%` and boosted `128`-writer
   sustained endurance throughput from `86.1` to `155.2` flushes/s.
+- Format v3 embeds the commit descriptor and up to 256 KiB of deltas
+  in `head`. Single-writer PUTs per flush fell from 3.03 to 1.03 across
+  the two runs. Median raw flush latency went from 305.3 to 167.0 ms.
+  The Giga SQLite run uploaded 3,037 MiB against 673 MiB in v2, mostly
+  because the worker kept rebuilding the growing base.
 - **Estimated R2 list-price cost:** At Cloudflare R2 rates beyond the monthly
   free tier (`$4.50`/M Class A PUTs, `$0.36`/M Class B GETs, `$0` DELETEs and
-  egress), unbatched exclusive `WAL + FULL` costs `$1.35` per 100k commits
-  (`3` PUTs/commit), while `128`-writer group commit drops measured Class A
-  cost to **`$0.021` per 100k flushes** (`0.0478` PUTs/flush).
+  egress), the single-writer group-commit benchmark used **`$0.46`** of PUTs
+  per 100k flushes (`~1.03` PUTs/flush). With 128 writers the same benchmark cut
+  the estimated Class A cost to **`$0.011–$0.013` per 100k flushes**
+  (`0.023–0.030` PUTs/flush).
 
 ### Target container limits (Cloudflare Containers)
 
@@ -758,6 +880,20 @@ volume. Call `try vfs.open("db", .wal_exclusive)` for exclusive WAL with
 FULL sync or use `.delete_extra` for a rollback journal with EXTRA sync.
 Use one connection and one caller at a time. Leave room for SQLite's
 journal suffixes within the 255-byte filename limit.
+
+On a fresh remote volume the VFS flushes an empty directory before
+accepting file writes. Closing the remote volume before the first file
+sync leaves a valid directory. A file created without a sync can disappear.
+The allocator resumes at the next free block and moves back when a
+truncate or deletion frees a lower block.
+
+The VFS keeps the last encoded directory and block IDs in memory. When a
+file grows or shrinks, it compares the new bytes with that image and clears
+any obsolete IDs. It checksums the entire reserved area, including zero
+padding, and queues only the 4 KiB blocks that changed. On a 1 GiB volume
+the directory reserves 257 blocks. A small WAL append usually changes just
+the first block and the block containing the checksum. These writes share
+the same remote flush as the WAL data.
 
 Finalize statements before closing. For a clean shutdown call
 `sqlite.close(db)`, `vfs.unregister()` and `try remote.close()` in order.
@@ -821,7 +957,12 @@ covers two maximum segments and two fully populated checkpoints.
 `capacityStatus()` reports file lengths for segments, metadata and temporary
 files. Snapshot-pinned data counts until GC unlinks it. The low-space and
 hard-refusal thresholds are 80% and 90%, each capped at capacity minus
-reserve. Bounded volumes scan the directory for each admission check.
+reserve. A bounded volume starts with the marker and manifest lengths.
+Recovery counts regular files after truncating tails and removing orphans.
+Admission uses a running byte count for appends, seals, checkpoints,
+snapshots, replica metadata and GC. An explicit `capacityStatus()` scan
+refreshes the count, including temporary files. Keep the lab exclusive
+to the engine while it is open.
 
 A write, discard, FUA or snapshot creation can return `NoSpaceLeft` before
 the current usage reaches the threshold if the operation would cross it.
@@ -1227,3 +1368,7 @@ page. Further writes to that private page need no copy.
 [0017. Store nonzero remote blocks and hash pages incrementally](decisions/0017-sparse-remote-volume-and-merkle-digest.md)
 
 [0018. Bound resident blocks and build remote bases in the background](decisions/0018-bounded-lru-cache-and-async-compaction.md)
+
+[0019. Publish small remote commits in one round trip](decisions/0019-inline-head-single-rtt-commits.md)
+
+[0020. Fence a restored primary until its write epoch advances](decisions/0020-fence-restored-primaries.md)

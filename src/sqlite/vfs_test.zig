@@ -278,6 +278,51 @@ test "unaligned writes preserve neighbors and freed blocks and partial tails rea
     try testing.expectEqualSlices(u8, "\x00\x00\x00\x00\x00\x00\x00" ++ "x", &buf);
 }
 
+test "a small write budget covers changed directory blocks and recovery clears old mappings" {
+    var mock = mf.MockRemoteStore.init(allocator, io);
+    defer mock.deinit();
+    const store = mock.store();
+    var options = config;
+    options.block_count = 16384;
+    options.max_unacked_bytes = 4 * 4096;
+
+    {
+        const remote = try mf.Remote.create(allocator, store, options);
+        defer remote.abandon();
+        var files = try Vfs.Files.init(remote);
+        defer files.deinit();
+
+        const db = try files.open("db", true);
+        try files.truncate(db, 950 * 4096);
+        const journal = try files.open("db-journal", true);
+        try files.write(journal, 0, "saved");
+        try files.sync();
+    }
+
+    options.max_unacked_bytes = config.max_unacked_bytes;
+    {
+        const remote = try mf.Remote.takeover(allocator, store, options);
+        defer remote.abandon();
+        var files = try Vfs.Files.init(remote);
+        defer files.deinit();
+
+        const db = try files.open("db", false);
+        try testing.expectEqual(950 * 4096, files.fileSize(db));
+        try files.truncate(db, 4096);
+        try files.sync();
+    }
+
+    const remote = try mf.Remote.takeover(allocator, store, options);
+    defer remote.abandon();
+    var files = try Vfs.Files.init(remote);
+    defer files.deinit();
+
+    try testing.expectEqual(4096, files.fileSize(try files.open("db", false)));
+    var buf: [5]u8 = undefined;
+    try testing.expectEqual(buf.len, try files.read(try files.open("db-journal", false), 0, &buf));
+    try testing.expectEqualStrings("saved", &buf);
+}
+
 test "metadata damage and duplicate block references fail closed even with a valid remote digest" {
     for ([_]bool{ false, true }) |repair_crc| {
         var mock = mf.MockRemoteStore.init(allocator, io);
@@ -319,10 +364,11 @@ test "an exhausted write budget fails the SQL statement and blocks later publica
     var session: Session = undefined;
     try session.start(try mf.Remote.create(allocator, mock.store(), limited), .delete_extra, "budget");
     defer session.wipe();
+    const before = session.vfs.files.remote.durable_seq;
     const rc = c.sqlite3_exec(session.db, "CREATE TABLE t(id INTEGER)", null, null, null);
     try testing.expect(rc != c.SQLITE_OK);
     try testing.expectError(error.RecoveryRequired, session.vfs.files.sync());
-    try testing.expectEqual(0, session.vfs.files.remote.durable_seq);
+    try testing.expectEqual(before, session.vfs.files.remote.durable_seq);
 }
 
 test "exclusive WAL recovers every acknowledged row after wipes with a two-block cache" {
@@ -359,4 +405,29 @@ test "exclusive WAL recovers every acknowledged row after wipes with a two-block
         try testing.expect(remote.stats.cache_evictions > 0);
         try testing.expect(remote.stats.compactions > 0);
     }
+}
+
+test "a clean remote close before the first file sync leaves a valid empty catalog" {
+    var mock = mf.MockRemoteStore.init(allocator, io);
+    defer mock.deinit();
+    const remote = try mf.Remote.create(allocator, mock.store(), config);
+    {
+        errdefer remote.abandon();
+        var files = try Vfs.Files.init(remote);
+        defer files.deinit();
+        try files.write(try files.open("db", true), 0, "unsynced");
+    }
+    try remote.close();
+
+    const fresh = try mf.Remote.open(allocator, mock.store(), config);
+    defer fresh.abandon();
+    var files = try Vfs.Files.init(fresh);
+    defer files.deinit();
+    try testing.expectError(error.FileNotFound, files.open("db", false));
+
+    const other = try files.open("other", true);
+    try files.write(other, 7, "x");
+    var bytes: [8]u8 = undefined;
+    try testing.expectEqual(bytes.len, try files.read(other, 0, &bytes));
+    try testing.expectEqualSlices(u8, "\x00\x00\x00\x00\x00\x00\x00x", &bytes);
 }

@@ -79,6 +79,85 @@ test "remote flush, discard and close recover the same blocks as the reference m
     try expectBlock(fresh, 0, &Format.zero);
 }
 
+test "small flush publishes only the head unless inline storage is disabled" {
+    for ([_]bool{ true, false }) |allow_inline| {
+        var mock = Mock.init(allocator, io);
+        defer mock.deinit();
+        var options = config;
+        if (!allow_inline) options.max_inline_head_bytes = 0;
+
+        const volume = try Remote.create(allocator, mock.store(), options);
+        const before = mock.stats();
+        try writeBatch(volume, 5, &a);
+        const requests: u64 = if (allow_inline) 1 else 2;
+        try testing.expectEqual(requests, mock.stats().puts - before.puts);
+        try testing.expectEqual(0, mock.stats().gets);
+        try testing.expectEqual(0, mock.stats().deletes);
+        try testing.expectEqual(requests, mock.count());
+        try volume.close();
+
+        const fresh = try Remote.open(allocator, mock.store(), options);
+        defer fresh.abandon();
+        try testing.expectEqual(requests, mock.stats().gets);
+        try testing.expectEqual(requests, fresh.stats.cold_start_gets);
+        try testing.expectEqual(2, fresh.head.write_epoch);
+        try testing.expectEqual(1, fresh.head.commit_epoch);
+        try expectBlock(fresh, 5, &a);
+    }
+}
+
+test "takeover replays a mixed chain and a background base frees its inline budget" {
+    var mock = Mock.init(allocator, io);
+    defer mock.deinit();
+    var options = config;
+    options.compact_after_deltas = 2;
+    const write_frame_bytes = 4163;
+    options.max_inline_head_bytes = write_frame_bytes;
+    options.cache_bytes = @sizeOf(Remote.Block);
+
+    {
+        const volume = try Remote.create(allocator, mock.store(), options);
+        defer volume.abandon();
+        try writeBatch(volume, 1, &a);
+        try writeBatch(volume, 2, &b);
+        try testing.expectEqual(4, mock.stats().puts);
+        try testing.expectEqual(0, mock.stats().deletes);
+    }
+
+    {
+        const volume = try Remote.takeover(allocator, mock.store(), options);
+        defer volume.abandon();
+        try testing.expectEqual(2, mock.stats().gets);
+        try testing.expectEqual(2, volume.stats.cold_start_gets);
+        try expectBlock(volume, 1, &a);
+        try expectBlock(volume, 2, &b);
+
+        _ = try volume.discard(1);
+        _ = try volume.flush();
+        try waitForBase(volume);
+        try testing.expectEqual(4, mock.stats().gets);
+        try testing.expectEqual(0, mock.stats().deletes);
+        try testing.expectEqual(4, mock.count());
+
+        const before = mock.stats();
+        try writeBatch(volume, 3, &a);
+        volume.waitForCleanup();
+        try testing.expectEqual(1, mock.stats().puts - before.puts);
+        try testing.expectEqual(2, mock.stats().deletes);
+        try testing.expectEqual(2, mock.count());
+    }
+
+    const before = mock.stats();
+    const fresh = try Remote.takeover(allocator, mock.store(), options);
+    defer fresh.abandon();
+    try testing.expectEqual(2, mock.stats().gets - before.gets);
+    try testing.expectEqual(2, fresh.stats.cold_start_gets);
+    try testing.expectEqual(4, fresh.durable_seq);
+    try expectBlock(fresh, 1, &Format.zero);
+    try expectBlock(fresh, 2, &b);
+    try expectBlock(fresh, 3, &a);
+}
+
 test "remote mock changes opaque tags even on identical overwrites" {
     var mock = Mock.init(allocator, io);
     defer mock.deinit();
@@ -121,7 +200,7 @@ test "remote occupied head refuses open and takeover fences the previous epoch e
     try expectBlock(winner, 1, &a);
 }
 
-test "remote lost head reply after publication verifies the record and resumes without replay" {
+test "remote lost inline head reply after publication needs only one readback" {
     var mock = Mock.init(allocator, io);
     defer mock.deinit();
     const store = mock.store();
@@ -134,8 +213,9 @@ test "remote lost head reply after publication verifies the record and resumes w
 
         try testing.expectEqual(1, try volume.flush());
         try testing.expectEqual(1, volume.stats.reconciliations);
-        try testing.expectEqual(4, mock.stats().puts);
-        try testing.expectEqual(2, mock.stats().gets);
+        try testing.expectEqual(2, mock.stats().puts);
+        try testing.expectEqual(1, mock.stats().gets);
+        try testing.expectEqual(0, mock.stats().deletes);
 
         _ = try volume.write(2, &b);
         try testing.expectEqual(2, try volume.flush());
@@ -151,11 +231,7 @@ test "remote lost head reply before publication preserves the prior frontier and
     var mock = Mock.init(allocator, io);
     defer mock.deinit();
     const store = mock.store();
-    var options = config;
-    options.compact_after_deltas = 2;
-    options.async_compaction = false;
-
-    const volume = try Remote.create(allocator, store, options);
+    const volume = try Remote.create(allocator, store, config);
     _ = try volume.write(1, &a);
     _ = try volume.flush();
 
@@ -167,13 +243,28 @@ test "remote lost head reply before publication preserves the prior frontier and
     try testing.expectError(error.RecoveryRequired, volume.write(1, &b));
     try testing.expectError(error.RecoveryRequired, volume.discard(1));
     try volume.close();
-    try testing.expectEqual(7, mock.stats().puts);
+    try testing.expectEqual(3, mock.stats().puts);
+    try testing.expectEqual(1, mock.stats().gets);
     try testing.expectEqual(0, mock.stats().deletes);
-    try testing.expectError(error.HeadOccupied, Remote.open(allocator, store, options));
+    try testing.expectError(error.HeadOccupied, Remote.open(allocator, store, config));
 
-    const fresh = try Remote.takeover(allocator, store, options);
+    const fresh = try Remote.takeover(allocator, store, config);
     defer fresh.abandon();
     try testing.expectEqual(1, fresh.durable_seq);
+    try expectBlock(fresh, 1, &a);
+}
+
+test "a lost reply to the vacant head update preserves inline data and allows normal open" {
+    var mock = Mock.init(allocator, io);
+    defer mock.deinit();
+    const volume = try Remote.create(allocator, mock.store(), config);
+    try writeBatch(volume, 1, &a);
+    mock.inject(.drop_put_reply_after_commit, "head");
+    try volume.close();
+    try testing.expectEqual(1, mock.stats().gets);
+
+    const fresh = try Remote.open(allocator, mock.store(), config);
+    defer fresh.abandon();
     try expectBlock(fresh, 1, &a);
 }
 
@@ -279,7 +370,8 @@ test "remote concurrent flushes share one next batch and recover every acknowled
         }
         try testing.expectEqual(8, volume.stats.flushes);
         try testing.expectEqual(2, volume.stats.batches);
-        try testing.expectEqual(7, mock.stats().puts);
+        try testing.expectEqual(3, mock.stats().puts);
+        try testing.expectEqual(0, mock.stats().deletes);
     }
 
     const fresh = try Remote.takeover(allocator, store, options);
@@ -297,8 +389,8 @@ test "remote periodic compaction keeps cold reads bounded and removes superseded
     const store = mock.store();
     var options = config;
     options.compact_after_deltas = 3;
+    options.max_inline_head_bytes = 0;
     options.async_compaction = false;
-    options.max_in_flight_uploads = 1;
 
     {
         const volume = try Remote.create(allocator, store, options);
@@ -312,7 +404,8 @@ test "remote periodic compaction keeps cold reads bounded and removes superseded
             _ = try volume.flush();
         }
         try testing.expectEqual(2, volume.stats.compactions);
-        try testing.expectEqual(4, mock.count());
+        try testing.expectEqual(3, mock.count());
+        try testing.expectEqual(5, mock.stats().deletes);
     }
 
     const before = mock.stats().gets;
@@ -320,7 +413,7 @@ test "remote periodic compaction keeps cold reads bounded and removes superseded
     defer fresh.abandon();
 
     try testing.expectEqual(mock.stats().gets - before, fresh.stats.cold_start_gets);
-    try testing.expect(fresh.stats.cold_start_gets <= 3 + options.compact_after_deltas);
+    try testing.expectEqual(3, fresh.stats.cold_start_gets);
     try expectBlock(fresh, 0, &Format.zero);
     try expectBlock(fresh, 2, &a);
     try expectBlock(fresh, 6, &a);
@@ -362,25 +455,14 @@ fn damage(store: RemoteStore, key: []const u8) !void {
     try overwrite(store, key, object.data);
 }
 
-fn replaceLogicalDigest(volume: *Remote) !void {
-    var head = volume.head;
-    var commit = volume.commit.?;
-    head.logical_digest[0] ^= 1;
-    commit.logical_digest = head.logical_digest;
-    const record = try commit.encode(allocator);
-    defer allocator.free(record);
-
-    head.commit_digest = Format.digest(record);
-    head.commit_key = .commit(head.commit_seq, head.commit_digest);
-    try overwrite(volume.store, head.commit_key.slice(), record);
-
+fn overwriteHead(store: RemoteStore, head: *const Format.Head) !void {
     const data = try head.encode(allocator);
     defer allocator.free(data);
-    try overwrite(volume.store, "head", data);
+    try overwrite(store, "head", data);
 }
 
 test "remote cold recovery fails closed on damaged or missing objects and an inconsistent logical digest" {
-    const Damage = enum { head, commit, delta, base, missing_commit, missing_delta, missing_base, logical };
+    const Damage = enum { head, delta, base, missing_delta, missing_base, logical, epoch };
     for (std.enums.values(Damage)) |fault| {
         var mock = Mock.init(allocator, io);
         defer mock.deinit();
@@ -388,6 +470,7 @@ test "remote cold recovery fails closed on damaged or missing objects and an inc
         var options = config;
         options.compact_after_deltas = 2;
         options.async_compaction = false;
+        options.max_inline_head_bytes = 0;
 
         {
             const volume = try Remote.create(allocator, store, options);
@@ -397,22 +480,84 @@ test "remote cold recovery fails closed on damaged or missing objects and an inc
                 _ = try volume.flush();
             }
 
-            const commit = volume.head.commit_key.slice();
-            const base = volume.commit.?.base_ref.?.key.slice();
-            const delta = volume.commit.?.deltas[0].object.key.slice();
+            var head = volume.head;
+            const base = head.base_ref.?.key.slice();
+            const delta = head.deltas[0].payload.external.key.slice();
             switch (fault) {
                 .head => try damage(store, "head"),
-                .commit => try damage(store, commit),
                 .base => try damage(store, base),
                 .delta => try damage(store, delta),
-                .missing_commit => try store.delete(commit),
                 .missing_base => try store.delete(base),
                 .missing_delta => try store.delete(delta),
-                .logical => try replaceLogicalDigest(volume),
+                .logical => {
+                    head.logical_digest[0] ^= 1;
+                    try overwriteHead(store, &head);
+                },
+                .epoch => {
+                    head.write_epoch += 1;
+                    head.commit_epoch = head.write_epoch;
+                    try overwriteHead(store, &head);
+                },
             }
         }
         try testing.expectError(error.Corrupt, Remote.takeover(allocator, store, options));
     }
+}
+
+fn updateCrc(data: []u8) void {
+    const end = data.len - 4;
+    const crc = std.hash.crc.@"CRC-32/ISCSI".hash(data[0..end]);
+    std.mem.writeInt(u32, data[end..][0..4], crc, .little);
+}
+
+test "head rejects earlier versions and a commit epoch that disagrees with the final inline frame" {
+    var mock = Mock.init(allocator, io);
+    defer mock.deinit();
+    const volume = try Remote.create(allocator, mock.store(), config);
+    defer volume.abandon();
+    try writeBatch(volume, 1, &a);
+
+    const data = try volume.head.encode(allocator);
+    defer allocator.free(data);
+    for ([_]u16{ 1, 2 }) |version| {
+        std.mem.writeInt(u16, data[4..6], version, .little);
+        updateCrc(data);
+        try testing.expectError(error.Corrupt, Format.Head.decode(allocator, data));
+    }
+
+    var head = volume.head;
+    head.write_epoch = 2;
+    for ([_]u64{ 0, 2, 3 }) |epoch| {
+        head.commit_epoch = epoch;
+        try overwriteHead(mock.store(), &head);
+        try testing.expectError(error.Corrupt, Remote.takeover(allocator, mock.store(), config));
+    }
+}
+
+fn copyHead(gpa: std.mem.Allocator, bytes: []const u8) !void {
+    const copy = blk: {
+        const head = try Format.Head.decode(gpa, bytes);
+        defer head.deinit(gpa);
+        break :blk try head.clone(gpa);
+    };
+    defer copy.deinit(gpa);
+
+    const encoded = try copy.encode(gpa);
+    defer gpa.free(encoded);
+    try testing.expectEqualSlices(u8, bytes, encoded);
+}
+
+test "decoded heads and compaction snapshots own their inline frames across allocation failures" {
+    var mock = Mock.init(allocator, io);
+    defer mock.deinit();
+    const volume = try Remote.create(allocator, mock.store(), config);
+    defer volume.abandon();
+    try writeBatch(volume, 0, &a);
+    try writeBatch(volume, 1, &b);
+    const bytes = try volume.head.encode(allocator);
+    defer allocator.free(bytes);
+
+    try testing.checkAllAllocationFailures(allocator, copyHead, .{bytes});
 }
 
 test "remote malformed frames fail even with a valid outer digest" {
@@ -424,21 +569,21 @@ test "remote malformed frames fail even with a valid outer digest" {
     _ = try volume.discard(1);
     _ = try volume.flush();
 
-    const commit = &volume.commit.?;
-    var delta = commit.deltas[0];
-    const object = try volume.store.getWithEtag(allocator, delta.object.key.slice());
-    defer object.deinit(allocator);
-    try testing.expect(object.data.len < 2 * a.len);
+    var head = volume.head;
+    var delta = head.deltas[0];
+    const original = delta.payload.inline_data;
+    try testing.expect(original.len < 2 * a.len);
+    head.deltas = (&delta)[0..1];
 
     var tree = try BlockTree.init(allocator, config.block_count, .{ .io = io });
     defer tree.deinit();
 
     const Fault = enum { magic, version, crc, bounds, order, op, trailing, truncated };
     for (std.enums.values(Fault)) |fault| {
-        const bytes = try allocator.alloc(u8, object.data.len + 1);
+        const bytes = try allocator.alloc(u8, original.len + 1);
         defer allocator.free(bytes);
-        @memcpy(bytes[0..object.data.len], object.data);
-        var data = bytes[0..object.data.len];
+        @memcpy(bytes[0..original.len], original);
+        var data = bytes[0..original.len];
         const header_size = 6 + 5 * 8;
         const second = header_size + 17 + a.len;
         switch (fault) {
@@ -451,14 +596,15 @@ test "remote malformed frames fail even with a valid outer digest" {
             .trailing => data = bytes,
             .truncated => data = data[0 .. data.len - 1],
         }
-        if (fault != .crc) {
-            const end = data.len - 4;
-            const crc = std.hash.crc.@"CRC-32/ISCSI".hash(data[0..end]);
-            std.mem.writeInt(u32, data[end..][0..4], crc, .little);
-        }
-        delta.object.digest = Format.digest(data);
-        delta.object.byte_len = data.len;
-        try testing.expectError(error.Corrupt, Format.applyDelta(data, commit, &delta, 0, &tree));
+        if (fault != .crc) updateCrc(data);
+        delta.payload = .{ .inline_data = data };
+        const frame = try head.encode(allocator);
+        defer allocator.free(frame);
+        try testing.expectError(error.Corrupt, Format.Head.decode(allocator, frame));
+
+        const hash = Format.digest(data);
+        delta.payload = .{ .external = .{ .key = .delta(1, 2, hash), .digest = hash, .byte_len = data.len } };
+        try testing.expectError(error.Corrupt, Format.applyDelta(data, &head, &delta, 0, &tree));
     }
 }
 
@@ -522,7 +668,6 @@ test "remote seeded wipes replay acknowledged prefixes across epochs and compact
     var options = config;
     options.compact_after_deltas = 4;
     options.async_compaction = false;
-    options.max_in_flight_uploads = 1;
 
     var volume = try Remote.create(allocator, store, options);
     for (0..24) |_| {
@@ -563,7 +708,7 @@ test "remote sparse 64 MiB image matches a full tree after edits, compactions an
     defer mock.deinit();
     var options = config;
     options.block_count = 16_384;
-    options.compact_after_deltas = 3;
+    options.compact_after_deltas = 1;
     options.async_compaction = false;
 
     var image: SparseImage = .empty;
@@ -610,7 +755,7 @@ test "remote sparse 64 MiB image matches a full tree after edits, compactions an
     defer fresh.abandon();
 
     try testing.expect(meter.allocated_bytes < options.block_count * @sizeOf(Remote.Block));
-    try testing.expectEqual(5, fresh.stats.cold_start_gets);
+    try testing.expectEqual(2, fresh.stats.cold_start_gets);
     try testing.expectEqual(1, fresh.liveBlocks());
     try testing.expectEqual(try referenceDigest(allocator, options.block_count, &image), fresh.logicalDigest());
     try expectBlock(fresh, 64, &Format.zero);
@@ -666,6 +811,7 @@ test "bounded cache spills live blocks, preserves recency across base scans and 
     options.cache_bytes = 8 * 4096 + 1;
     options.async_compaction = false;
     options.compact_after_deltas = 2;
+    options.max_inline_head_bytes = 0;
     var reference = try BlockTree.init(allocator, options.block_count, .{ .io = io });
     defer reference.deinit();
 
@@ -752,16 +898,17 @@ fn writeBatch(volume: *Remote, id: u64, data: *const Remote.Block) !void {
 
 const CheckReferences = struct {
     store: RemoteStore,
-    commit: Format.Commit,
+    head: Format.Head,
 
     fn check(ctx: *anyopaque) !void {
         const self: *CheckReferences = @ptrCast(@alignCast(ctx));
-        if (self.commit.base_ref) |base| {
+        if (self.head.base_ref) |base| {
             const object = try self.store.getWithEtag(allocator, base.key.slice());
             object.deinit(allocator);
         }
-        for (self.commit.deltas) |delta| {
-            const object = try self.store.getWithEtag(allocator, delta.object.key.slice());
+        for (self.head.deltas) |delta| {
+            if (delta.payload == .inline_data) continue;
+            const object = try self.store.getWithEtag(allocator, delta.payload.external.key.slice());
             object.deinit(allocator);
         }
     }
@@ -773,6 +920,7 @@ test "background compaction preserves later deltas and reclaims only after publi
     var options = config;
     options.cache_bytes = 4096;
     options.compact_after_deltas = 3;
+    options.max_inline_head_bytes = 0;
 
     {
         const volume = try Remote.create(allocator, mock.store(), options);
@@ -784,36 +932,36 @@ test "background compaction preserves later deltas and reclaims only after publi
         for (0..3) |id| try writeBatch(volume, id, &a);
         try gate.entered.waitTimeout(io, Gate.timeout);
         try writeBatch(volume, 0, &b);
-        try testing.expectEqual(4, volume.commit.?.deltas.len);
+        try testing.expectEqual(4, volume.head.deltas.len);
         try testing.expectEqual(0, volume.stats.compactions);
         gate.release.set(io);
         try waitForBase(volume);
 
-        var check = CheckReferences{ .store = mock.store(), .commit = volume.commit.? };
+        var check = CheckReferences{ .store = mock.store(), .head = volume.head };
         mock.beforeHeadCas(.{ .context = &check, .run = CheckReferences.check });
         try writeBatch(volume, 3, &b);
         try testing.expectEqual(1, volume.stats.compactions);
-        try testing.expectEqual(3, volume.commit.?.baseSeq());
-        try testing.expectEqual(2, volume.commit.?.deltas.len);
+        try testing.expectEqual(3, volume.head.baseSeq());
+        try testing.expectEqual(2, volume.head.deltas.len);
         volume.waitForCleanup();
-        try testing.expectEqual(5, mock.count());
+        try testing.expectEqual(4, mock.count());
 
         _ = try volume.discard(1);
         _ = try volume.flush();
         try waitForBase(volume);
-        check.commit = volume.commit.?;
+        check.head = volume.head;
         mock.beforeHeadCas(.{ .context = &check, .run = CheckReferences.check });
         try writeBatch(volume, 4, &b);
         try testing.expectEqual(2, volume.stats.compactions);
-        try testing.expectEqual(6, volume.commit.?.baseSeq());
-        try testing.expectEqual(1, volume.commit.?.deltas.len);
+        try testing.expectEqual(6, volume.head.baseSeq());
+        try testing.expectEqual(1, volume.head.deltas.len);
         volume.waitForCleanup();
-        try testing.expectEqual(4, mock.count());
+        try testing.expectEqual(3, mock.count());
     }
 
     const fresh = try Remote.takeover(allocator, mock.store(), options);
     defer fresh.abandon();
-    try testing.expectEqual(4, fresh.stats.cold_start_gets);
+    try testing.expectEqual(3, fresh.stats.cold_start_gets);
     try expectBlock(fresh, 0, &b);
     try expectBlock(fresh, 1, &Format.zero);
     try expectBlock(fresh, 2, &a);
@@ -827,6 +975,7 @@ test "close publishes a waiting base at the durable sequence and abandon leaves 
         defer mock.deinit();
         var options = config;
         options.compact_after_deltas = 2;
+        options.max_inline_head_bytes = 0;
         const volume = try Remote.create(allocator, mock.store(), options);
         try writeBatch(volume, 1, &a);
         try writeBatch(volume, 2, &b);
@@ -839,7 +988,9 @@ test "close publishes a waiting base at the durable sequence and abandon leaves 
             try testing.expectEqual(before, mock.stats());
         } else {
             try volume.close();
-            try testing.expectEqual(3, mock.count());
+            try testing.expectEqual(2, mock.count());
+            try testing.expectEqual(2, mock.stats().puts - before.puts);
+            try testing.expectEqual(2, mock.stats().deletes);
         }
 
         const fresh = if (abandon)
@@ -848,7 +999,7 @@ test "close publishes a waiting base at the durable sequence and abandon leaves 
             try Remote.open(allocator, mock.store(), options);
         defer fresh.abandon();
         try testing.expectEqual(2, fresh.durable_seq);
-        try testing.expectEqual(@as(u64, if (abandon) 4 else 3), fresh.stats.cold_start_gets);
+        try testing.expectEqual(@as(u64, if (abandon) 3 else 2), fresh.stats.cold_start_gets);
         try expectBlock(fresh, 1, &a);
         try expectBlock(fresh, 2, &b);
     }
@@ -859,6 +1010,7 @@ test "a fenced writer joins a blocked base upload and removes its unused base" {
     defer mock.deinit();
     var options = config;
     options.compact_after_deltas = 2;
+    options.max_inline_head_bytes = 0;
 
     const stale = try Remote.create(allocator, mock.store(), options);
     var gate: Gate = .{};
@@ -889,7 +1041,7 @@ test "a fenced writer joins a blocked base upload and removes its unused base" {
     try expectBlock(fresh, 2, &Format.zero);
 }
 
-test "a write flood stays within twice the delta threshold across wipes" {
+test "an inline write flood stays within twice the total chain threshold across wipes" {
     var mock = Mock.init(allocator, io);
     defer mock.deinit();
     var options = config;
@@ -901,12 +1053,12 @@ test "a write flood stays within twice the delta threshold across wipes" {
         else
             try Remote.takeover(allocator, mock.store(), options);
         defer volume.abandon();
-        try testing.expect(volume.stats.cold_start_gets <= 7);
-        try testing.expectEqual(epoch * 12, volume.durable_seq);
+        try testing.expect(volume.stats.cold_start_gets <= 2);
+        try testing.expectEqual(epoch * 20, volume.durable_seq);
 
-        for (0..12) |id| {
-            try writeBatch(volume, id, if (epoch % 2 == 0) &a else &b);
-            try testing.expect(volume.commit.?.deltas.len <= 4);
+        for (0..20) |id| {
+            try writeBatch(volume, id % options.block_count, if (epoch % 2 == 0) &a else &b);
+            try testing.expect(volume.head.deltas.len <= 16);
         }
         try testing.expect(volume.stats.compactions > 0);
     }
@@ -930,11 +1082,40 @@ test "a damaged spill extent cannot become a zero block or enter a base" {
     try testing.expectEqualSlices(u8, &Format.zero, &data);
 }
 
+test "canceled compaction retries at the delta limit without failing the next flush" {
+    const Cancel = struct {
+        fn run(ctx: *anyopaque) !void {
+            try Gate.pause(ctx);
+            return error.Canceled;
+        }
+    };
+
+    var mock = Mock.init(allocator, io);
+    defer mock.deinit();
+    var options = config;
+    options.compact_after_deltas = 1;
+    options.max_inline_head_bytes = 0;
+    const volume = try Remote.create(allocator, mock.store(), options);
+    defer volume.abandon();
+
+    var gate: Gate = .{};
+    defer gate.release.set(io);
+    mock.beforeBasePut(.{ .context = &gate, .run = Cancel.run });
+    try writeBatch(volume, 0, &a);
+    try gate.entered.waitTimeout(io, Gate.timeout);
+    try writeBatch(volume, 1, &b);
+    gate.release.set(io);
+    try writeBatch(volume, 2, &a);
+    try testing.expectEqual(3, volume.durable_seq);
+    try testing.expectEqual(1, volume.stats.compactions);
+}
+
 test "a failed rebuild keeps the durable prefix and retries without dropping pending writes" {
     var mock = Mock.init(allocator, io);
     defer mock.deinit();
     var options = config;
     options.compact_after_deltas = 1;
+    options.max_inline_head_bytes = 0;
 
     const volume = try Remote.create(allocator, mock.store(), options);
     defer volume.abandon();
@@ -965,6 +1146,7 @@ test "takeover before a ready base is published leaves the winning delta chain i
     defer mock.deinit();
     var options = config;
     options.compact_after_deltas = 2;
+    options.max_inline_head_bytes = 0;
 
     const stale = try Remote.create(allocator, mock.store(), options);
     try writeBatch(stale, 0, &a);
@@ -1022,17 +1204,32 @@ test "flush returns without waiting for superseded-object deletes while close dr
 
     var options = config;
     options.compact_after_deltas = 2;
+    options.max_inline_head_bytes = 0;
     const volume = try Remote.create(allocator, wrapper.store(), options);
-    errdefer volume.abandon();
-
-    try writeBatch(volume, 0, &a);
-    try writeBatch(volume, 1, &b);
-    try wrapper.gate.entered.waitTimeout(io, Gate.timeout);
-    try writeBatch(volume, 2, &a);
+    {
+        errdefer volume.abandon();
+        try writeBatch(volume, 0, &a);
+        try writeBatch(volume, 1, &b);
+        try waitForBase(volume);
+        try writeBatch(volume, 2, &a);
+        try wrapper.gate.entered.waitTimeout(io, Gate.timeout);
+    }
     try testing.expectEqual(3, volume.durable_seq);
     try testing.expectEqual(0, mock.stats().deletes);
 
     wrapper.gate.release.set(io);
     try volume.close();
-    try testing.expect(mock.stats().deletes >= 2);
+    try testing.expectEqual(2, mock.stats().deletes);
+}
+
+test "the mock counts a GET fault only when the matching request fails" {
+    var mock = Mock.init(allocator, io);
+    defer mock.deinit();
+    const volume = try Remote.create(allocator, mock.store(), config);
+    defer volume.abandon();
+    mock.inject(.fail_next_get, "head");
+    try writeBatch(volume, 0, &a);
+    try testing.expectEqual(0, mock.stats().get_errors);
+    try testing.expectError(error.RequestTimeout, mock.store().getWithEtag(allocator, "head"));
+    try testing.expectEqual(1, mock.stats().get_errors);
 }

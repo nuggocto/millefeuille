@@ -36,6 +36,8 @@ snapshots: [types.max_snapshots]Snapshot,
 snapshot_count: usize,
 last_snapshot_id: types.SnapshotId,
 
+used_bytes: u64,
+backup_active: bool,
 pins: Gc.Pins,
 compaction: ?Compaction,
 
@@ -54,6 +56,7 @@ fn initialize(allocator: std.mem.Allocator, storage: Storage, geometry: Lab.Geom
     const self = try allocator.create(Volume);
     errdefer allocator.destroy(self);
     self.allocator = allocator;
+    self.backup_active = false;
     self.pins = .{};
     self.compaction = null;
     self.snapshot_count = 0;
@@ -80,6 +83,7 @@ fn initialize(allocator: std.mem.Allocator, storage: Storage, geometry: Lab.Geom
         .root_digest = self.map.digest(),
     }, staged);
 
+    self.used_bytes = if (geometry.capacity_bytes != 0) Capacity.initial_bytes else 0;
     self.progress = .{};
     self.state = .healthy;
     return self;
@@ -89,6 +93,7 @@ pub fn open(allocator: std.mem.Allocator, storage: Storage) !*Volume {
     const self = try allocator.create(Volume);
     errdefer allocator.destroy(self);
     self.allocator = allocator;
+    self.backup_active = false;
     self.pins = .{};
     self.compaction = null;
     self.snapshot_count = 0;
@@ -121,6 +126,10 @@ pub fn open(allocator: std.mem.Allocator, storage: Storage) !*Volume {
         try resumed.?.sync();
     }
 
+    self.used_bytes = if (self.lab.geometry.capacity_bytes != 0)
+        (try Capacity.status(allocator, &self.lab)).used_bytes
+    else
+        0;
     self.active = resumed.?;
     self.progress = .{
         .accepted = record.durable_seq,
@@ -174,15 +183,32 @@ fn loadBaseline(self: *Volume, record: Manifest.Record) !CowMap {
 }
 
 fn verifyBaseline(self: *const Volume, map: *const CowMap, first: types.SegmentId, verify_blocks: bool) !void {
+    var reader: Segment.BlockReader = .{ .lab = &self.lab };
+    errdefer reader.close() catch {};
+
     for (0..map.block_count) |index| {
         const block_id: types.BlockId = .{ .value = index };
         const location = try map.get(block_id) orelse continue;
         if (location.segment_id.value >= first.value) return error.Corrupt;
-        if (verify_blocks) {
-            var block: types.Block = undefined;
-            try Segment.readBlock(&self.lab, location.segment_id, location.offset, location.sequence, block_id, &block);
+        if (verify_blocks) try self.verifyRetainedBlock(&reader, block_id, location);
+    }
+    try reader.close();
+}
+
+fn verifyRetainedBlock(
+    self: *const Volume,
+    reader: *Segment.BlockReader,
+    block_id: types.BlockId,
+    location: BlockMap.Location,
+) !void {
+    if (self.snapshot_count > 0) {
+        const previous = &self.snapshots[self.snapshot_count - 1].map;
+        if (try previous.get(block_id)) |verified| {
+            if (std.meta.eql(location, verified)) return;
         }
     }
+
+    _ = try reader.read(block_id, location);
 }
 
 fn replay(lab: *const Lab, map: anytype, record: Manifest.Record) !?Segment {
@@ -232,17 +258,21 @@ fn replay(lab: *const Lab, map: anytype, record: Manifest.Record) !?Segment {
 fn verifyMap(self: *const Volume, record: Manifest.Record) !void {
     if (!std.mem.eql(u8, &self.catalog().rootDigest(self.map.digest()), &record.root_digest)) return error.Corrupt;
 
+    var reader: Segment.BlockReader = .{ .lab = &self.lab };
+    errdefer reader.close() catch {};
+
     for (0..self.map.block_count) |index| {
-        const location = try self.map.get(.{ .value = index }) orelse continue;
+        const block_id: types.BlockId = .{ .value = index };
+        const location = try self.map.get(block_id) orelse continue;
         const id = location.segment_id;
         if (id.value == 0 or id.value > record.last_segment_id.value or
             location.sequence.value > record.durable_seq.value) return error.Corrupt;
         if (id.value == record.last_segment_id.value and
             location.offset + Record.write_size > record.last_segment_end) return error.Corrupt;
 
-        var block: types.Block = undefined;
-        try Segment.readBlock(&self.lab, id, location.offset, location.sequence, .{ .value = index }, &block);
+        if (id.value < record.first_segment_id.value) try self.verifyRetainedBlock(&reader, block_id, location);
     }
+    try reader.close();
 }
 
 fn removeOrphans(self: *Volume, record: Manifest.Record) !void {
@@ -327,6 +357,7 @@ pub fn adoptEpoch(self: *Volume, epoch: WriteEpoch) !void {
 
     var record = try self.nextGeneration();
     record.write_epoch = epoch;
+    record.requires_new_epoch = self.manifest.staged;
 
     errdefer self.state = .recovery_required;
     try self.manifest.publish(record);
@@ -375,8 +406,10 @@ fn mapLogicalDigest(self: *const Volume, map: *const CowMap) ![32]u8 {
     return digest;
 }
 
-pub fn capacityStatus(self: *const Volume) !CapacityStatus {
-    return Capacity.status(self.allocator, &self.lab);
+pub fn capacityStatus(self: *Volume) !CapacityStatus {
+    const status = try Capacity.status(self.allocator, &self.lab);
+    if (self.lab.geometry.capacity_bytes != 0) self.used_bytes = status.used_bytes;
+    return status;
 }
 
 fn appendGrowth(self: *const Volume, size: u64) u64 {
@@ -394,9 +427,9 @@ fn append(
     if (self.state != .healthy) return error.RecoveryRequired;
     if (block_id.value >= self.map.block_count) return error.OutOfBounds;
 
+    const growth = self.appendGrowth(if (data != null) Record.write_size else Record.discard_size);
     if (self.lab.geometry.capacity_bytes != 0) {
-        const status = try self.capacityStatus();
-        const growth = self.appendGrowth(if (data != null) Record.write_size else Record.discard_size);
+        const status = Capacity.limits(self.lab.geometry, self.used_bytes);
         try status.admit(growth, if (expected == null) .client else .maintenance);
     }
 
@@ -414,6 +447,7 @@ fn append(
         try self.map.discard(block_id);
     }
 
+    if (self.lab.geometry.capacity_bytes != 0) self.used_bytes += growth;
     try self.progress.advanceWritten(sequence);
     return sequence;
 }
@@ -485,16 +519,15 @@ pub fn fuaWriteWithEpoch(self: *Volume, epoch: WriteEpoch, block_id: types.Block
 
 fn prepareCheckpoint(self: *Volume, snapshots: usize) !types.CheckpointId {
     if (self.state != .healthy) return error.RecoveryRequired;
+    var growth: u64 = 0;
     if (self.lab.geometry.capacity_bytes != 0) {
-        const status = try self.capacityStatus();
+        const status = Capacity.limits(self.lab.geometry, self.used_bytes);
         const live = self.map.memoryStats().live_blocks;
         const seal: u64 = if (self.active.state == .sealed) 0 else Record.seal_size;
-        const growth = seal + Checkpoint.checkpointBytes(live, snapshots);
-        if (snapshots > self.snapshot_count) {
-            try status.admit(growth + Checkpoint.snapshotBytes(live), .client);
-        } else {
-            try status.admit(growth, .maintenance);
-        }
+        growth = seal + Checkpoint.checkpointBytes(live, snapshots);
+        const creating = snapshots > self.snapshot_count;
+        if (creating) growth += Checkpoint.snapshotBytes(live);
+        try status.admit(growth, if (creating) .client else .maintenance);
     }
 
     _ = try self.flushPending();
@@ -504,6 +537,7 @@ fn prepareCheckpoint(self: *Volume, snapshots: usize) !types.CheckpointId {
     errdefer self.state = .recovery_required;
     try self.active.rotate();
     try self.active.sync();
+    self.used_bytes += growth;
     return .{ .value = previous.value + 1 };
 }
 
@@ -632,12 +666,17 @@ pub fn deleteSnapshotWithEpoch(self: *Volume, epoch: WriteEpoch, id: types.Snaps
     for (index..table.count) |i| table.entries[i] = table.entries[i + 1];
     try self.publishCheckpoint(checkpoint_id, &table);
 
+    const removed = if (self.lab.geometry.capacity_bytes != 0)
+        Checkpoint.snapshotBytes(self.snapshots[index].map.memoryStats().live_blocks)
+    else
+        0;
     self.snapshots[index].map.deinit();
     self.snapshot_count -= 1;
     for (index..self.snapshot_count) |i| self.snapshots[i] = self.snapshots[i + 1];
 
     errdefer self.state = .recovery_required;
     try self.lab.unlink(&Checkpoint.snapshotName(id));
+    self.used_bytes -= removed;
     try Storage.requireSync(self.lab.storage.fsyncDir());
 }
 
@@ -659,7 +698,9 @@ pub fn collectGarbage(self: *Volume, allocator: std.mem.Allocator) !GcStats {
 
 pub fn collectGarbageWithEpoch(self: *Volume, epoch: WriteEpoch, allocator: std.mem.Allocator) !GcStats {
     try self.requireEpoch(epoch);
-    return Gc.collect(self, allocator);
+    const stats = try Gc.collect(self, allocator);
+    if (self.lab.geometry.capacity_bytes != 0) self.used_bytes -= stats.reclaimed_bytes;
+    return stats;
 }
 
 pub fn beginCompaction(self: *Volume, source: ?types.SegmentId) !bool {
@@ -1377,6 +1418,38 @@ fn exerciseSnapshotDamage(storage: Storage) !void {
 
 test "missing snapshot, corrupt snapshot or damage to its only retained block fails closed" {
     try runBoth(exerciseSnapshotDamage);
+}
+
+test "recovery checks each changed location across overlapping snapshots and the live checkpoint" {
+    var sim = SimStorage.init(testing.allocator, 71);
+    defer sim.deinit();
+    const storage = sim.storage();
+    const volume = try init(testing.allocator, storage, specimen);
+    _ = try volume.write(other, &b);
+    _ = try volume.write(seven, &a);
+    _ = try volume.createSnapshot();
+    _ = try volume.write(seven, &b);
+    const middle = (try volume.map.get(seven)).?;
+    _ = try volume.createSnapshot();
+    _ = try volume.write(seven, &a);
+    const live = (try volume.map.get(seven)).?;
+    _ = try volume.checkpoint();
+    try volume.close();
+
+    for ([_]BlockMap.Location{ middle, live }) |location| {
+        const name = Segment.fileName(location.segment_id);
+        try sim.corrupt(&name, location.offset + Record.header_size, 1);
+        sim.crash();
+        try testing.expectError(error.Corrupt, open(testing.allocator, storage));
+        try sim.corrupt(&name, location.offset + Record.header_size, 1);
+        sim.crash();
+    }
+
+    const recovered = try open(testing.allocator, storage);
+    defer recovered.close() catch @panic("close failed");
+    try expectSnapshotBlock(recovered, .{ .value = 1 }, seven, &a);
+    try expectSnapshotBlock(recovered, .{ .value = 2 }, seven, &b);
+    try expectBlock(recovered, seven, &a);
 }
 
 const SnapshotChange = enum {

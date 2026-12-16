@@ -207,18 +207,21 @@ pub fn read(
     id: types.CheckpointId,
     sequence: types.Sequence,
 ) !Image {
-    return readImage(allocator, lab, id, sequence);
+    return readImage(allocator, lab, id, sequence, null);
 }
 
 pub fn readSnapshot(allocator: std.mem.Allocator, lab: *const Lab, descriptor: Descriptor) !CowMap {
-    var image = try readImage(allocator, lab, descriptor.id, descriptor.created_seq);
-    errdefer image.map.deinit();
-    if (!std.mem.eql(u8, &image.map.digest(), &descriptor.map_digest)) return error.Corrupt;
-
+    const image = try readImage(allocator, lab, descriptor.id, descriptor.created_seq, &descriptor.map_digest);
     return image.map;
 }
 
-fn readImage(allocator: std.mem.Allocator, lab: *const Lab, id: anytype, sequence: types.Sequence) !Image {
+fn readImage(
+    allocator: std.mem.Allocator,
+    lab: *const Lab,
+    id: anytype,
+    sequence: types.Sequence,
+    expected_map_digest: ?*const [32]u8,
+) !Image {
     if (id.value == 0) return error.Corrupt;
     const storage = try lab.lockedStorage();
     const file = storage.openFile(&nameFor(id)) catch |err| switch (err) {
@@ -226,7 +229,7 @@ fn readImage(allocator: std.mem.Allocator, lab: *const Lab, id: anytype, sequenc
         else => return err,
     };
 
-    var image = readFile(allocator, lab, file, id, sequence) catch |err| {
+    var image = readFile(allocator, lab, file, id, sequence, expected_map_digest) catch |err| {
         storage.closeFile(file) catch {};
         return switch (err) {
             error.Truncated => error.Corrupt,
@@ -244,6 +247,7 @@ fn readFile(
     file: Storage.File,
     id: anytype,
     sequence: types.Sequence,
+    expected_map_digest: ?*const [32]u8,
 ) !Image {
     const storage = lab.storage;
     const size = try storage.fileSize(file);
@@ -276,6 +280,10 @@ fn readFile(
     const catalog: Catalog = if (version == 2) try Catalog.decode(prefix[base.len..], sequence) else .{};
     var map = try CowMap.decode(allocator, encoded, lab.geometry.block_count, lab.geometry.segment_max_bytes);
     errdefer map.deinit();
+    if (expected_map_digest) |expected_digest| {
+        if (!std.mem.eql(u8, encoded[encoded.len - expected_digest.len ..], expected_digest)) return error.Corrupt;
+    }
+
     for (0..map.block_count) |index| {
         const location = try map.get(.{ .value = index }) orelse continue;
         if (location.sequence.value > sequence.value) return error.Corrupt;

@@ -219,6 +219,9 @@ pub const Primary = struct {
             if (!authority.verify(volume.lab.geometry.volume_id, config.owner, config.epoch)) return error.Fenced;
         }
 
+        if (volume.manifest.record.requires_new_epoch and config.epoch.value == volume.writeEpoch().value)
+            return error.StaleEpoch;
+
         const window = try allocator.alloc(?Wire.Append, config.max_gap_entries);
         errdefer allocator.free(window);
         @memset(window, null);

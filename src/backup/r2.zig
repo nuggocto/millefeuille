@@ -58,6 +58,7 @@ pub const S3Store = struct {
         session_token: ?[]const u8 = null,
         region: []const u8 = "auto",
         timeout_ms: ?u32 = null,
+        max_get_bytes: usize = 256 * 1024 * 1024,
     };
 
     pub const Object = struct {
@@ -77,6 +78,7 @@ pub const S3Store = struct {
     credentials: SigV4.Credentials,
     stats: Stats = .{},
     timeout_ms: ?u32 = null,
+    max_get_bytes: usize,
 
     pub fn init(config: Config) !S3Store {
         const endpoint = std.mem.trimEnd(u8, config.endpoint, "/");
@@ -95,6 +97,7 @@ pub const S3Store = struct {
             .client = .{ .allocator = config.allocator, .io = config.io },
             .endpoint = endpoint,
             .timeout_ms = config.timeout_ms,
+            .max_get_bytes = config.max_get_bytes,
             .host = host,
             .namespace = try Namespace.init(config.bucket, config.prefix),
             .credentials = .{
@@ -242,7 +245,7 @@ pub const S3Store = struct {
         if (status == .ok and method == .GET) {
             if (need_etag and reply.etag == null) return error.MissingETag;
             var buffer: [4096]u8 = undefined;
-            reply.data = try response.reader(&buffer).allocRemaining(allocator, .unlimited);
+            reply.data = try response.reader(&buffer).allocRemaining(allocator, .limited(self.max_get_bytes));
             _ = @atomicRmw(u64, &self.stats.bytes_downloaded, .Add, reply.data.?.len, .monotonic);
             return reply;
         }

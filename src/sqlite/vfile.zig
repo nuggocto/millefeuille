@@ -26,8 +26,11 @@ const Entry = struct {
 remote: *Remote,
 entries: [slots]Entry = @splat(.{}),
 metadata: []Block,
+metadata_end: usize = 0,
+metadata_changed: []bool,
 used: []bool,
 free_count: usize,
+next_free: usize,
 dirty: bool = false,
 failed: bool = false,
 
@@ -41,6 +44,8 @@ pub fn init(remote: *Remote) !Files {
 
     const metadata = try remote.allocator.alloc(Block, reserved);
     errdefer remote.allocator.free(metadata);
+    const changed = try remote.allocator.alloc(bool, reserved);
+    errdefer remote.allocator.free(changed);
     const used = try remote.allocator.alloc(bool, count);
     @memset(used[0..reserved], true);
     @memset(used[reserved..], false);
@@ -48,13 +53,17 @@ pub fn init(remote: *Remote) !Files {
     var self: Files = .{
         .remote = remote,
         .metadata = metadata,
+        .metadata_changed = changed,
         .used = used,
         .free_count = count - reserved,
+        .next_free = reserved,
     };
     errdefer self.releaseEntries();
 
     if (remote.accepted_seq == 0) {
+        @memset(std.mem.sliceAsBytes(metadata), 0);
         self.dirty = true;
+        try self.sync();
     } else {
         for (metadata, 0..) |*block, i| try remote.read(i, block);
         try self.decode(std.mem.sliceAsBytes(metadata));
@@ -69,6 +78,7 @@ fn releaseEntries(self: *Files) void {
 
 pub fn deinit(self: *Files) void {
     self.releaseEntries();
+    self.remote.allocator.free(self.metadata_changed);
     self.remote.allocator.free(self.metadata);
 }
 
@@ -113,35 +123,72 @@ fn decode(self: *Files, bytes: []const u8) !void {
         self.free_count -= count;
     }
     if (!std.mem.allEqual(u8, bytes[cursor..end], 0)) return error.Corrupt;
+    self.metadata_end = cursor;
+}
+
+fn updateMetadata(self: *Files, offset: usize, data: []const u8) void {
+    var done: usize = 0;
+    while (done < data.len) {
+        const index = (offset + done) / block_size;
+        const start = (offset + done) % block_size;
+        const n = @min(block_size - start, data.len - done);
+        const dest = self.metadata[index][start..][0..n];
+        const src = data[done..][0..n];
+        if (!std.mem.eql(u8, dest, src)) {
+            @memcpy(dest, src);
+            self.metadata_changed[index] = true;
+        }
+        done += n;
+    }
 }
 
 fn persist(self: *Files) !void {
     if (!self.dirty) return;
 
-    const bytes = std.mem.sliceAsBytes(self.metadata);
-    @memset(bytes, 0);
-    @memcpy(bytes[0..4], "MFSF");
-    std.mem.writeInt(u16, bytes[4..6], 1, .little);
-    std.mem.writeInt(u16, bytes[6..8], slots, .little);
-    std.mem.writeInt(u64, bytes[8..16], self.used.len, .little);
+    @memset(self.metadata_changed, false);
+
+    var header: [header_size]u8 = undefined;
+    @memcpy(header[0..4], "MFSF");
+    std.mem.writeInt(u16, header[4..6], 1, .little);
+    std.mem.writeInt(u16, header[6..8], slots, .little);
+    std.mem.writeInt(u64, header[8..16], self.used.len, .little);
+    self.updateMetadata(0, &header);
 
     var cursor: usize = header_size;
     for (&self.entries) |*entry| {
-        bytes[cursor] = entry.len;
-        @memcpy(bytes[cursor + 1 ..][0..entry.len], entry.path());
-        const size_at = cursor + 1 + max_name;
-        std.mem.writeInt(u64, bytes[size_at..][0..8], entry.size, .little);
+        var encoded: [entry_size]u8 = @splat(0);
+        encoded[0] = entry.len;
+        @memcpy(encoded[1..][0..entry.len], entry.path());
+        std.mem.writeInt(u64, encoded[1 + max_name ..], entry.size, .little);
+        self.updateMetadata(cursor, &encoded);
         cursor += entry_size;
 
-        for (entry.blocks.items) |id| {
-            std.mem.writeInt(u32, bytes[cursor..][0..4], id, .little);
-            cursor += 4;
-        }
+        if (comptime @import("builtin").cpu.arch.endian() != .little)
+            @compileError("The SQLite block ID array requires little-endian u32 values");
+        const ids = std.mem.sliceAsBytes(entry.blocks.items);
+        self.updateMetadata(cursor, ids);
+        cursor += ids.len;
     }
 
+    const zero: Block = @splat(0);
+    var tail = cursor;
+    while (tail < self.metadata_end) {
+        const n = @min(block_size, self.metadata_end - tail);
+        self.updateMetadata(tail, zero[0..n]);
+        tail += n;
+    }
+    self.metadata_end = cursor;
+
+    const bytes = std.mem.sliceAsBytes(self.metadata);
     const end = bytes.len - 4;
-    std.mem.writeInt(u32, bytes[end..][0..4], Crc32c.hash(bytes[0..end]), .little);
-    for (self.metadata, 0..) |*block, i| _ = try self.remote.write(i, block);
+    var checksum: [4]u8 = undefined;
+    std.mem.writeInt(u32, &checksum, Crc32c.hash(bytes[0..end]), .little);
+    self.updateMetadata(end, &checksum);
+
+    for (self.metadata, self.metadata_changed, 0..) |*block, changed, i| {
+        if (changed) _ = try self.remote.write(i, block);
+    }
+
     self.dirty = false;
 }
 
@@ -196,16 +243,22 @@ pub fn read(self: *Files, handle: Handle, offset: u64, dest: []u8) !usize {
     return len;
 }
 
-fn grow(self: *Files, entry: *Entry, size: u64) !void {
+fn grow(self: *Files, entry: *Entry, size: u64, zero_blocks: usize) !void {
     const needed = blockCount(size) - entry.blocks.items.len;
     if (needed > self.free_count) return error.NoSpaceLeft;
     try entry.blocks.ensureUnusedCapacity(self.remote.allocator, needed);
 
-    var next: usize = self.metadata.len;
+    errdefer self.failed = true;
     for (0..needed) |_| {
-        while (self.used[next]) next += 1;
-        self.used[next] = true;
-        entry.blocks.appendAssumeCapacity(@intCast(next));
+        while (self.used[self.next_free]) self.next_free += 1;
+        if (entry.blocks.items.len < zero_blocks) {
+            var block: Block = undefined;
+            try self.remote.read(self.next_free, &block);
+            if (!std.mem.allEqual(u8, &block, 0)) _ = try self.remote.discard(self.next_free);
+        }
+        self.used[self.next_free] = true;
+        entry.blocks.appendAssumeCapacity(@intCast(self.next_free));
+        self.next_free += 1;
     }
     self.free_count -= needed;
     entry.size = size;
@@ -217,7 +270,8 @@ pub fn write(self: *Files, handle: Handle, offset: u64, src: []const u8) !void {
     if (src.len == 0) return;
     const end = std.math.add(u64, offset, src.len) catch return error.OutOfBounds;
     const entry = &self.entries[handle];
-    if (end > entry.size) try self.grow(entry, end);
+    const previous_blocks = entry.blocks.items.len;
+    if (end > entry.size) try self.grow(entry, end, offset / block_size);
 
     errdefer self.failed = true;
     var done: usize = 0;
@@ -227,7 +281,13 @@ pub fn write(self: *Files, handle: Handle, offset: u64, src: []const u8) !void {
         const n = @min(src.len - done, block_size - start);
         const id = entry.blocks.items[position / block_size];
         var block: Block = undefined;
-        if (n != block_size) try self.remote.read(id, &block);
+        if (n != block_size) {
+            if (position / block_size < previous_blocks) {
+                try self.remote.read(id, &block);
+            } else {
+                @memset(&block, 0);
+            }
+        }
         @memcpy(block[start..][0..n], src[done..][0..n]);
         _ = try self.remote.write(id, &block);
         done += n;
@@ -237,7 +297,7 @@ pub fn write(self: *Files, handle: Handle, offset: u64, src: []const u8) !void {
 pub fn truncate(self: *Files, handle: Handle, size: u64) !void {
     if (self.failed) return error.RecoveryRequired;
     const entry = &self.entries[handle];
-    if (size >= entry.size) return self.grow(entry, size);
+    if (size >= entry.size) return self.grow(entry, size, blockCount(size));
 
     errdefer self.failed = true;
     const keep = blockCount(size);
@@ -252,6 +312,7 @@ pub fn truncate(self: *Files, handle: Handle, size: u64) !void {
     for (entry.blocks.items[keep..]) |id| {
         _ = try self.remote.discard(id);
         self.used[id] = false;
+        self.next_free = @min(self.next_free, id);
         self.free_count += 1;
     }
     entry.blocks.shrinkRetainingCapacity(keep);

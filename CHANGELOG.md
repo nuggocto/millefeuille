@@ -4,20 +4,40 @@ All notable changes to Millefeuille are documented here.
 
 ## [Unreleased]
 
-### Local node, NBD, replication, backup, and TUI
+## [1.0.0] - 2026-12-16
 
-- Serialized local Unix-socket node (`millefeuille-node`), NBD frontend with pure-Zig interop suite (`millefeuille-nbd-interop`), and interactive demo (`millefeuille-demo`).
-- Lab write-epoch authority, ordered replication with bounded resync, and verified online migration with source fencing.
-- Content-addressed online backup and verified restore targeting local object directories and Cloudflare R2 (`SigV4` HTTPS client and `cf` CLI wrapper).
-- Read-only `libvaxis` terminal UI (`millefeuille-tui`) with auto-detected dark/light palettes, event-driven input, and latency sparklines.
+### Local storage and replication
 
-### Remote-durable volume, SQLite VFS, and qualification benchmarks
+- Added the Unix socket node, NBD export and interoperability tests, plus a
+  read-only terminal UI and an interactive demo.
+- Added ordered replication with `Local` and `LocalPlusOne` durability, bounded
+  resync, a lab epoch authority and fenced online migration.
+- Added content-addressed online backup to local directories and R2. Only one
+  backup can run per volume. `Backup.verify` checks a recovery point on demand.
+  Restored primaries require a fresh epoch before reusing a follower.
+- Recovery reuses verified snapshot blocks and open segment handles. Bounded
+  volumes track file growth and reclamation between directory scans.
 
-- Object-store-backed `Remote` volume (`src/remote/`) with `If-None-Match: *` / `If-Match` single-writer head CAS, occupied-head refusal, crash takeover fencing, lost-reply reconciliation, and multi-writer group commit.
-- Sparse Merkle `BlockTree` (format v2), bounded O(1) LRU block cache backed by an unlinked spill file, background compaction, and non-blocking background superseded-object deletion.
-- `libsqlite3` VFS adapter (`src/sqlite/`) supporting exclusive `WAL + synchronous=FULL` and `DELETE + synchronous=EXTRA`.
-- Reproducible qualification tools (`millefeuille-bench`, `millefeuille-wipe-drill`, `mise run bench`, `mise run wipe:drill`) covering local NVMe/`tmpfs`, live Cloudflare R2 conditional probes, split-brain zombie fencing (`--fence-s3`), `5,000`-seed deterministic fault injection (`--fault-seeds`), and ephemeral-container shootouts against Litestream `v0.5.20`.
-- Architectural decision records `0007` through `0018`, consolidated [docs/book.md](docs/book.md), machine-readable [docs/benchmarks.json](docs/benchmarks.json), and project [README.md](README.md).
+### Remote durability and SQLite
+
+- Added conditional head publication, group commit, crash takeover and
+  lost-reply reconciliation. Remote format v3 embeds small batches in the
+  head. Versions 1 and 2 require a fresh prefix.
+- Added sparse Merkle verification, a bounded block cache and background
+  cleanup. Compaction starts at 8 external deltas or 32 total by default.
+  The S3 client limits GET bodies to 256 MiB unless configured otherwise.
+- Added a SQLite VFS for exclusive WAL with FULL sync and rollback journals
+  with EXTRA sync. It publishes the empty directory on first use, tracks
+  free blocks and writes only changed metadata blocks.
+
+### Operations and verification
+
+- Added local and remote benchmarks, the SQLite wipe drill, conditional
+  write and fencing probes, and [recorded results](docs/book.md#recorded-qualification-measurements).
+  Seeded runs report scheduled and consumed faults separately.
+- `mise run clean` removes only Zig output. `node:reset` validates the lab
+  marker, takes the volume lock and rejects unknown entries before deletion.
+- Added `-Dstrip=true` for executables and removed the empty static archive.
 
 ## [0.1.0] - 2026-12-14
 
@@ -40,6 +60,6 @@ First standalone local storage engine release on Linux `x86_64` with Zig `0.17.1
 
 ### Verification
 
-- Seeded deterministic simulation testing (`src/dst.zig`) across 64 interleaved seeds and 16 bounded-capacity seeds against the in-memory `Reference` model, covering power loss, sector reordering, torn writes, lost replies, failed syncs, `ENOSPC`, compaction races, and post-ACK corruption.
-- Real Linux process `SIGKILL` crash harness (`src/crash_lab.zig`) verifying 32 crash boundaries, kernel lock release, real-file corruption, and reserve-funded recovery.
+- Seeded deterministic simulation testing (`src/engine/dst.zig`) across 64 interleaved seeds and 16 bounded-capacity seeds against the in-memory `Reference` model, covering power loss, sector reordering, torn writes, lost replies, failed syncs, `ENOSPC`, compaction races, and post-ACK corruption.
+- Real Linux process `SIGKILL` crash harness (`src/cmd/crash_lab.zig`) verifying 32 crash boundaries, kernel lock release, real-file corruption, and reserve-funded recovery.
 - Architectural decision records `0001` through `0006` and operational guide in `docs/book.md`.

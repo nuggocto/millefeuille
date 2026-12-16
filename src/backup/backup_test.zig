@@ -460,3 +460,41 @@ test "backup manifest rejects inconsistent IDs, geometry, version and lengths ev
     manifest.snapshot_count = 2;
     try testing.expectError(error.CorruptBackup, Backup.Manifest.decode(manifest.encode(&buffer), id));
 }
+
+test "overlapping backups cannot capture a temporary baseline and verification catches corrupt reuse" {
+    var source = SimStorage.init(allocator, 71);
+    defer source.deinit();
+    const volume = try Volume.init(allocator, source.storage(), geometry);
+    defer volume.close() catch @panic("close failed");
+    var objects = SimStorage.init(allocator, 72);
+    defer objects.deinit();
+    var local = try Local.init(allocator, objects.storage());
+    defer local.close() catch @panic("close failed");
+    const store = local.store();
+    const next: Backup.BackupId = .{ .value = id.value + 1 };
+
+    _ = try volume.write(first, &a);
+    _ = try volume.createSnapshot();
+    _ = try volume.write(first, &b);
+    var job = try Backup.begin(allocator, volume, store, id, null);
+    defer job.abort() catch @panic("abort failed");
+    try testing.expectError(error.BackupInProgress, Backup.begin(allocator, volume, store, next, null));
+    try job.run();
+    try Backup.verify(allocator, store, id);
+
+    const key = Format.objectKey("obj", Format.hash(&a));
+    try store.delete(&key);
+    try store.put(&key, &c);
+    var second = try Backup.begin(allocator, volume, store, next, null);
+    defer second.abort() catch @panic("abort failed");
+    try second.run();
+    const manifest = try Backup.readManifest(allocator, store, next);
+    try testing.expectEqual(1, manifest.snapshot_count);
+    try testing.expectError(error.CorruptBackup, Backup.verify(allocator, store, next));
+    try store.delete(&key);
+    try store.put(&key, &a);
+    const map_key = Format.objectKey("map", manifest.live.map_digest);
+    try store.delete(&map_key);
+    try store.put(&map_key, "short");
+    try testing.expectError(error.CorruptBackup, Backup.verify(allocator, store, next));
+}

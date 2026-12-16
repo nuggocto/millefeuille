@@ -6,7 +6,7 @@ const Block = @import("../engine/types.zig").Block;
 
 pub const Digest = [32]u8;
 pub const zero: Block = @splat(0);
-const version = 2;
+const version = 3;
 
 pub fn digest(data: []const u8) Digest {
     var result: Digest = undefined;
@@ -31,10 +31,6 @@ pub const Key = struct {
         const value = std.fmt.bufPrint(&key.buffer, fmt, args) catch unreachable;
         key.len = @intCast(value.len);
         return key;
-    }
-
-    pub fn commit(seq: u64, hash: Digest) Key {
-        return print("commit-{d}-{x}", .{ seq, hash[0..16] });
     }
 
     pub fn base(seq: u64, hash: Digest) Key {
@@ -147,9 +143,10 @@ pub const Head = struct {
     owner_id: u64,
     commit_seq: u64 = 0,
     last_op_id: u64 = 0,
+    commit_epoch: u64 = 0,
     logical_digest: Digest,
-    commit_key: Key = .{},
-    commit_digest: Digest = @splat(0),
+    base_ref: ?Ref = null,
+    deltas: []const Delta = &.{},
 
     pub fn encode(self: *const Head, allocator: Allocator) ![]u8 {
         var frame = Frame{ .allocator = allocator };
@@ -163,15 +160,30 @@ pub const Head = struct {
         try frame.int(u64, self.owner_id);
         try frame.int(u64, self.commit_seq);
         try frame.int(u64, self.last_op_id);
+        try frame.int(u64, self.commit_epoch);
         try frame.add(&self.logical_digest);
-        try frame.key(self.commit_key);
-        try frame.add(&self.commit_digest);
+        try frame.int(u8, @intFromBool(self.base_ref != null));
+        if (self.base_ref) |base| try frame.ref(base);
+
+        try frame.int(u64, self.deltas.len);
+        for (self.deltas) |delta| {
+            try frame.int(u64, delta.seq_start);
+            try frame.int(u64, delta.seq_end);
+            try frame.int(u8, @backingInt(std.meta.activeTag(delta.payload)));
+            switch (delta.payload) {
+                .external => |object| try frame.ref(object),
+                .inline_data => |bytes| {
+                    try frame.int(u64, bytes.len);
+                    try frame.add(bytes);
+                },
+            }
+        }
         return frame.finish();
     }
 
-    pub fn decode(data: []const u8) !Head {
+    pub fn decode(allocator: Allocator, data: []const u8) !Head {
         var reader = try Cursor.init(data, "MFRH");
-        const head = Head{
+        var head = Head{
             .volume_id = try reader.int(u64),
             .block_count = try reader.int(u64),
             .write_epoch = try reader.int(u64),
@@ -183,21 +195,97 @@ pub const Head = struct {
             .owner_id = try reader.int(u64),
             .commit_seq = try reader.int(u64),
             .last_op_id = try reader.int(u64),
+            .commit_epoch = try reader.int(u64),
             .logical_digest = (try reader.take(32)).*,
-            .commit_key = try reader.key(),
-            .commit_digest = (try reader.take(32)).*,
+            .base_ref = switch (try reader.int(u8)) {
+                0 => null,
+                1 => try reader.ref(),
+                else => return error.Corrupt,
+            },
         };
+        const count = try reader.int(u64);
+        if (head.block_count == 0 or head.write_epoch == 0) return error.Corrupt;
+        if (head.state == .vacant and head.owner_id != 0) return error.Corrupt;
+
+        if (head.commit_seq == 0) {
+            if (head.last_op_id != 0 or head.commit_epoch != 0 or head.base_ref != null or count != 0)
+                return error.Corrupt;
+            try reader.finish();
+            return head;
+        }
+
+        if (head.last_op_id == 0 or head.commit_epoch == 0 or head.commit_epoch > head.write_epoch)
+            return error.Corrupt;
+        if (count > head.commit_seq or count > reader.rest.len / (16 + 1 + 8)) return error.Corrupt;
+
+        const deltas = try allocator.alloc(Delta, count);
+        errdefer allocator.free(deltas);
+        var initialized: usize = 0;
+        errdefer for (deltas[0..initialized]) |delta| delta.deinit(allocator);
+
+        var seq: u64 = 0;
+        var epoch: u64 = 0;
+        for (deltas, 0..) |*delta, index| {
+            const start = try reader.int(u64);
+            const end = try reader.int(u64);
+            if (start == 0 or start > end or end > head.commit_seq) return error.Corrupt;
+            if (index == 0 and head.base_ref != null) seq = start - 1;
+            if (start - 1 != seq) return error.Corrupt;
+
+            delta.* = .{ .seq_start = start, .seq_end = end, .payload = undefined };
+            switch (try reader.int(u8)) {
+                @backingInt(Delta.Tag.external) => {
+                    const object = try reader.ref();
+                    try object.key.check(.delta(start, end, object.digest));
+                    delta.payload = .{ .external = object };
+                },
+                @backingInt(Delta.Tag.inline_data) => {
+                    const len = try reader.int(u64);
+                    if (len == 0 or len > reader.rest.len) return error.Corrupt;
+                    const bytes = reader.rest[0..len];
+                    reader.rest = reader.rest[len..];
+                    delta.payload = .{ .inline_data = bytes };
+                    epoch = try applyDelta(bytes, &head, delta, epoch, null);
+                    delta.payload = .{ .inline_data = try allocator.dupe(u8, bytes) };
+                },
+                else => return error.Corrupt,
+            }
+            initialized += 1;
+            seq = end;
+        }
         try reader.finish();
 
-        if (head.block_count == 0 or head.write_epoch == 0) return error.Corrupt;
-        if (head.commit_seq == 0) {
-            if (head.commit_key.len != 0 or head.last_op_id != 0 or
-                !std.mem.allEqual(u8, &head.commit_digest, 0)) return error.Corrupt;
-        } else {
-            if (head.last_op_id == 0) return error.Corrupt;
-            try head.commit_key.check(.commit(head.commit_seq, head.commit_digest));
-        }
+        head.deltas = deltas;
+        if (count != 0 and seq != head.commit_seq) return error.Corrupt;
+        if (head.base_ref) |base| {
+            if (head.baseSeq() == 0) return error.Corrupt;
+            try base.key.check(.base(head.baseSeq(), base.digest));
+        } else if (count == 0) return error.Corrupt;
         return head;
+    }
+
+    pub fn baseSeq(self: *const Head) u64 {
+        return if (self.deltas.len == 0) self.commit_seq else self.deltas[0].seq_start - 1;
+    }
+
+    pub fn clone(self: *const Head, allocator: Allocator) !Head {
+        var copy = self.*;
+        const deltas = try allocator.dupe(Delta, self.deltas);
+        errdefer allocator.free(deltas);
+
+        for (deltas, 0..) |*delta, index| {
+            if (delta.payload == .inline_data) {
+                errdefer for (deltas[0..index]) |prior| prior.deinit(allocator);
+                delta.payload.inline_data = try allocator.dupe(u8, delta.payload.inline_data);
+            }
+        }
+        copy.deltas = deltas;
+        return copy;
+    }
+
+    pub fn deinit(self: *const Head, allocator: Allocator) void {
+        for (self.deltas) |delta| delta.deinit(allocator);
+        allocator.free(self.deltas);
     }
 };
 
@@ -212,103 +300,18 @@ pub const Ref = struct {
     }
 };
 
-pub const DeltaRef = struct {
-    object: Ref,
+pub const Delta = struct {
+    const Tag = enum(u8) { external = 0, inline_data = 1 };
+
     seq_start: u64,
     seq_end: u64,
-};
+    payload: union(Tag) {
+        external: Ref,
+        inline_data: []const u8,
+    },
 
-pub const Commit = struct {
-    volume_id: u64,
-    write_epoch: u64,
-    commit_seq: u64,
-    op_id: u64,
-    block_count: u64,
-    logical_digest: Digest,
-    base_ref: ?Ref = null,
-    deltas: []const DeltaRef = &.{},
-
-    pub fn encode(self: *const Commit, allocator: Allocator) ![]u8 {
-        var frame = Frame{ .allocator = allocator };
-        defer frame.deinit();
-
-        try frame.start("MFRC");
-        try frame.int(u64, self.volume_id);
-        try frame.int(u64, self.write_epoch);
-        try frame.int(u64, self.commit_seq);
-        try frame.int(u64, self.op_id);
-        try frame.int(u64, self.block_count);
-        try frame.add(&self.logical_digest);
-        try frame.int(u8, @intFromBool(self.base_ref != null));
-        if (self.base_ref) |base| try frame.ref(base);
-
-        try frame.int(u64, self.deltas.len);
-        for (self.deltas) |delta| {
-            try frame.ref(delta.object);
-            try frame.int(u64, delta.seq_start);
-            try frame.int(u64, delta.seq_end);
-        }
-        return frame.finish();
-    }
-
-    pub fn decode(allocator: Allocator, data: []const u8, head: *const Head) !Commit {
-        try verify(data, head.commit_digest);
-        var reader = try Cursor.init(data, "MFRC");
-        var commit = Commit{
-            .volume_id = try reader.int(u64),
-            .write_epoch = try reader.int(u64),
-            .commit_seq = try reader.int(u64),
-            .op_id = try reader.int(u64),
-            .block_count = try reader.int(u64),
-            .logical_digest = (try reader.take(32)).*,
-        };
-        if (commit.volume_id != head.volume_id or commit.block_count != head.block_count or
-            commit.commit_seq == 0 or commit.commit_seq != head.commit_seq or commit.op_id != head.last_op_id or
-            commit.write_epoch == 0 or commit.write_epoch > head.write_epoch or
-            !std.mem.eql(u8, &commit.logical_digest, &head.logical_digest)) return error.Corrupt;
-
-        commit.base_ref = switch (try reader.int(u8)) {
-            0 => null,
-            1 => try reader.ref(),
-            else => return error.Corrupt,
-        };
-        const count = try reader.int(u64);
-        if (count > reader.rest.len / (2 + 32 + 8 + 16)) return error.Corrupt;
-
-        const deltas = try allocator.alloc(DeltaRef, count);
-        errdefer allocator.free(deltas);
-
-        var seq: u64 = 0;
-        for (deltas, 0..) |*delta, index| {
-            delta.* = .{
-                .object = try reader.ref(),
-                .seq_start = try reader.int(u64),
-                .seq_end = try reader.int(u64),
-            };
-            if (delta.seq_start == 0 or delta.seq_start > delta.seq_end) return error.Corrupt;
-            if (index == 0 and commit.base_ref != null) seq = delta.seq_start - 1;
-            if (delta.seq_start - 1 != seq) return error.Corrupt;
-
-            try delta.object.key.check(.delta(delta.seq_start, delta.seq_end, delta.object.digest));
-            seq = delta.seq_end;
-        }
-        try reader.finish();
-
-        if (count != 0 and seq != commit.commit_seq) return error.Corrupt;
-        commit.deltas = deltas;
-        if (commit.base_ref) |base| {
-            if (commit.baseSeq() == 0) return error.Corrupt;
-            try base.key.check(.base(commit.baseSeq(), base.digest));
-        } else if (count == 0) return error.Corrupt;
-        return commit;
-    }
-
-    pub fn baseSeq(self: *const Commit) u64 {
-        return if (self.deltas.len == 0) self.commit_seq else self.deltas[0].seq_start - 1;
-    }
-
-    pub fn deinit(self: *const Commit, allocator: Allocator) void {
-        allocator.free(self.deltas);
+    pub fn deinit(self: Delta, allocator: Allocator) void {
+        if (self.payload == .inline_data) allocator.free(self.payload.inline_data);
     }
 };
 
@@ -326,7 +329,7 @@ pub fn encodeDelta(allocator: Allocator, head: *const Head, entries: []const Ent
     const start = head.commit_seq - entries.len + 1;
     try frame.start("MFRD");
     try frame.int(u64, head.volume_id);
-    try frame.int(u64, head.write_epoch);
+    try frame.int(u64, head.commit_epoch);
     try frame.int(u64, start);
     try frame.int(u64, head.commit_seq);
     try frame.int(u64, entries.len);
@@ -341,30 +344,37 @@ pub fn encodeDelta(allocator: Allocator, head: *const Head, entries: []const Ent
     return frame.finish();
 }
 
-fn readEpoch(reader: *Cursor, commit: *const Commit, previous: u64) !u64 {
-    if (try reader.int(u64) != commit.volume_id) return error.Corrupt;
+fn readEpoch(reader: *Cursor, head: *const Head, previous: u64) !u64 {
+    if (try reader.int(u64) != head.volume_id) return error.Corrupt;
 
     const epoch = try reader.int(u64);
-    if (epoch == 0 or epoch < previous or epoch > commit.write_epoch) return error.Corrupt;
+    if (epoch == 0 or epoch < previous or epoch > head.commit_epoch) return error.Corrupt;
     return epoch;
 }
 
-pub fn applyDelta(data: []const u8, commit: *const Commit, delta: *const DeltaRef, previous_epoch: u64, tree: *BlockTree) !u64 {
-    try delta.object.verifyBytes(data);
+pub fn applyDelta(data: []const u8, head: *const Head, delta: *const Delta, previous_epoch: u64, tree: ?*BlockTree) !u64 {
+    if (delta.payload == .external) try delta.payload.external.verifyBytes(data);
+    if (tree) |target| if (target.block_count != head.block_count) return error.Corrupt;
+
     var reader = try Cursor.init(data, "MFRD");
-    const epoch = try readEpoch(&reader, commit, previous_epoch);
+    const epoch = try readEpoch(&reader, head, previous_epoch);
     if (try reader.int(u64) != delta.seq_start or try reader.int(u64) != delta.seq_end) return error.Corrupt;
 
+    if (delta.seq_end == head.commit_seq and epoch != head.commit_epoch) return error.Corrupt;
     const count = try reader.int(u64);
-    if (count != delta.seq_end - delta.seq_start + 1 or tree.block_count != commit.block_count) return error.Corrupt;
+    if (count != delta.seq_end - delta.seq_start + 1) return error.Corrupt;
+
     for (0..count) |index| {
         const op = try reader.int(u8);
         const id = try reader.int(u64);
-        if (id >= tree.block_count or try reader.int(u64) != delta.seq_start + index) return error.Corrupt;
+        if (id >= head.block_count or try reader.int(u64) != delta.seq_start + index) return error.Corrupt;
 
         switch (op) {
-            @backingInt(Op.write) => try tree.set(id, try reader.take(@sizeOf(Block))),
-            @backingInt(Op.discard) => tree.clear(id),
+            @backingInt(Op.write) => {
+                const block = try reader.take(@sizeOf(Block));
+                if (tree) |target| try target.set(id, block);
+            },
+            @backingInt(Op.discard) => if (tree) |target| target.clear(id),
             else => return error.Corrupt,
         }
     }
@@ -395,13 +405,13 @@ pub fn encodeBase(allocator: Allocator, head: *const Head, tree: *const BlockTre
     return frame.finish();
 }
 
-pub fn applyBase(data: []const u8, commit: *const Commit, tree: *BlockTree) !u64 {
-    const base = commit.base_ref orelse return error.Corrupt;
+pub fn applyBase(data: []const u8, head: *const Head, tree: *BlockTree) !u64 {
+    const base = head.base_ref orelse return error.Corrupt;
     try base.verifyBytes(data);
     var reader = try Cursor.init(data, "MFRB");
-    const epoch = try readEpoch(&reader, commit, 0);
-    if (try reader.int(u64) != commit.baseSeq() or try reader.int(u64) != commit.block_count or
-        tree.block_count != commit.block_count) return error.Corrupt;
+    const epoch = try readEpoch(&reader, head, 0);
+    if (try reader.int(u64) != head.baseSeq() or try reader.int(u64) != head.block_count or
+        tree.block_count != head.block_count) return error.Corrupt;
 
     const count = try reader.int(u64);
     if (count > tree.block_count or count != reader.rest.len / (8 + @sizeOf(Block))) return error.Corrupt;

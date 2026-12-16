@@ -415,14 +415,14 @@ fn fenceS3(allocator: Allocator, store: Store, options: Options) !void {
     var owner: u64 = 1;
     var vfss: [2]Vfs = undefined;
     var active_slot: u8 = 0;
-    var active_db = try openNamedDatabase(&vfss[active_slot], allocator, store, options, owner, true, "fence-a");
-    errdefer vfss[active_slot].abandon(active_db);
+    var active_db: ?Vfs.Db = try openNamedDatabase(&vfss[active_slot], allocator, store, options, owner, true, "fence-a");
+    defer if (active_db) |db| vfss[active_slot].abandon(db);
 
-    try Vfs.exec(active_db, "CREATE TABLE acknowledged(id INTEGER PRIMARY KEY, value INTEGER NOT NULL)");
+    try Vfs.exec(active_db.?, "CREATE TABLE acknowledged(id INTEGER PRIMARY KEY, value INTEGER NOT NULL)");
 
     for (0..rounds) |round| {
         {
-            const stmt = try Vfs.prepare(active_db, "INSERT INTO acknowledged VALUES(?, ?)");
+            const stmt = try Vfs.prepare(active_db.?, "INSERT INTO acknowledged VALUES(?, ?)");
             defer _ = c.sqlite3_finalize(stmt);
 
             for (0..per_round) |_| {
@@ -454,7 +454,7 @@ fn fenceS3(allocator: Allocator, store: Store, options: Options) !void {
         }
 
         {
-            const zombie_stmt = try Vfs.prepare(active_db, "INSERT INTO acknowledged VALUES(?, ?)");
+            const zombie_stmt = try Vfs.prepare(active_db.?, "INSERT INTO acknowledged VALUES(?, ?)");
             defer _ = c.sqlite3_finalize(zombie_stmt);
 
             try bindRow(zombie_stmt, 9000 + round + 1, -1, &.{});
@@ -472,12 +472,13 @@ fn fenceS3(allocator: Allocator, store: Store, options: Options) !void {
             if (c.sqlite3_step(cleanup_stmt) != c.SQLITE_DONE) return error.CommitFailed;
         }
 
-        vfss[active_slot].abandon(active_db);
+        vfss[active_slot].abandon(active_db.?);
         active_db = next_db;
         active_slot = next_slot;
     }
 
-    vfss[active_slot].abandon(active_db);
+    vfss[active_slot].abandon(active_db.?);
+    active_db = null;
 
     var checker_vfs: Vfs = undefined;
     const checker_db = try openNamedDatabase(&checker_vfs, allocator, store, options, owner + 1, false, "fence-verify");
@@ -505,6 +506,9 @@ fn runFaultSeeds(allocator: Allocator, io: Io, options: Options) !void {
     var dropped_after: u64 = 0;
     var dropped_before: u64 = 0;
     var get_errors: u64 = 0;
+    var consumed_after: u64 = 0;
+    var consumed_before: u64 = 0;
+    var consumed_gets: u64 = 0;
     var stale_races: u64 = 0;
     var takeovers: u64 = 0;
 
@@ -518,15 +522,15 @@ fn runFaultSeeds(allocator: Allocator, io: Io, options: Options) !void {
 
         var expected: [blocks]mf.types.Block = @splat(@splat(0));
         var owner_id: u64 = 1;
-        const async_compact = (offset % 2) == 0;
-        var remote = try mf.Remote.create(allocator, mock.store(), .{
+        const async_compact = (seed % 2) == 0;
+        var remote: ?*mf.Remote = try mf.Remote.create(allocator, mock.store(), .{
             .volume_id = seed + 1,
             .owner_id = owner_id,
             .block_count = blocks,
             .compact_after_deltas = 4,
             .async_compaction = async_compact,
         });
-        defer remote.abandon();
+        defer if (remote) |active| active.abandon();
 
         for (0..steps_per_seed) |step| {
             const id = random.uintLessThan(usize, blocks);
@@ -558,21 +562,23 @@ fn runFaultSeeds(allocator: Allocator, io: Io, options: Options) !void {
                 takeovers += 1;
             }
 
-            _ = try remote.write(id, &candidate);
-            const flushed = remote.flush();
+            _ = try remote.?.write(id, &candidate);
+            const flushed = remote.?.flush();
             mock.mutex.lockUncancelable(io);
             mock.fault = null;
             mock.fault_key = null;
             mock.mutex.unlock(io);
 
             if (flushed) |_| {
+                if (action == 3) return error.ExpectedFenced;
                 expected[id] = candidate;
                 total_flushes += 1;
             } else |err| {
                 if (action == 3 and err != error.Fenced and err != error.RequestTimeout) return error.ExpectedFenced;
                 if (action == 1 and err != error.OutcomeUnknown and err != error.RequestTimeout) return error.ExpectedOutcomeUnknown;
 
-                remote.abandon();
+                remote.?.abandon();
+                remote = null;
                 owner_id += 1;
                 remote = try mf.Remote.takeover(allocator, mock.store(), .{
                     .volume_id = seed + 1,
@@ -585,7 +591,7 @@ fn runFaultSeeds(allocator: Allocator, io: Io, options: Options) !void {
 
                 var actual: mf.types.Block = undefined;
                 for (0..blocks) |b| {
-                    try remote.read(b, &actual);
+                    try remote.?.read(b, &actual);
                     if (b == id and action == 0) {
                         if (!std.mem.eql(u8, &actual, &candidate) and !std.mem.eql(u8, &actual, &prev))
                             return error.TornFaultBlock;
@@ -597,7 +603,8 @@ fn runFaultSeeds(allocator: Allocator, io: Io, options: Options) !void {
             }
         }
 
-        remote.abandon();
+        remote.?.abandon();
+        remote = null;
         owner_id += 1;
         remote = try mf.Remote.takeover(allocator, mock.store(), .{
             .volume_id = seed + 1,
@@ -610,14 +617,27 @@ fn runFaultSeeds(allocator: Allocator, io: Io, options: Options) !void {
 
         var actual: mf.types.Block = undefined;
         for (0..blocks) |b| {
-            try remote.read(b, &actual);
+            try remote.?.read(b, &actual);
             if (!std.mem.eql(u8, &actual, &expected[b])) return error.FaultFinalMismatch;
         }
+
+        const stats = mock.stats();
+        consumed_after += stats.dropped_after;
+        consumed_before += stats.dropped_before;
+        consumed_gets += stats.get_errors;
     }
 
-    printMetrics("fault_seeds={d} fault_flushes={d} fault_dropped_after={d} fault_dropped_before={d} " ++
-        "fault_get_errors={d} fault_stale_races={d} fault_takeovers={d} fault_corruptions=0 fault_lost_acks=0 fault_ms={d}\n", .{
-        options.fault_seeds, total_flushes, dropped_after, dropped_before, get_errors, stale_races, takeovers, elapsed(io, start) / std.time.ns_per_ms,
+    const scheduled = dropped_after + dropped_before + get_errors + stale_races;
+    const consumed = consumed_after + consumed_before + consumed_gets + stale_races;
+    printMetrics("fault_seeds={d} fault_flushes={d} fault_scheduled={d} fault_consumed={d} " ++
+        "fault_dropped_after_scheduled={d} fault_dropped_after_consumed={d} " ++
+        "fault_dropped_before_scheduled={d} fault_dropped_before_consumed={d} " ++
+        "fault_get_errors_scheduled={d} fault_get_errors_consumed={d} " ++
+        "fault_stale_races={d} fault_takeovers={d} fault_corruptions=0 fault_lost_acks=0 fault_ms={d}\n", .{
+        options.fault_seeds,                     total_flushes,  scheduled,      consumed,
+        dropped_after,                           consumed_after, dropped_before, consumed_before,
+        get_errors,                              consumed_gets,  stale_races,    takeovers,
+        elapsed(io, start) / std.time.ns_per_ms,
     });
 }
 
@@ -654,11 +674,12 @@ pub fn main(init: std.process.Init) !void {
         mode, options.ops, options.wipes, options.seed, options.blocks, options.compact_after, options.payload_bytes, options.cache_bytes, options.async_compaction,
     });
 
+    const allocator = if (@import("builtin").mode == .debug) init.gpa else std.heap.c_allocator;
     const endpoint = options.endpoint orelse {
-        var mock = mf.MockRemoteStore.init(init.gpa, init.io);
+        var mock = mf.MockRemoteStore.init(allocator, init.io);
         defer mock.deinit();
         defer report(mock.stats());
-        return execute(init.gpa, mock.store(), options);
+        return execute(allocator, mock.store(), options);
     };
 
     const namespace = try mf.R2.Namespace.init(options.bucket.?, options.prefix.?);
@@ -667,7 +688,7 @@ pub fn main(init: std.process.Init) !void {
     print("S3 prefix {s}/{s}/ keep_objects={}\n", .{ namespace.bucket, prefix, options.keep and !options.probe_s3 and !options.fence_s3 });
     const env = init.environ_map;
     var backend = try mf.R2.S3Store.init(.{
-        .allocator = init.gpa,
+        .allocator = allocator,
         .io = init.io,
         .endpoint = endpoint,
         .bucket = namespace.bucket,
@@ -680,7 +701,7 @@ pub fn main(init: std.process.Init) !void {
     });
     defer backend.deinit();
     defer report(backend.stats);
-    try execute(init.gpa, backend.remoteStore(), options);
+    try execute(allocator, backend.remoteStore(), options);
 }
 
 test "the drill cleans up an object whose successful PUT reply was lost" {

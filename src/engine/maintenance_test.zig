@@ -570,3 +570,24 @@ test "admission projects rotation and snapshot costs before accepting a sequence
         try testing.expectEqual(1, (try volume.flush()).value);
     }
 }
+
+test "bounded admission tracks rotation, snapshot removal and GC between directory scans" {
+    var sim = SimStorage.init(allocator, 128);
+    defer sim.deinit();
+    var bounded = geometry;
+    bounded.capacity_bytes = 128 * 1024;
+    const volume = try Volume.init(allocator, sim.storage(), bounded);
+    defer volume.close() catch @panic("close failed");
+
+    _ = try volume.write(seven, &a);
+    const snapshot = try volume.createSnapshot();
+    for (0..7) |_| _ = try volume.write(seven, &b);
+    _ = try volume.discard(seven);
+    try volume.deleteSnapshot(snapshot);
+    _ = try volume.collectGarbage(allocator);
+
+    while (volume.write(other, &b)) |_| {} else |err| try testing.expectEqual(error.NoSpaceLeft, err);
+    const full = try Capacity.status(allocator, &volume.lab);
+    try testing.expect(full.used_bytes <= full.hard_refusal_bytes);
+    try testing.expect(full.hard_refusal_bytes - full.used_bytes < Record.write_size + Record.seal_size);
+}

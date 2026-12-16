@@ -33,27 +33,32 @@ pub fn reserveBytes(geometry: Lab.Geometry) u64 {
     return 2 *| (geometry.segment_max_bytes +| maxCheckpointBytes(geometry));
 }
 
+pub const initial_bytes = Lab.marker_size + Manifest.slot_size * Manifest.slot_count;
+
 pub fn minRequiredCapacity(geometry: Lab.Geometry) u64 {
-    const base = Lab.marker_size + Manifest.slot_size * Manifest.slot_count;
-    return reserveBytes(geometry) +| (base + Record.write_size);
+    return reserveBytes(geometry) +| (initial_bytes + Record.write_size);
 }
 
 fn percent(value: u64, comptime rate: u64) u64 {
     return @intCast(@as(u128, value) * rate / 100);
 }
 
-pub fn status(allocator: std.mem.Allocator, lab: *const Lab) !CapacityStatus {
-    const storage = try lab.lockedStorage();
-    const capacity = lab.geometry.capacity_bytes;
-    const reserve = reserveBytes(lab.geometry);
+pub fn limits(geometry: Lab.Geometry, used_bytes: u64) CapacityStatus {
+    const capacity = geometry.capacity_bytes;
+    const reserve = reserveBytes(geometry);
     const client_limit = capacity -| reserve;
-    var result: CapacityStatus = .{
+    return .{
+        .used_bytes = used_bytes,
         .capacity_bytes = capacity,
         .reserve_bytes = reserve,
         .low_space_bytes = @min(percent(capacity, 80), client_limit),
         .hard_refusal_bytes = @min(percent(capacity, 90), client_limit),
     };
+}
 
+pub fn status(allocator: std.mem.Allocator, lab: *const Lab) !CapacityStatus {
+    const storage = try lab.lockedStorage();
+    var result = limits(lab.geometry, 0);
     const names = try storage.listDir(allocator);
     defer allocator.free(names);
     for (names) |*name| {
@@ -75,7 +80,7 @@ pub fn status(allocator: std.mem.Allocator, lab: *const Lab) !CapacityStatus {
         }
     }
 
-    if (capacity != 0) {
+    if (result.capacity_bytes != 0) {
         if (result.used_bytes >= result.hard_refusal_bytes) {
             result.pressure = .hard_refusal;
         } else if (result.used_bytes >= result.low_space_bytes) {

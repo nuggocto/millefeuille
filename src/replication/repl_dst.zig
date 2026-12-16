@@ -528,3 +528,71 @@ test "a zero marker after a failed first publication cannot hide old data at tak
     try testing.expectError(error.ResyncRequired, f.logicalDigest());
     try testing.expectEqual(.stale_epoch, f.handle(&append(1)).reject.reason);
 }
+
+test "restoring a compressed log fences the old primary epoch before LocalPlusOne can reuse an ACK" {
+    const Backup = @import("../backup/backup.zig");
+    const Local = @import("../backup/object_store.zig").LocalObjectStore;
+    var source: Machine = undefined;
+    try source.init(410);
+    defer source.deinit();
+    var replica: Machine = undefined;
+    try replica.init(411);
+    defer replica.deinit();
+    var objects = SimStorage.init(allocator, 412);
+    defer objects.deinit();
+    var local = try Local.init(allocator, objects.storage());
+    defer local.close() catch @panic("close failed");
+    var leases = SimStorage.init(allocator, 413);
+    defer leases.deinit();
+    var authority = try Authority.init(allocator, leases.storage());
+    defer authority.close() catch @panic("close failed");
+
+    var follower = try Follower.open(replica.volume.?);
+    var network = SimNetwork{ .follower = &follower };
+    var config = Primary.Config{
+        .owner = owner,
+        .epoch = (try authority.acquire(id, owner)).epoch,
+        .authority = &authority,
+        .link = network.link(),
+        .mode = .local_plus_one,
+    };
+    const backup_id = Backup.BackupId{ .value = 1 };
+    {
+        var primary = try Primary.init(allocator, source.volume.?, config);
+        defer primary.deinit();
+        _ = try primary.write(first, &bytes);
+        try testing.expectEqual(2, try primary.fuaWrite(first, &bytes));
+        var job = try Backup.begin(allocator, primary.volume, local.store(), backup_id, config.epoch);
+        defer job.abort() catch @panic("abort failed");
+        try job.run();
+    }
+    {
+        var restarted = try Primary.init(allocator, try source.restart(), config);
+        defer restarted.deinit();
+        try testing.expectEqual(2, try restarted.flush());
+        try testing.expectEqual(0, restarted.resyncs);
+    }
+
+    var target = SimStorage.init(allocator, 414);
+    defer target.deinit();
+    const restored = try Backup.restore(allocator, target.storage(), local.store(), backup_id);
+    try restored.close();
+    const volume = try Volume.open(allocator, target.storage());
+    defer volume.close() catch @panic("close failed");
+    try testing.expectEqual(1, volume.frontiers().durable.value);
+    try testing.expectEqual(2, follower.durable_seq);
+    try testing.expectError(error.StaleEpoch, Primary.init(allocator, volume, config));
+
+    config.epoch = (try authority.takeover(id, owner, owner)).epoch;
+    var primary = try Primary.init(allocator, volume, config);
+    defer primary.deinit();
+    const replacement: types.Block = @splat(99);
+    network.fault = .partition;
+    try testing.expectError(error.ReplicaUnavailable, primary.fuaWrite(first, &replacement));
+    network.fault = .online;
+    try testing.expectEqual(2, try primary.flush());
+    follower = try Follower.open(try replica.restart());
+    var actual: types.Block = undefined;
+    try follower.volume.read(first, &actual);
+    try testing.expectEqualSlices(u8, &replacement, &actual);
+}

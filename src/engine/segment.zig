@@ -154,6 +154,42 @@ fn openExisting(storage: Storage, id: types.SegmentId) !Storage.File {
     };
 }
 
+pub const BlockReader = struct {
+    lab: *const Lab,
+    file: ?Storage.File = null,
+    id: types.SegmentId = .{ .value = 0 },
+    buffer: Record.Buffer = undefined,
+
+    pub fn close(self: *BlockReader) !void {
+        const file = self.file orelse return;
+        self.file = null;
+        try self.lab.storage.closeFile(file);
+    }
+
+    pub fn read(self: *BlockReader, block_id: types.BlockId, location: Location) !*const types.Block {
+        const storage = try self.lab.lockedStorage();
+        if (block_id.value >= self.lab.geometry.block_count or
+            !location.valid(self.lab.geometry.segment_max_bytes)) return error.Corrupt;
+
+        if (self.file == null or self.id.value != location.segment_id.value) {
+            try self.close();
+            self.file = try openExisting(storage, location.segment_id);
+            self.id = location.segment_id;
+        }
+
+        storage.readExact(self.file.?, &self.buffer, location.offset) catch |err| switch (err) {
+            error.Truncated => return error.Corrupt,
+            else => return err,
+        };
+
+        const record = try Record.decode(&self.buffer);
+        if (record.payload != .write or record.sequence.value != location.sequence.value or
+            record.block_id.value != block_id.value) return error.Corrupt;
+
+        return record.payload.write;
+    }
+};
+
 pub fn readBlock(
     lab: *const Lab,
     id: types.SegmentId,
@@ -162,26 +198,11 @@ pub fn readBlock(
     expected_block_id: types.BlockId,
     out: *types.Block,
 ) !void {
-    const storage = try lab.lockedStorage();
-    if (expected_block_id.value >= lab.geometry.block_count or
-        offset > lab.geometry.segment_max_bytes - Record.write_size - Record.seal_size) return error.Corrupt;
-
-    const file = try openExisting(storage, id);
-    var buffer: Record.Buffer = undefined;
-    {
-        errdefer storage.closeFile(file) catch {};
-        storage.readExact(file, &buffer, offset) catch |err| switch (err) {
-            error.Truncated => return error.Corrupt,
-            else => return err,
-        };
-    }
-    try storage.closeFile(file);
-
-    const record = try Record.decode(&buffer);
-    if (record.payload != .write or record.sequence.value != expected_seq.value or
-        record.block_id.value != expected_block_id.value) return error.Corrupt;
-
-    out.* = record.payload.write.*;
+    var reader: BlockReader = .{ .lab = lab };
+    errdefer reader.close() catch {};
+    const data = try reader.read(expected_block_id, .{ .segment_id = id, .offset = offset, .sequence = expected_seq });
+    try reader.close();
+    out.* = data.*;
 }
 
 pub const Entry = struct {

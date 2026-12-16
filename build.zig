@@ -10,16 +10,12 @@ pub fn build(b: *std.Build) void {
         @panic("Millefeuille requires Linux x86_64");
 
     const optimize = b.standardOptimizeOption(.{});
+    const strip = b.option(bool, "strip", "Strip debug symbols from executables") orelse false;
     const module = b.addModule("millefeuille", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
     });
-
-    b.installArtifact(b.addLibrary(.{
-        .name = "millefeuille",
-        .root_module = module,
-    }));
 
     const bindings = b.addTranslateC(.{
         .root_source_file = b.path("src/sqlite/sqlite.h"),
@@ -43,6 +39,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/cmd/wipe_drill.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = strip,
             .imports = &.{
                 .{ .name = "millefeuille", .module = module },
                 .{ .name = "sqlite", .module = sqlite },
@@ -57,11 +54,12 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/cmd/bench.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = strip,
             .imports = &.{.{ .name = "millefeuille", .module = module }},
         }),
     };
     b.installArtifact(b.addExecutable(bench_options));
-    const bench_tests = b.addTest(.{ .root_module = bench_options.root_module });
+    const bench_tests = b.addTest(.{ .name = "bench-tests", .root_module = bench_options.root_module });
 
     const node_options: std.Build.ExecutableOptions = .{
         .name = "millefeuille-node",
@@ -69,6 +67,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/cmd/node.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = strip,
             .imports = &.{.{ .name = "millefeuille", .module = module }},
         }),
     };
@@ -82,6 +81,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/tui/main.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = strip,
             .imports = &.{
                 .{ .name = "millefeuille", .module = module },
                 .{ .name = "vaxis", .module = vaxis.module("vaxis") },
@@ -97,6 +97,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/cmd/demo.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = strip,
             .imports = &.{.{ .name = "millefeuille", .module = module }},
         }),
     };
@@ -108,6 +109,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/cmd/r2_drill.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = strip,
             .imports = &.{.{ .name = "millefeuille", .module = module }},
         }),
     };
@@ -119,6 +121,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/cmd/nbd_interop.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = strip,
             .imports = &.{.{ .name = "millefeuille", .module = module }},
         }),
     };
@@ -126,6 +129,7 @@ pub fn build(b: *std.Build) void {
 
     const crash_module = b.createModule(.{
         .root_source_file = b.path("src/cmd/crash_lab.zig"),
+        .strip = strip,
         .target = target,
         .optimize = optimize,
         .imports = &.{.{ .name = "millefeuille", .module = module }},
@@ -141,40 +145,42 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/cmd/node_smoke.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = strip,
             .imports = &.{.{ .name = "millefeuille", .module = module }},
         }),
     };
 
+    const tests = b.addTest(.{ .name = "engine-tests", .root_module = module });
+    const tui_tests = b.addTest(.{ .name = "tui-tests", .root_module = tui_options.root_module });
+    const interop_tests = b.addTest(.{ .name = "interop-tests", .root_module = interop_options.root_module });
+    const sqlite_tests = b.addTest(.{ .name = "sqlite-tests", .root_module = sqlite });
+    const wipe_tests = b.addTest(.{ .name = "wipe-tests", .root_module = wipe_options.root_module });
+
     const check = b.step("check", "Check the library, node, TUI, tests and crash lab without emitting binaries");
-    check.dependOn(&b.addTest(.{ .root_module = module }).step);
+    check.dependOn(&tests.step);
     check.dependOn(&b.addExecutable(smoke_options).step);
     check.dependOn(&b.addExecutable(node_options).step);
     check.dependOn(&b.addExecutable(tui_options).step);
-    check.dependOn(&b.addTest(.{ .root_module = tui_options.root_module }).step);
+    check.dependOn(&tui_tests.step);
     check.dependOn(&b.addExecutable(demo_options).step);
     check.dependOn(&b.addExecutable(drill_options).step);
     check.dependOn(&b.addExecutable(interop_options).step);
-    check.dependOn(&b.addTest(.{ .root_module = interop_options.root_module }).step);
+    check.dependOn(&interop_tests.step);
     check.dependOn(&b.addExecutable(crash_options).step);
 
-    check.dependOn(&b.addTest(.{ .root_module = sqlite }).step);
+    check.dependOn(&sqlite_tests.step);
     check.dependOn(&b.addExecutable(wipe_options).step);
     check.dependOn(&b.addExecutable(bench_options).step);
     check.dependOn(&bench_tests.step);
 
-    const wipe_tests = b.addTest(.{ .root_module = wipe_options.root_module });
     check.dependOn(&wipe_tests.step);
     const wipe_run = b.addRunArtifact(wipe_tests);
 
-    const sqlite_tests = b.addTest(.{ .root_module = sqlite });
     const sqlite_run = b.addRunArtifact(sqlite_tests);
     const sqlite_step = b.step("test-sqlite", "Run SQLite recovery and drill tests");
     sqlite_step.dependOn(&sqlite_run.step);
     sqlite_step.dependOn(&wipe_run.step);
 
-    const tests = b.addTest(.{ .root_module = module });
-    const tui_tests = b.addTest(.{ .root_module = tui_options.root_module });
-    const interop_tests = b.addTest(.{ .root_module = interop_options.root_module });
     const crash_lab = b.addRunArtifact(b.addExecutable(crash_options));
     crash_lab.has_side_effects = true;
 

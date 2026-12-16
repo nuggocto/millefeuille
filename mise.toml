@@ -1,5 +1,5 @@
 [env]
-MILLEFEUILLE_LAB = "/tmp/millefeuille-lab"
+MILLEFEUILLE_LAB = "{{ env.MILLEFEUILLE_LAB | default(value=env.HOME ~ '/.local/state/millefeuille/lab') }}"
 
 [tasks.fmt]
 description = "Format all Zig files"
@@ -40,9 +40,9 @@ run = '''
 #!/usr/bin/env bash
 set -euo pipefail
 lab="${MILLEFEUILLE_LAB}"
-mkdir -p "$lab"
+mkdir -p -- "$lab"
 init_flag=()
-if [ -z "$(ls -A "$lab")" ]; then
+if [ -z "$(ls -A -- "$lab")" ]; then
     init_flag=(--init)
 fi
 echo "Starting millefeuille-node in $lab"
@@ -57,18 +57,9 @@ exec ./zig-out/bin/millefeuille-node \
 '''
 
 [tasks."node:reset"]
-description = "Delete the default MILLEFEUILLE_LAB directory"
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-lab="${MILLEFEUILLE_LAB}"
-if [ -e "$lab/node.sock" ] || [ -e "$lab/nbd.sock" ]; then
-    echo "Stop millefeuille-node before resetting $lab" >&2
-    exit 1
-fi
-rm -rf -- "$lab"
-echo "Removed $lab"
-'''
+description = "Reset a stopped, marked lab after validating every entry"
+depends = ["build:safe"]
+run = './zig-out/bin/millefeuille-node --reset --dir "$MILLEFEUILLE_LAB"'
 
 [tasks.tui]
 description = "Launch the read-only TUI against MILLEFEUILLE_LAB/node.sock"
@@ -101,8 +92,8 @@ depends = ["build:safe"]
 run = "./zig-out/bin/millefeuille-r2-drill"
 
 [tasks.clean]
-description = "Remove build artifacts and the default MILLEFEUILLE_LAB directory"
-run = 'rm -rf .zig-cache zig-out "$MILLEFEUILLE_LAB"'
+description = "Remove Zig build artifacts"
+run = 'rm -rf -- .zig-cache zig-out'
 
 [tasks."wipe:drill"]
 description = "Wipe and recover a SQLite database on the mock or S3 store"

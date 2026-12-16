@@ -35,6 +35,7 @@ pub fn begin(
     epoch: ?types.WriteEpoch,
 ) !Backup {
     if (volume.state != .healthy) return error.RecoveryRequired;
+    if (volume.backup_active) return error.BackupInProgress;
     if (id.value == 0) return error.InvalidBackupId;
     const count = volume.snapshotCount();
     if (count == types.max_snapshots) return error.TooManySnapshots;
@@ -77,6 +78,7 @@ pub fn begin(
     else
         try volume.createSnapshotWithEpoch(current);
     manifest.durable_seq = volume.frontiers().durable;
+    volume.backup_active = true;
 
     return .{
         .allocator = allocator,
@@ -94,6 +96,7 @@ fn release(self: *Backup) !void {
     self.allocator.free(self.map_bytes);
     for (self.maps[0 .. self.manifest.snapshot_count + 1]) |*map| map.deinit();
     self.volume.releaseReadPin(self.pin);
+    self.volume.backup_active = false;
 
     self.volume.deleteSnapshotWithEpoch(self.manifest.write_epoch, self.baseline) catch |err| switch (err) {
         error.SnapshotNotFound => {},
@@ -169,17 +172,21 @@ pub fn readManifest(allocator: Allocator, store: ObjectStore, id: BackupId) !Man
     return Manifest.decode(bytes, id);
 }
 
-fn restoreImage(allocator: Allocator, volume: *Volume, store: ObjectStore, image: Format.Image) !void {
+fn readImage(allocator: Allocator, store: ObjectStore, count: u64, image: Format.Image, target: ?*Volume) !void {
     const bytes = try fetch(allocator, store, &Format.objectKey("map", image.map_digest));
     defer allocator.free(bytes);
-    const count = volume.lab.geometry.block_count;
+    var logical = Blake3.init(.{});
     try Format.verifyMap(bytes, count, image.map_digest);
 
     for (0..count) |index| {
         const block: types.BlockId = .{ .value = index };
         const digest = bytes[Format.entryOffset(index)..][0..32].*;
         if (std.mem.eql(u8, &digest, &Format.zero)) {
-            if (try volume.map.get(block) != null) _ = try volume.discard(block);
+            if (target) |volume| {
+                if (try volume.map.get(block) != null) _ = try volume.discard(block);
+            } else {
+                logical.update(&@as(types.Block, @splat(0)));
+            }
             continue;
         }
 
@@ -188,10 +195,30 @@ fn restoreImage(allocator: Allocator, volume: *Volume, store: ObjectStore, image
         if (data.len != types.block_size or std.mem.allEqual(u8, data, 0) or
             !std.mem.eql(u8, &Format.hash(data), &digest)) return error.CorruptBackup;
 
+        const volume = target orelse {
+            logical.update(data);
+            continue;
+        };
         var previous: types.Block = undefined;
         try volume.read(block, &previous);
         if (!std.mem.eql(u8, &previous, data)) _ = try volume.write(block, data[0..types.block_size]);
     }
+
+    var digest: Format.Digest = undefined;
+    if (target) |volume| {
+        digest = try volume.logicalDigest();
+    } else {
+        logical.final(&digest);
+    }
+    if (!std.mem.eql(u8, &digest, &image.logical_digest)) return error.CorruptBackup;
+}
+
+pub fn verify(allocator: Allocator, store: ObjectStore, id: BackupId) !void {
+    const manifest = try readManifest(allocator, store, id);
+    for (manifest.snapshots[0..manifest.snapshot_count]) |snapshot| {
+        try readImage(allocator, store, manifest.geometry.block_count, snapshot.image, null);
+    }
+    try readImage(allocator, store, manifest.geometry.block_count, manifest.live, null);
 }
 
 pub fn restore(allocator: Allocator, target: Storage, store: ObjectStore, id: BackupId) !*Volume {
@@ -200,14 +227,11 @@ pub fn restore(allocator: Allocator, target: Storage, store: ObjectStore, id: Ba
     errdefer volume.close() catch {};
 
     for (manifest.snapshots[0..manifest.snapshot_count]) |snapshot| {
-        try restoreImage(allocator, volume, store, snapshot.image);
+        try readImage(allocator, store, manifest.geometry.block_count, snapshot.image, volume);
         try volume.restoreSnapshot(snapshot.id);
-        const digest = try volume.snapshotLogicalDigest(snapshot.id);
-        if (!std.mem.eql(u8, &digest, &snapshot.image.logical_digest)) return error.CorruptBackup;
     }
 
-    try restoreImage(allocator, volume, store, manifest.live);
-    if (!std.mem.eql(u8, &try volume.logicalDigest(), &manifest.live.logical_digest)) return error.CorruptBackup;
+    try readImage(allocator, store, manifest.geometry.block_count, manifest.live, volume);
     try volume.finishRestore(manifest.last_snapshot_id, manifest.write_epoch);
     return volume;
 }

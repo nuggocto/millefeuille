@@ -9,6 +9,7 @@ const path = "manifest.mf";
 const staging = "restore.tmp";
 const magic = "MILLEMF1";
 const version = 2;
+const restored_version = 3;
 const Slot = [4096]u8;
 pub const slot_count = 4;
 pub const slot_size = @sizeOf(Slot);
@@ -22,6 +23,7 @@ pub const Record = struct {
     volume_id: VolumeId,
     generation: types.Generation,
     write_epoch: types.WriteEpoch = .{ .value = 0 },
+    requires_new_epoch: bool = false,
     durable_seq: types.Sequence,
     checkpoint_id: types.CheckpointId,
     checkpoint_seq: types.Sequence,
@@ -40,13 +42,14 @@ pub const Record = struct {
             previous.generation.value < std.math.maxInt(u64) and
             self.generation.value == previous.generation.value + 1 and
             self.write_epoch.value >= previous.write_epoch.value and
+            (!previous.requires_new_epoch or self.requires_new_epoch or self.write_epoch.value > previous.write_epoch.value) and
             self.durable_seq.value >= previous.durable_seq.value;
     }
 
     fn encode(self: Record) Slot {
         var bytes: Slot = @splat(0);
         @memcpy(bytes[0..8], magic);
-        std.mem.writeInt(u32, bytes[8..12], version, .little);
+        std.mem.writeInt(u32, bytes[8..12], if (self.requires_new_epoch) restored_version else version, .little);
         @memcpy(bytes[12..28], &self.volume_id);
 
         std.mem.writeInt(u64, bytes[28..36], self.generation.value, .little);
@@ -58,7 +61,7 @@ pub const Record = struct {
         std.mem.writeInt(u64, bytes[76..84], self.last_segment_end, .little);
         @memcpy(bytes[84..116], &self.root_digest);
         std.mem.writeInt(u64, bytes[116..124], self.write_epoch.value, .little);
-
+        bytes[124] = @intFromBool(self.requires_new_epoch);
         std.mem.writeInt(u32, bytes[crc_offset..], Crc32c.hash(bytes[0..crc_offset]), .little);
         return bytes;
     }
@@ -71,6 +74,7 @@ pub const Record = struct {
         const reserved: usize = switch (format) {
             1 => 116,
             version => 124,
+            restored_version => if (bytes[124] == 1) 125 else return error.Corrupt,
             else => return error.Corrupt,
         };
         if (!std.mem.eql(u8, bytes[0..8], magic) or
@@ -87,6 +91,7 @@ pub const Record = struct {
             .last_segment_id = .{ .value = std.mem.readInt(u64, bytes[68..76], .little) },
             .last_segment_end = std.mem.readInt(u64, bytes[76..84], .little),
             .root_digest = bytes[84..116].*,
+            .requires_new_epoch = format == restored_version,
             .write_epoch = .{ .value = if (format == 1) 0 else std.mem.readInt(u64, bytes[116..124], .little) },
         };
 

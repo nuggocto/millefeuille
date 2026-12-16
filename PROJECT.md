@@ -1,8 +1,8 @@
 ---
 tags: [zig, learning, project, millefeuille, storage, snapshots, replication, recovery, sqlite, object-storage, cloudflare, containers]
 created: 2026-09-04
-updated: 2026-12-14
-status: planning
+updated: 2026-12-16
+status: v1.0.0
 license: Apache-2.0
 domain_candidate: mille-feuille.org
 domain_status: not registered in the .org registry on 2026-11-17; price not checked; not registered by this project
@@ -10,23 +10,16 @@ domain_status: not registered in the .org registry on 2026-11-17; price not chec
 
 # Millefeuille
 
-A log-structured virtual block-storage engine in Zig. Learn the difference
-between visible and durable writes, then add snapshots, compaction, capacity
-protection, a local protocol (NBD), replication, backup/restore, and remote
-durability.
+Millefeuille is a log-structured virtual block-storage engine in Zig.
+The local engine uses fixed 4 KiB blocks and supports snapshots, compaction,
+capacity limits, NBD, replication and verified online backups. Its default
+specimen is a sparse 64 MiB volume on Linux.
 
-The project also has a concrete real-world target beyond learning: keep a
-SQLite database intact on a machine whose disk is wiped at every restart (such
-as Cloudflare's container service today). Phases 1–2 form the standalone local
-engine (`0.1.0`), and the later tracks stay in this plan as independent
-post-`0.1.0` continuations.
-
-No implementation exists yet. Start on local Linux with one Zig package, a
-sparse 64 MiB volume, fixed 4 KiB blocks, and synchronous tests.
-
-**Release:** `0.1.0` is the standalone local engine (Phases 1–2; `0.0.1` is
-append, flush, and recovery). Later tracks (NBD, replication, backup/restore,
-the R2 wiped-disk target, and the presentation site) do not block `0.1.0`.
+The remote engine keeps SQLite data on an object store so a new process
+can recover acknowledged commits after losing its entire local disk.
+Version `1.0.0` includes the SQLite VFS, the wiped-disk drill and the
+[qualification results](docs/book.md#recorded-qualification-measurements).
+The roadmap below records the original plan and the work completed.
 
 **Type:** learning.
 

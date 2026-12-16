@@ -1,5 +1,6 @@
 const std = @import("std");
 const types = @import("../engine/types.zig");
+const Capacity = @import("../engine/capacity.zig");
 const Volume = @import("../engine/volume.zig");
 const Storage = @import("../engine/storage.zig");
 const Crc = std.hash.crc.@"CRC-32/ISCSI";
@@ -60,6 +61,7 @@ pub fn load(volume: *Volume) !State {
         else => return err,
     };
     try Storage.requireSync(storage.fsyncDir());
+    if (volume.lab.geometry.capacity_bytes != 0) _ = try volume.capacityStatus();
 
     if (saved) |state| {
         if (state.epoch.value == epoch.value) return state;
@@ -78,9 +80,14 @@ pub fn store(self: State, volume: *Volume) !void {
     std.mem.writeInt(u64, bytes[32..40], self.durable_seq, .little);
     std.mem.writeInt(u32, bytes[44..48], Crc.hash(bytes[0..44]), .little);
 
+    var growth: u64 = 0;
     if (volume.lab.geometry.capacity_bytes != 0) {
-        const status = try volume.capacityStatus();
+        const status = Capacity.limits(volume.lab.geometry, volume.used_bytes);
         try status.admit(bytes.len, .maintenance);
+        if (storage.statPath(path)) |_| {} else |err| switch (err) {
+            error.FileNotFound => growth = bytes.len,
+            else => return err,
+        }
     }
 
     const file = try storage.createFile(staging);
@@ -91,6 +98,7 @@ pub fn store(self: State, volume: *Volume) !void {
     }
     try storage.closeFile(file);
     try storage.rename(staging, path);
+    volume.used_bytes += growth;
     try Storage.requireSync(storage.fsyncDir());
 }
 
@@ -113,4 +121,5 @@ pub fn promote(volume: *Volume, epoch: types.WriteEpoch) !void {
         else => return err,
     };
     try Storage.requireSync(storage.fsyncDir());
+    if (volume.lab.geometry.capacity_bytes != 0) _ = try volume.capacityStatus();
 }

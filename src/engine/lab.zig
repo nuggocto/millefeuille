@@ -132,6 +132,34 @@ pub fn open(storage: Storage) !Lab {
     return .{ .storage = storage, .geometry = geometry, .lock_file = lock };
 }
 
+pub fn reset(storage: Storage, allocator: std.mem.Allocator) !void {
+    var lab = try open(storage);
+    defer lab.close() catch {};
+
+    const names = try storage.listDir(allocator);
+    defer allocator.free(names);
+    for (names) |*name| {
+        const path = name.slice();
+        if ((try storage.statPath(path)).kind != .regular) return error.UnsafePath;
+        if (std.mem.eql(u8, path, marker_path) or std.mem.eql(u8, path, lock_path) or
+            std.mem.eql(u8, path, "manifest.mf") or std.mem.eql(u8, path, "restore.tmp") or
+            std.mem.eql(u8, path, "replica.mf") or std.mem.eql(u8, path, "replica.tmp") or
+            Storage.parseNumberedName("seg", path) != null or
+            Storage.parseNumberedName("chk", path) != null or
+            Storage.parseNumberedName("snp", path) != null) continue;
+        return error.UnsafePath;
+    }
+
+    for (names) |*name| {
+        const path = name.slice();
+        if (std.mem.eql(u8, path, marker_path) or std.mem.eql(u8, path, lock_path)) continue;
+        try storage.unlink(path);
+    }
+    try storage.unlink(marker_path);
+    try storage.unlink(lock_path);
+    try Storage.requireSync(storage.fsyncDir());
+}
+
 pub fn lockedStorage(self: *const Lab) !Storage {
     if (self.lock_file == null) return error.InvalidVolume;
     return self.storage;
@@ -282,4 +310,26 @@ test "version one markers reopen as unbounded and capacity corruption fails clos
     var legacy = try open(storage);
     defer legacy.close() catch @panic("close failed");
     try testing.expectEqual(specimen, legacy.geometry);
+}
+
+test "reset refuses an unmarked, locked or mixed directory before deleting any lab files" {
+    var sim = SimStorage.init(testing.allocator, 92);
+    defer sim.deinit();
+    const storage = sim.storage();
+    try testing.expectError(error.InvalidVolume, reset(storage, testing.allocator));
+    var lab = try init(storage, testing.allocator, specimen);
+    try testing.expectError(error.VolumeLocked, reset(storage, testing.allocator));
+    const segment = Storage.numberedName("seg", 1);
+    try storage.closeFile(try storage.createFile(&segment));
+    try storage.closeFile(try storage.createFile("keep"));
+    try lab.close();
+
+    try testing.expectError(error.UnsafePath, reset(storage, testing.allocator));
+    _ = try storage.statPath(&segment);
+    _ = try storage.statPath("keep");
+    try storage.unlink("keep");
+    try reset(storage, testing.allocator);
+    const names = try storage.listDir(testing.allocator);
+    defer testing.allocator.free(names);
+    try testing.expectEqual(0, names.len);
 }

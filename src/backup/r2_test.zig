@@ -84,7 +84,7 @@ pub const Mock = struct {
         if (headers.get("if-match")) |value| condition = .{ .if_match = value };
 
         const method = req.head.method;
-        const body = if (method == .PUT) try req.readerExpectNone(&.{}).allocRemaining(arena, .limited(65536)) else "";
+        const body = if (method == .PUT) try req.readerExpectNone(&.{}).allocRemaining(arena, .limited(512 * 1024)) else "";
         try testing.expectEqualStrings(&R2.SigV4.shaHex(body), headers.get("x-amz-content-sha256") orelse return error.MissingHash);
         const signed = try R2.SigV4.sign(arena, .{
             .access_key_id = "test",
@@ -161,6 +161,10 @@ test "loopback S3 enforces conditional headers, opaque ETags and the online back
     try testing.expectError(error.ObjectAlreadyExists, store.put("conflict", "x"));
     try testing.expectError(error.PreconditionFailed, s3.putConditional("head", "new", .{ .if_match = "\"wrong\"" }));
     s3.timeout_ms = null;
+    const limit = s3.max_get_bytes;
+    s3.max_get_bytes = 2;
+    try testing.expectError(error.StreamTooLong, s3.getWithEtag(allocator, "head"));
+    s3.max_get_bytes = limit;
     const current = try s3.getWithEtag(allocator, "head");
     defer current.deinit(allocator);
     try testing.expectEqualStrings("abc", current.data);
@@ -171,7 +175,7 @@ test "loopback S3 enforces conditional headers, opaque ETags and the online back
     try store.delete("head");
     try store.delete("head");
     try testing.expectError(error.ObjectNotFound, store.get(allocator, "head"));
-    try testing.expectEqual(R2.Stats{ .puts = 5, .heads = 2, .gets = 2, .deletes = 2, .bytes_uploaded = 13, .bytes_downloaded = 3 }, s3.stats);
+    try testing.expectEqual(R2.Stats{ .puts = 5, .heads = 2, .gets = 3, .deletes = 2, .bytes_uploaded = 13, .bytes_downloaded = 3 }, s3.stats);
 
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();

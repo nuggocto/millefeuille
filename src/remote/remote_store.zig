@@ -37,6 +37,9 @@ pub const MockRemoteStore = struct {
         bytes_uploaded: u64 = 0,
         bytes_downloaded: u64 = 0,
         precondition_failures: u64 = 0,
+        dropped_before: u64 = 0,
+        dropped_after: u64 = 0,
+        get_errors: u64 = 0,
     };
 
     pub const Fault = enum {
@@ -110,6 +113,11 @@ pub const MockRemoteStore = struct {
             if (!std.mem.eql(u8, target, key)) return false;
         }
 
+        switch (fault) {
+            .drop_put_reply_before_commit => self.counters.dropped_before += 1,
+            .drop_put_reply_after_commit => self.counters.dropped_after += 1,
+            .fail_next_get => self.counters.get_errors += 1,
+        }
         self.fault = null;
         self.fault_key = null;
         return true;

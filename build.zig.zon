@@ -1,7 +1,7 @@
 .{
     .name = .millefeuille,
     .fingerprint = 0x7d28889deb1e4670,
-    .version = "0.1.0",
+    .version = "1.0.0",
     .dependencies = .{
         .vaxis = .{
             .url = "git+https://github.com/rockorager/libvaxis.git#1ebf5ebd664995b8d4f032e3ec88d17bca856c60",

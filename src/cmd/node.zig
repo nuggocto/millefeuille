@@ -127,9 +127,16 @@ fn runListeners(allocator: std.mem.Allocator, options: Options, node: *mf.Node, 
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len == 4 and std.mem.eql(u8, args[1], "--reset") and std.mem.eql(u8, args[2], "--dir")) {
+        var posix: mf.PosixStorage = .{ .dir = try mf.PosixStorage.openLabDir(args[3]) };
+        defer posix.dir.close(init.io);
+        return mf.Lab.reset(posix.storage(), init.gpa);
+    }
+
     var options = Options.parse(args[1..]) catch |err| {
         std.debug.print(
-            \\Usage: millefeuille-node --dir PATH [--socket PATH] [--nbd-socket PATH]
+            \\Usage: millefeuille-node --reset --dir PATH
+            \\       millefeuille-node --dir PATH [--socket PATH] [--nbd-socket PATH]
             \\       [--export-name NAME] [--ready-fd FD]
             \\       [--init [--blocks N] [--segment-bytes N] [--capacity-bytes N]]
             \\

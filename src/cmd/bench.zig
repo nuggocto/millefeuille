@@ -10,6 +10,7 @@ const usage =
     \\millefeuille-bench [--suite all|local|remote] [--json] [--help]
     \\  --dir PATH       Existing parent for private scratch (default /tmp)
     \\  --ops N          Local operations per workload (default 2000, FUA capped at 256)
+    \\  --recovery-snapshots N  Snapshots retained during local recovery (0-16, default 0)
     \\  --remote-ops N   Flushes per level (default 64, at least one per worker)
     \\  --workers LIST   Concurrent writers (default 1,4,8,16)
     \\  --delay-ms N     Mock delay per request (default 10)
@@ -32,6 +33,7 @@ const Options = struct {
     suite: Suite = .all,
     dir: []const u8 = "/tmp",
     ops: u32 = 2000,
+    recovery_snapshots: usize = 0,
     remote_ops: u32 = 64,
     workers: []const usize = &.{ 1, 4, 8, 16 },
     delay_ms: u32 = 10,
@@ -67,6 +69,9 @@ const Options = struct {
                 options.dir = value;
             } else if (eql(u8, key, "--ops")) {
                 options.ops = try number(u32, value, 10);
+            } else if (eql(u8, key, "--recovery-snapshots")) {
+                options.recovery_snapshots = try number(usize, value, 10);
+                if (options.recovery_snapshots > mf.types.max_snapshots) return error.InvalidSnapshotCount;
             } else if (eql(u8, key, "--remote-ops")) {
                 options.remote_ops = try number(u32, value, 10);
             } else if (eql(u8, key, "--workers")) {
@@ -176,7 +181,7 @@ const LocalResult = struct {
         delete_gc_us: f64,
         reclaimed_bytes: u64,
     },
-    recovery: struct { checkpoint_us: f64, tail_ops: usize, tail_us: f64 },
+    recovery: struct { snapshots: usize, checkpoint_us: f64, tail_ops: usize, tail_us: f64 },
 };
 
 const name_prefix = "millefeuille-bench-";
@@ -257,7 +262,19 @@ fn checkDigest(volume: *mf.Volume, expected: [32]u8) !void {
     if (!std.mem.eql(u8, &expected, &try volume.logicalDigest())) return error.RecoveryMismatch;
 }
 
-fn workload(allocator: Allocator, io: Io, storage: mf.Storage, ops: usize, result: *LocalResult) !void {
+fn checkRecovery(volume: *mf.Volume, digest: [32]u8, snapshots: usize) !void {
+    try checkDigest(volume, digest);
+    if (volume.snapshotCount() != snapshots) return error.SnapshotMismatch;
+
+    for (0..snapshots) |i| {
+        var data: Block = undefined;
+        try volume.readSnapshot(.{ .value = i + 1 }, .{ .value = i * mf.CowMap.page_blocks }, &data);
+        if (!std.mem.allEqual(u8, &data, @intCast(i + 1))) return error.SnapshotMismatch;
+    }
+}
+
+fn workload(allocator: Allocator, io: Io, storage: mf.Storage, options: Options, result: *LocalResult) !void {
+    const ops = options.ops;
     const samples = try allocator.alloc(u64, ops);
     defer allocator.free(samples);
     const block: Block = @splat(0x71);
@@ -286,6 +303,12 @@ fn workload(allocator: Allocator, io: Io, storage: mf.Storage, ops: usize, resul
         result.random_fua = try measureOps(io, volume, samples[0..@min(ops, 256)], ops, .fua);
 
         _ = try volume.checkpoint();
+        for (0..options.recovery_snapshots) |i| {
+            const changed: Block = @splat(@intCast(i + 1));
+            _ = try volume.write(.{ .value = i * mf.CowMap.page_blocks }, &changed);
+            _ = try volume.createSnapshot();
+        }
+        result.recovery.snapshots = options.recovery_snapshots;
         digest = try volume.logicalDigest();
     }
     try volume.close();
@@ -296,7 +319,7 @@ fn workload(allocator: Allocator, io: Io, storage: mf.Storage, ops: usize, resul
     {
         errdefer clean.close() catch {};
         result.recovery.checkpoint_us = ratio(elapsed(io, clean_start), 1000);
-        try checkDigest(clean, digest);
+        try checkRecovery(clean, digest, options.recovery_snapshots);
 
         const tail_block: Block = @splat(0xbb);
         for (0..tail_ops) |i| _ = try clean.write(.{ .value = i % geometry.block_count }, &tail_block);
@@ -309,7 +332,7 @@ fn workload(allocator: Allocator, io: Io, storage: mf.Storage, ops: usize, resul
     const tail_start = Io.Timestamp.now(io, .awake);
     const recovered = try mf.Volume.open(allocator, storage);
     result.recovery.tail_us = ratio(elapsed(io, tail_start), 1000);
-    const verified = checkDigest(recovered, digest);
+    const verified = checkRecovery(recovered, digest, options.recovery_snapshots);
     try recovered.close();
     try verified;
 }
@@ -408,23 +431,23 @@ fn snapshot(allocator: Allocator, io: Io, volume: *mf.Volume, ops: usize, result
     };
 }
 
-fn runLocal(allocator: Allocator, io: Io, scratch: *const Scratch, ops: usize) !LocalResult {
+fn runLocal(allocator: Allocator, io: Io, scratch: *const Scratch, options: Options) !LocalResult {
     var result: LocalResult = undefined;
     var main_disk = try scratch.storage(io, "workload");
     defer main_disk.dir.close(io);
-    try workload(allocator, io, main_disk.storage(), ops, &result);
+    try workload(allocator, io, main_disk.storage(), options, &result);
 
     var hot_disk = try scratch.storage(io, "amplification");
     defer hot_disk.dir.close(io);
     const hot = try mf.Volume.init(allocator, hot_disk.storage(), geometry);
-    const measured = amplification(allocator, io, hot, ops, &result);
+    const measured = amplification(allocator, io, hot, options.ops, &result);
     try hot.close();
     try measured;
 
     var snapshot_disk = try scratch.storage(io, "snapshot");
     defer snapshot_disk.dir.close(io);
     const shared = try mf.Volume.init(allocator, snapshot_disk.storage(), geometry);
-    const cost = snapshot(allocator, io, shared, ops, &result);
+    const cost = snapshot(allocator, io, shared, options.ops, &result);
     try shared.close();
     try cost;
 
@@ -437,7 +460,7 @@ fn local(allocator: Allocator, io: Io, options: Options) !LocalResult {
     const scratch = try Scratch.create(io, parent);
     defer scratch.dir.close(io);
 
-    const result = runLocal(allocator, io, &scratch, options.ops);
+    const result = runLocal(allocator, io, &scratch, options);
     try scratch.cleanup(io);
     return result;
 }
@@ -736,6 +759,7 @@ test "benchmark options validate operation counts, worker lists and S3 arguments
     try testing.expectEqual(0, live.delay_ms);
 
     try testing.expectError(error.InvalidOperationCount, Options.parse(arena, &.{ "--ops", "0" }));
+    try testing.expectError(error.InvalidSnapshotCount, Options.parse(arena, &.{ "--recovery-snapshots", "17" }));
     try testing.expectError(error.InvalidWorkerCount, Options.parse(arena, &.{ "--workers", "1,0" }));
     try testing.expectError(error.InvalidWorkerCount, Options.parse(arena, &.{ "--workers", "1025" }));
     try testing.expectError(error.InvalidS3Options, Options.parse(arena, &.{ "--s3-endpoint", "endpoint" }));
@@ -766,7 +790,7 @@ test "scratch cleanup refuses a mismatched marker before touching volume data" {
 test "local and mock smoke run produces a complete JSON report and cleans up objects" {
     const allocator = testing.allocator;
     const io = testing.io;
-    const options: Options = .{ .ops = 4, .remote_ops = 7, .delay_ms = 0 };
+    const options: Options = .{ .ops = 4, .recovery_snapshots = 2, .remote_ops = 7, .delay_ms = 0 };
     const disk = try local(allocator, io, options);
     try testing.expect(disk.amplification.used_bytes_after < disk.amplification.used_bytes_before);
     try testing.expect(disk.snapshot.reclaimed_bytes > 0);
