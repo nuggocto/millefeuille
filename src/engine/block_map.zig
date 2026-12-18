@@ -23,6 +23,16 @@ pub const Location = struct {
     offset: u64,
     sequence: types.Sequence,
 
+    pub const empty: Location = .{
+        .segment_id = .{ .value = 0 },
+        .offset = 0,
+        .sequence = .{ .value = 0 },
+    };
+
+    pub fn isEmpty(self: Location) bool {
+        return self.segment_id.value == 0;
+    }
+
     pub fn valid(self: Location, segment_max_bytes: u64) bool {
         const required = Record.write_size + Record.seal_size;
         return self.segment_id.value != 0 and self.sequence.value != 0 and
@@ -91,18 +101,29 @@ pub const Encoder = struct {
         return .{ .hash = hash, .output = output };
     }
 
+    fn addLocation(self: *Encoder, block_id: u64, location: Location) void {
+        var encoded: [entry_size]u8 = undefined;
+        std.mem.writeInt(u64, encoded[0..8], block_id, .little);
+        std.mem.writeInt(u64, encoded[8..16], location.segment_id.value, .little);
+        std.mem.writeInt(u64, encoded[16..24], location.offset, .little);
+        std.mem.writeInt(u64, encoded[24..32], location.sequence.value, .little);
+
+        self.hash.update(&encoded);
+        if (self.output) |bytes| @memcpy(bytes[self.cursor..][0..entry_size], &encoded);
+        self.cursor += entry_size;
+    }
+
     pub fn addEntries(self: *Encoder, first_block: u64, entries: []const ?Location) void {
         for (entries, 0..) |entry, index| {
             const location = entry orelse continue;
-            var encoded: [entry_size]u8 = undefined;
-            std.mem.writeInt(u64, encoded[0..8], first_block + index, .little);
-            std.mem.writeInt(u64, encoded[8..16], location.segment_id.value, .little);
-            std.mem.writeInt(u64, encoded[16..24], location.offset, .little);
-            std.mem.writeInt(u64, encoded[24..32], location.sequence.value, .little);
+            self.addLocation(first_block + index, location);
+        }
+    }
 
-            self.hash.update(&encoded);
-            if (self.output) |bytes| @memcpy(bytes[self.cursor..][0..entry_size], &encoded);
-            self.cursor += entry_size;
+    pub fn addLocations(self: *Encoder, first_block: u64, entries: []const Location) void {
+        for (entries, 0..) |location, index| {
+            if (location.isEmpty()) continue;
+            self.addLocation(first_block + index, location);
         }
     }
 

@@ -76,8 +76,12 @@ fn header(self: *View, win: Window, model: *const Model) void {
     const path = self.fmt("{f}", .{std.zig.fmtString(model.socket)});
     const available = win.width -| 2;
     if (win.gwidth(path) > available and available > 1) {
-        var start = path.len -| (available - 1);
-        while (start < path.len and path[start] & 0xc0 == 0x80) start += 1;
+        const limit = available - 1;
+        var start: usize = 0;
+        while (start < path.len and win.gwidth(path[start..]) > limit) {
+            const step = std.unicode.utf8ByteSequenceLength(path[start]) catch 1;
+            start = @min(path.len, start + step);
+        }
         self.label(win, 1, 1, "…", p.muted);
         self.label(win, 2, 1, path[start..], p.muted);
     } else self.label(win, 1, 1, path, p.muted);
@@ -223,15 +227,18 @@ fn capacity(self: *View, area: Window, s: *const Status) void {
         .low_space => p.warn,
         .hard_refusal => p.danger,
     };
+
     const bounded = s.capacity_bytes != 0;
     const scale = if (bounded) s.capacity_bytes else s.used_bytes +| s.reserve_bytes;
     const y = (win.height - 4) / 2;
     const total = if (bounded) self.fmt("{Bi}", .{s.capacity_bytes}) else "unbounded";
+
     self.label(win, 0, y, self.fmt("{Bi:.1} / {s}", .{ s.used_bytes, total }), p.text);
     const tag = self.fmt(" {t} ", .{s.pressure});
     self.pill(win, win.width - @as(u16, @intCast(tag.len)), y, tag, pressure);
     self.bar(win, y + 1, s.used_bytes, s.reserve_bytes, scale, pressure);
     self.label(win, 0, y + 2, self.fmt("░ Reserve {Bi:.1}", .{s.reserve_bytes}), p.muted);
+
     if (bounded) {
         const low: u16 = @intCast(fraction(80, 100, win.width));
         const high: u16 = @intCast(fraction(90, 100, win.width));

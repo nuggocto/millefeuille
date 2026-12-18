@@ -30,7 +30,19 @@ warn: Color,
 danger: Color,
 snapshot: Color,
 
+const dark_rgb = build(.dark, true);
+const dark_indexed = build(.dark, false);
+const light_rgb = build(.light, true);
+const light_indexed = build(.light, false);
+
 pub fn init(scheme: Scheme, rgb: bool) Palette {
+    return switch (scheme) {
+        .dark => if (rgb) dark_rgb else dark_indexed,
+        .light => if (rgb) light_rgb else light_indexed,
+    };
+}
+
+fn build(comptime scheme: Scheme, comptime rgb: bool) Palette {
     return switch (scheme) {
         .dark => .{
             .scheme = .dark,
@@ -122,7 +134,8 @@ pub fn parsePreference(raw: []const u8) !Preference {
     return error.InvalidTheme;
 }
 
-fn color(hex: u24, rgb: bool) Color {
+fn color(comptime hex: u24, comptime rgb: bool) Color {
+    @setEvalBranchQuota(100_000);
     const target = Color.rgbFromUint(hex);
     if (rgb) return target;
 

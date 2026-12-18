@@ -61,14 +61,38 @@ pub fn start(self: *LabNode, comptime options: []const []const u8) !void {
     }
 }
 
+fn waitExit(pid_fd: linux.fd_t) bool {
+    var fds = [_]linux.pollfd{.{ .fd = pid_fd, .events = linux.POLL.IN }};
+    while (true) {
+        const rc = linux.poll(&fds, 1, 10000);
+        if (linux.errno(rc) == .INTR) continue;
+        return rc == 1;
+    }
+}
+
 pub fn stop(self: *LabNode) !void {
     var child = self.child orelse return;
     self.child = null;
     errdefer child.kill(self.io);
 
-    const sent = linux.kill(child.id.?, .TERM);
+    const pid = child.id.?;
+    const pid_rc = linux.pidfd_open(pid, 0);
+    const pid_fd: ?linux.fd_t = if (linux.errno(pid_rc) == .SUCCESS) @intCast(pid_rc) else null;
+    defer if (pid_fd) |fd| {
+        _ = linux.close(fd);
+    };
+
+    const sent = linux.kill(pid, .TERM);
+    var killed = false;
+    if (pid_fd) |fd| {
+        if (!waitExit(fd)) {
+            _ = linux.kill(pid, .KILL);
+            killed = true;
+        }
+    }
+
     const term = try child.wait(self.io);
-    if (sent != 0 or !term.success()) {
+    if (sent != 0 or killed or !term.success()) {
         std.debug.print("node did not stop cleanly ({f})\n", .{term});
         return error.NodeStopFailed;
     }

@@ -35,7 +35,7 @@ pub const Client = struct {
         errdefer self.close();
         var buffer: Wire.Buffer = undefined;
         const deadline = try Socket.now() +| self.timeout_ns;
-        try Socket.sendAll(fd, try Wire.encode(&buffer, request), true);
+        try Socket.sendAll(fd, try Wire.encode(&buffer, request), .{ .deadline = deadline });
         const reply = try receive(fd, &buffer, deadline);
         if (reply.isRequest()) return error.InvalidFrame;
         return reply;
@@ -43,56 +43,85 @@ pub const Client = struct {
 };
 
 pub const Server = struct {
-    io: std.Io,
-    follower: *Repl.Follower,
-    listener: Socket.Listener,
+    io: ?std.Io = null,
+    follower: ?*Repl.Follower = null,
+    listener: ?Socket.Listener = null,
+    stop_fd: ?Socket.File = null,
     mutex: std.Io.Mutex = .init,
     stopping: bool = false,
     active: ?Socket.File = null,
     thread: ?std.Thread = null,
 
     pub fn start(self: *Server, io: std.Io, follower: *Repl.Follower, path: []const u8) !void {
+        if (self.thread != null) return error.AlreadyStarted;
         if (follower.serving) return error.TargetBusy;
 
-        self.* = .{ .io = io, .follower = follower, .listener = try Socket.Listener.listen(path, 1) };
-        errdefer self.listener.deinit() catch {};
+        const stop_fd = try Socket.createStopEvent();
+        errdefer Socket.close(stop_fd);
+        const listener = try Socket.Listener.listen(path, 1);
+        errdefer listener.deinit() catch {};
+
+        self.* = .{
+            .io = io,
+            .follower = follower,
+            .listener = listener,
+            .stop_fd = stop_fd,
+        };
         follower.serving = true;
-        errdefer follower.serving = false;
+        errdefer {
+            follower.serving = false;
+            self.* = .{};
+        }
         self.thread = try std.Thread.spawn(.{}, run, .{self});
     }
 
     pub fn shutdown(self: *Server) !void {
         const thread = self.thread orelse return;
-        self.mutex.lockUncancelable(self.io);
+        const io = self.io.?;
+        const listener = self.listener.?;
+        const stop_fd = self.stop_fd.?;
+
+        self.mutex.lockUncancelable(io);
         self.stopping = true;
-        Socket.stopReading(self.listener.fd);
+        Socket.stopReading(listener.fd);
         if (self.active) |fd| Socket.stopReading(fd);
-        self.mutex.unlock(self.io);
+        Socket.signalStopEvent(stop_fd);
+        self.mutex.unlock(io);
 
         thread.join();
-        self.follower.serving = false;
+        self.follower.?.serving = false;
         self.thread = null;
-        try self.listener.deinit();
+        self.listener = null;
+        self.stop_fd = null;
+        Socket.close(stop_fd);
+        try listener.deinit();
     }
 
     fn run(self: *Server) void {
+        const io = self.io.?;
         while (true) {
-            const fd = self.listener.accept() catch return;
-            self.mutex.lockUncancelable(self.io);
+            const fd = self.listener.?.accept() catch |err| switch (err) {
+                error.TransientAcceptFailed => {
+                    Socket.sleepMs(50);
+                    continue;
+                },
+                else => return,
+            };
+            self.mutex.lockUncancelable(io);
             if (self.stopping) {
-                self.mutex.unlock(self.io);
+                self.mutex.unlock(io);
                 Socket.close(fd);
                 return;
             }
             self.active = fd;
-            self.mutex.unlock(self.io);
+            self.mutex.unlock(io);
 
             self.serve(fd) catch {};
-            self.mutex.lockUncancelable(self.io);
+            self.mutex.lockUncancelable(io);
             self.active = null;
             Socket.close(fd);
             const stop = self.stopping;
-            self.mutex.unlock(self.io);
+            self.mutex.unlock(io);
             if (stop) return;
         }
     }
@@ -102,8 +131,8 @@ pub const Server = struct {
         while (true) {
             const request = try receive(fd, &buffer, null);
             if (!request.isRequest()) return error.InvalidFrame;
-            const reply = self.follower.handle(&request);
-            try Socket.sendAll(fd, try Wire.encode(&buffer, &reply), true);
+            const reply = self.follower.?.handle(&request);
+            try Socket.sendAll(fd, try Wire.encode(&buffer, &reply), .{ .stop_fd = self.stop_fd });
         }
     }
 };
@@ -149,7 +178,7 @@ test "Unix replication separates receipt from durability, repairs reconnects and
         const remote = try Volume.init(allocator, target.storage(), geometry);
         defer remote.close() catch @panic("close failed");
         var follower = try Repl.Follower.open(remote);
-        var server: Server = undefined;
+        var server: Server = .{};
         try server.start(testing.io, &follower, path);
         defer server.shutdown() catch @panic("shutdown failed");
         var client = try Client.connect(path);
@@ -232,7 +261,7 @@ test "Unix replication separates receipt from durability, repairs reconnects and
     const reopened = try Volume.open(allocator, target.storage());
     defer reopened.close() catch @panic("close failed");
     follower = try Repl.Follower.open(reopened);
-    var server: Server = undefined;
+    var server: Server = .{};
     try server.start(testing.io, &follower, path);
     defer server.shutdown() catch @panic("shutdown failed");
     var client = try Client.connect(path);

@@ -48,6 +48,15 @@ fn read(storage: Storage, id: types.VolumeId) !?State {
     return try decode(&bytes, id);
 }
 
+pub fn present(volume: *const Volume) !bool {
+    const storage = try volume.lab.lockedStorage();
+    _ = storage.statPath(path) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    return true;
+}
+
 pub fn load(volume: *Volume) !State {
     const storage = try volume.lab.lockedStorage();
     const epoch = volume.writeEpoch();
@@ -90,6 +99,7 @@ pub fn store(self: State, volume: *Volume) !void {
         }
     }
 
+    errdefer volume.state = .recovery_required;
     try storage.publishFile(staging, path, &bytes, charge_on_rename);
 }
 

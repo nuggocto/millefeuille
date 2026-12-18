@@ -154,24 +154,29 @@ test "exclusive WAL FULL publishes one batch per steady commit and survives wipe
     defer mock.deinit();
     const store = mock.store();
     var session: Session = undefined;
+
     {
         const remote = try mf.Remote.create(allocator, store, config);
         try session.start(remote, .wal_exclusive, "wal");
         defer session.wipe();
+
         try Vfs.exec(session.db, schema);
         try Vfs.expectText(session.db, "PRAGMA synchronous", "2");
+
         const before = remote.stats.batches;
         try Vfs.exec(session.db, changes);
         const batches = remote.stats.batches - before;
         try testing.expectEqual(1, batches);
         try testing.expect(batches < rollback_batches);
     }
+
     {
         try session.start(try mf.Remote.takeover(allocator, store, config), .wal_exclusive, "wal");
         defer session.wipe();
         try session.verify("1=updated,3=third");
         try Vfs.exec(session.db, "PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO t VALUES(4,'fourth')");
     }
+
     try session.start(try mf.Remote.takeover(allocator, store, config), .wal_exclusive, "wal");
     defer session.wipe();
     try session.verify("1=updated,3=third,4=fourth");
@@ -431,4 +436,55 @@ test "a clean remote close before the first file sync leaves a valid empty catal
     var bytes: [8]u8 = undefined;
     try testing.expectEqual(bytes.len, try files.read(other, 0, &bytes));
     try testing.expectEqualSlices(u8, "\x00\x00\x00\x00\x00\x00\x00x", &bytes);
+}
+
+test "deleting an open file defers slot reuse and VFS enforces lock and readonly contracts" {
+    var mock = mf.MockRemoteStore.init(allocator, io);
+    defer mock.deinit();
+    const remote = try mf.Remote.create(allocator, mock.store(), config);
+    defer remote.abandon();
+
+    var vfs: Vfs = undefined;
+    try vfs.register(remote, "vfs-contract");
+    defer vfs.unregister();
+
+    const p_vfs = c.sqlite3_vfs_find("vfs-contract") orelse return error.VfsNotRegistered;
+    const xOpen = p_vfs.*.xOpen orelse return error.MissingCallback;
+    const xDelete = p_vfs.*.xDelete orelse return error.MissingCallback;
+
+    const first = try allocator.alignedAlloc(u8, .@"8", @intCast(p_vfs.*.szOsFile));
+    defer allocator.free(first);
+    @memset(first, 0);
+    const second = try allocator.alignedAlloc(u8, .@"8", @intCast(p_vfs.*.szOsFile));
+    defer allocator.free(second);
+    @memset(second, 0);
+    const ro = try allocator.alignedAlloc(u8, .@"8", @intCast(p_vfs.*.szOsFile));
+    defer allocator.free(ro);
+    @memset(ro, 0);
+
+    var out_flags: c_int = 0;
+    const f1: *c.sqlite3_file = @ptrCast(first.ptr);
+    const f2: *c.sqlite3_file = @ptrCast(second.ptr);
+    const f_ro: *c.sqlite3_file = @ptrCast(ro.ptr);
+
+    try testing.expectEqual(c.SQLITE_OK, xOpen(p_vfs, "temp.db", f1, c.SQLITE_OPEN_READWRITE | c.SQLITE_OPEN_CREATE | c.SQLITE_OPEN_DELETEONCLOSE, &out_flags));
+    try testing.expectEqual(c.SQLITE_OK, f1.pMethods.*.xWrite.?(f1, "old", 3, 0));
+
+    try testing.expectEqual(c.SQLITE_OK, xDelete(p_vfs, "temp.db", 1));
+    try testing.expectEqual(c.SQLITE_OK, xOpen(p_vfs, "temp.db", f2, c.SQLITE_OPEN_READWRITE | c.SQLITE_OPEN_CREATE, &out_flags));
+    try testing.expectEqual(c.SQLITE_OK, f2.pMethods.*.xWrite.?(f2, "new", 3, 0));
+
+    try testing.expectEqual(c.SQLITE_OK, f1.pMethods.*.xClose.?(f1));
+    var buf: [3]u8 = undefined;
+    try testing.expectEqual(c.SQLITE_OK, f2.pMethods.*.xRead.?(f2, &buf, 3, 0));
+    try testing.expectEqualStrings("new", &buf);
+
+    try testing.expectEqual(c.SQLITE_OK, f2.pMethods.*.xLock.?(f2, c.SQLITE_LOCK_EXCLUSIVE));
+    try testing.expectEqual(c.SQLITE_OK, f2.pMethods.*.xLock.?(f2, c.SQLITE_LOCK_SHARED));
+    try testing.expectEqual(c.SQLITE_OK, f2.pMethods.*.xUnlock.?(f2, c.SQLITE_LOCK_NONE));
+    try testing.expectEqual(c.SQLITE_OK, f2.pMethods.*.xClose.?(f2));
+
+    try testing.expectEqual(c.SQLITE_OK, xOpen(p_vfs, "temp.db", f_ro, c.SQLITE_OPEN_READONLY, &out_flags));
+    try testing.expectEqual(c.SQLITE_READONLY, f_ro.pMethods.*.xTruncate.?(f_ro, 0));
+    try testing.expectEqual(c.SQLITE_OK, f_ro.pMethods.*.xClose.?(f_ro));
 }

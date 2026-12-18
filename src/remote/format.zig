@@ -149,8 +149,19 @@ pub const Head = struct {
     deltas: []const Delta = &.{},
 
     pub fn encode(self: *const Head, allocator: Allocator) ![]u8 {
+        var total: usize = 6 + 7 * 8 + 1 + 32 + 1 + 8 + 4;
+        if (self.base_ref) |base| total += 2 + base.key.len + 32 + 8;
+        for (self.deltas) |delta| {
+            total += 16 + 1;
+            switch (delta.payload) {
+                .external => |object| total += 2 + object.key.len + 32 + 8,
+                .inline_data => |bytes| total += 8 + bytes.len,
+            }
+        }
+
         var frame = Frame{ .allocator = allocator };
         defer frame.deinit();
+        try frame.bytes.ensureTotalCapacityPrecise(allocator, total);
 
         try frame.start("MFRH");
         try frame.int(u64, self.volume_id);
@@ -233,26 +244,32 @@ pub const Head = struct {
             if (start - 1 != seq) return error.Corrupt;
 
             delta.* = .{ .seq_start = start, .seq_end = end, .payload = undefined };
+
             switch (try reader.int(u8)) {
                 @backingInt(Delta.Tag.external) => {
                     const object = try reader.ref();
                     try object.key.check(.delta(start, end, object.digest));
                     delta.payload = .{ .external = object };
                 },
+
                 @backingInt(Delta.Tag.inline_data) => {
                     const len = try reader.int(u64);
                     if (len == 0 or len > reader.rest.len) return error.Corrupt;
+
                     const bytes = reader.rest[0..len];
                     reader.rest = reader.rest[len..];
                     delta.payload = .{ .inline_data = bytes };
                     epoch = try applyDelta(bytes, &head, delta, epoch, null);
                     delta.payload = .{ .inline_data = try allocator.dupe(u8, bytes) };
                 },
+
                 else => return error.Corrupt,
             }
+
             initialized += 1;
             seq = end;
         }
+
         try reader.finish();
 
         head.deltas = deltas;
@@ -322,9 +339,19 @@ pub const Entry = struct {
 
 pub const Op = enum(u8) { write = 1, discard = 2 };
 
+pub fn encodedDeltaSize(entries: []const Entry) usize {
+    var total: usize = 6 + 5 * 8 + 4;
+    for (entries) |*entry| {
+        total += 17;
+        if (entry.data != null) total += @sizeOf(Block);
+    }
+    return total;
+}
+
 pub fn encodeDelta(allocator: Allocator, head: *const Head, entries: []const Entry) ![]u8 {
     var frame = Frame{ .allocator = allocator };
     defer frame.deinit();
+    try frame.bytes.ensureTotalCapacityPrecise(allocator, encodedDeltaSize(entries));
 
     const start = head.commit_seq - entries.len + 1;
     try frame.start("MFRD");

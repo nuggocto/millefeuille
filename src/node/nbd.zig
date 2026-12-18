@@ -1,5 +1,4 @@
 const std = @import("std");
-const linux = std.os.linux;
 const types = @import("../engine/types.zig");
 const Protocol = @import("protocol.zig");
 const Node = @import("node.zig");
@@ -57,9 +56,7 @@ pub fn init(allocator: std.mem.Allocator, node: *Node, config: Config) !*Nbd {
     errdefer allocator.free(workers);
     for (workers) |*worker| worker.* = .{ .server = self };
 
-    const rc = linux.eventfd(0, linux.EFD.CLOEXEC);
-    if (linux.errno(rc) != .SUCCESS) return error.EventFailed;
-    const stop_fd: Socket.File = @intCast(rc);
+    const stop_fd = try Socket.createStopEvent();
     errdefer Socket.close(stop_fd);
 
     self.* = .{
@@ -89,8 +86,7 @@ pub fn initiateShutdown(self: *Nbd) void {
         if (worker.fd) |fd| Socket.stopReading(fd);
     }
 
-    const one: u64 = 1;
-    while (linux.errno(linux.write(self.stop_fd, std.mem.asBytes(&one), 8)) == .INTR) {}
+    Socket.signalStopEvent(self.stop_fd);
 }
 
 pub fn shutdown(self: *Nbd) !void {
@@ -126,10 +122,20 @@ const Worker = struct {
         const io = server.node.io;
 
         while (!server.stopping.isSet()) {
-            const fd = server.listener.accept() catch {
-                if (!server.stopping.isSet()) server.node.initiateShutdown();
-                return;
+            const fd = server.listener.accept() catch |err| switch (err) {
+                error.TransientAcceptFailed => {
+                    Socket.sleepMs(50);
+                    continue;
+                },
+                else => {
+                    if (!server.stopping.isSet()) {
+                        server.initiateShutdown();
+                        server.node.initiateShutdown();
+                    }
+                    return;
+                },
             };
+
             server.mutex.lockUncancelable(io);
             if (server.stopping.isSet()) {
                 server.mutex.unlock(io);
@@ -140,6 +146,7 @@ const Worker = struct {
             server.mutex.unlock(io);
 
             self.serve(fd) catch {};
+
             server.mutex.lockUncancelable(io);
             self.fd = null;
             Socket.close(fd);
@@ -148,27 +155,7 @@ const Worker = struct {
     }
 
     fn send(self: *Worker, fd: Socket.File, bytes: []const u8) !void {
-        var sent: usize = 0;
-        while (sent < bytes.len) {
-            const rc = linux.sendto(fd, bytes[sent..].ptr, bytes.len - sent, linux.MSG.NOSIGNAL | linux.MSG.DONTWAIT, null, 0);
-            switch (linux.errno(rc)) {
-                .SUCCESS => {
-                    if (rc == 0) return error.ConnectionClosed;
-                    sent += rc;
-                },
-                .INTR => continue,
-                .AGAIN => {
-                    var fds = [_]linux.pollfd{
-                        .{ .fd = fd, .events = linux.POLL.OUT },
-                        .{ .fd = self.server.stop_fd, .events = linux.POLL.IN },
-                    };
-                    const result = linux.poll(&fds, fds.len, -1);
-                    if (linux.errno(result) == .INTR) continue;
-                    if (linux.errno(result) != .SUCCESS or fds[1].revents != 0) return error.ConnectionClosed;
-                },
-                else => return error.ConnectionClosed,
-            }
-        }
+        try Socket.sendAll(fd, bytes, .{ .stop_fd = self.server.stop_fd });
     }
 
     fn reply(self: *Worker, fd: Socket.File, option: Option, code: Reply, payload: []const u8) !void {
@@ -240,6 +227,7 @@ const Worker = struct {
                     try self.reply(fd, option, .ack, "");
                     return false;
                 },
+
                 .list => {
                     if (length != 0) {
                         try self.reply(fd, option, .invalid, "");
@@ -250,7 +238,9 @@ const Worker = struct {
                     try self.reply(fd, option, .server, self.data[0 .. 4 + name.len]);
                     try self.reply(fd, option, .ack, "");
                 },
+
                 .info, .go => if (try self.info(fd, option, data)) return true,
+
                 .export_name => {
                     if (!std.mem.eql(u8, name, data)) return error.UnknownExport;
                     var export_data: [134]u8 = @splat(0);
@@ -258,6 +248,7 @@ const Worker = struct {
                     try self.send(fd, if (client == 1) &export_data else export_data[0..10]);
                     return true;
                 },
+
                 _ => try self.reply(fd, option, .unsupported, ""),
             }
         }

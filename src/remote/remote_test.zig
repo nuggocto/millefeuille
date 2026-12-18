@@ -1241,3 +1241,88 @@ test "the mock counts a GET fault only when the matching request fails" {
     try testing.expectError(error.RequestTimeout, mock.store().getWithEtag(allocator, "head"));
     try testing.expectEqual(1, mock.stats().get_errors);
 }
+
+test "clean open leaves head vacant when external delta replay fails" {
+    var mock = Mock.init(allocator, io);
+    defer mock.deinit();
+    var options = config;
+    options.max_inline_head_bytes = 0;
+
+    const initial = try Remote.create(allocator, mock.store(), options);
+    const delta_key = blk: {
+        errdefer initial.abandon();
+        try writeBatch(initial, 0, &a);
+        break :blk initial.head.deltas[0].payload.external.key;
+    };
+    try initial.close();
+
+    mock.inject(.fail_next_get, delta_key.slice());
+    try testing.expectError(error.RequestTimeout, Remote.open(allocator, mock.store(), options));
+
+    const reopened = try Remote.open(allocator, mock.store(), options);
+    defer reopened.abandon();
+    try expectBlock(reopened, 0, &a);
+}
+
+test "persistent compaction cancel returns Canceled instead of looping" {
+    const AlwaysCancel = struct {
+        mock: *Mock,
+
+        fn run(ctx: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.mock.beforeBasePut(.{ .context = self, .run = run });
+            return error.Canceled;
+        }
+    };
+
+    var mock = Mock.init(allocator, io);
+    defer mock.deinit();
+    var options = config;
+    options.compact_after_deltas = 1;
+    options.max_inline_head_bytes = 0;
+    const volume = try Remote.create(allocator, mock.store(), options);
+    defer volume.abandon();
+
+    var cancel: AlwaysCancel = .{ .mock = &mock };
+    mock.beforeBasePut(.{ .context = &cancel, .run = AlwaysCancel.run });
+    try writeBatch(volume, 0, &a);
+    try writeBatch(volume, 1, &b);
+    _ = try volume.write(2, &a);
+    try testing.expectError(error.Canceled, volume.flush());
+}
+
+test "clean spill eviction skips rewriting unchanged spill extents" {
+    var tree = try BlockTree.init(allocator, 4, .{ .io = io, .cache_blocks = 1, .spill_dir = "/tmp" });
+    defer tree.deinit();
+    try tree.set(0, &a);
+    try tree.set(1, &b);
+
+    var data: Remote.Block = undefined;
+    try tree.read(0, &data);
+    try testing.expectEqualSlices(u8, &a, &data);
+
+    try tree.cache.?.spill.writePositionalAll(io, &Format.zero, 0);
+    try tree.read(1, &data);
+    try testing.expectEqualSlices(u8, &b, &data);
+    try testing.expectError(error.Corrupt, tree.read(0, &data));
+}
+
+test "inline budget pressure starts background compaction before spilling external deltas" {
+    var mock = Mock.init(allocator, io);
+    defer mock.deinit();
+    var options = config;
+    options.compact_after_deltas = 4;
+    options.max_inline_head_bytes = 6 * 4163;
+
+    const volume = try Remote.create(allocator, mock.store(), options);
+    defer volume.abandon();
+
+    for (0..5) |i| try writeBatch(volume, i, &a);
+    try waitForBase(volume);
+    try testing.expectEqual(0, mock.stats().gets);
+
+    const before = mock.stats();
+    try writeBatch(volume, 5, &b);
+    try testing.expectEqual(1, mock.stats().puts - before.puts);
+    try testing.expectEqual(1, volume.stats.compactions);
+}

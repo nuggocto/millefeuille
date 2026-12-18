@@ -39,6 +39,7 @@ const Options = struct {
     s3: @import("s3.zig") = .{},
     timeout_ms: ?u32 = null,
     keep: bool = false,
+    spill_dir: ?[]const u8 = null,
 
     fn keepObjects(self: Options) bool {
         return self.keep and !self.probe_s3 and !self.fence_s3;
@@ -56,34 +57,36 @@ const Options = struct {
             if (key.setFlag("--sync-compaction", &options.async_compaction, false)) continue;
             if (key.setFlag("--mock", &mock, true)) continue;
 
-            const value = try args.value(.nonempty);
             if (key.is("--mode")) {
+                const value = try args.value(.nonempty);
                 if (value.is("wal")) {
                     options.mode = .wal_exclusive;
                 } else if (value.is("delete")) {
                     options.mode = .delete_extra;
                 } else return error.InvalidMode;
             } else if (key.is("--ops")) {
-                options.ops = try value.number(usize);
+                options.ops = try (try args.value(.nonempty)).unsigned(usize);
             } else if (key.is("--wipes")) {
-                options.wipes = try value.number(usize);
+                options.wipes = try (try args.value(.nonempty)).unsigned(usize);
             } else if (key.is("--seed")) {
-                options.seed = try value.number(u64);
+                options.seed = try (try args.value(.nonempty)).unsigned(u64);
             } else if (key.is("--blocks")) {
-                options.blocks = try value.number(u32);
+                options.blocks = try (try args.value(.nonempty)).unsigned(u32);
             } else if (key.is("--compact-after")) {
-                options.compact_after = try value.number(usize);
+                options.compact_after = try (try args.value(.nonempty)).unsigned(usize);
             } else if (key.is("--cache-bytes")) {
-                options.cache_bytes = try value.number(usize);
+                options.cache_bytes = try (try args.value(.nonempty)).unsigned(usize);
             } else if (key.is("--payload-bytes")) {
-                options.payload_bytes = try value.number(usize);
+                options.payload_bytes = try (try args.value(.nonempty)).unsigned(usize);
             } else if (key.is("--fault-seeds")) {
-                options.fault_seeds = try value.number(usize);
+                options.fault_seeds = try (try args.value(.nonempty)).unsigned(usize);
             } else if (key.is("--delay-ms")) {
-                options.delay_ms = try value.number(u32);
+                options.delay_ms = try (try args.value(.nonempty)).unsigned(u32);
             } else if (key.is("--timeout-ms")) {
-                options.timeout_ms = try value.number(u32);
-            } else try options.s3.set(key.text, value.text);
+                options.timeout_ms = try (try args.value(.nonempty)).unsigned(u32);
+            } else if (@import("s3.zig").accepts(key.text)) {
+                try options.s3.set(key.text, (try args.value(.nonempty)).text);
+            } else return error.UnknownOption;
         }
 
         if (options.ops == 0 or options.wipes > options.ops or options.compact_after == 0 or options.blocks < 2)
@@ -117,6 +120,7 @@ const Scratch = struct {
     fn create(io: Io, tmp: Io.Dir) !Scratch {
         const name = try randomName(io);
         try tmp.createDir(io, &name, .fromMode(0o700));
+        errdefer tmp.deleteDir(io, &name) catch {};
         const dir = try tmp.openDir(io, &name, .{ .follow_symlinks = false });
         defer dir.close(io);
         try dir.writeFile(io, .{ .sub_path = marker, .data = &name, .flags = .{ .exclusive = true } });
@@ -184,6 +188,7 @@ fn openNamedDatabase(vfs: *Vfs, allocator: Allocator, store: Store, options: Opt
         .block_count = options.blocks,
         .compact_after_deltas = options.compact_after,
         .cache_bytes = options.cache_bytes,
+        .spill_dir = options.spill_dir,
         .async_compaction = options.async_compaction,
     };
     const remote = if (create)
@@ -203,7 +208,7 @@ fn openDatabase(vfs: *Vfs, allocator: Allocator, store: Store, options: Options,
 
 fn run(allocator: Allocator, store: Store, options: Options) !void {
     const io = store.io;
-    const tmp = try Io.Dir.openDirAbsolute(io, "/tmp", .{});
+    const tmp = try Io.Dir.openDirAbsolute(io, options.spill_dir orelse "/tmp", .{});
     defer tmp.close(io);
 
     const values = try allocator.alloc(i64, options.ops);
@@ -490,7 +495,7 @@ fn runFaultSeeds(allocator: Allocator, io: Io, options: Options) !void {
     var takeovers: u64 = 0;
 
     for (0..options.fault_seeds) |offset| {
-        const seed = options.seed + offset;
+        const seed = options.seed +% offset;
         var prng = std.Random.DefaultPrng.init(seed);
         const random = prng.random();
 
@@ -499,10 +504,11 @@ fn runFaultSeeds(allocator: Allocator, io: Io, options: Options) !void {
 
         var expected: [blocks]mf.types.Block = @splat(@splat(0));
         var config: mf.Remote.Config = .{
-            .volume_id = seed + 1,
+            .volume_id = seed +% 1,
             .owner_id = 1,
             .block_count = blocks,
             .compact_after_deltas = 4,
+            .spill_dir = options.spill_dir,
             .async_compaction = seed % 2 == 0,
         };
         var remote: ?*mf.Remote = try mf.Remote.create(allocator, mock.store(), config);
@@ -524,6 +530,12 @@ fn runFaultSeeds(allocator: Allocator, io: Io, options: Options) !void {
             } else if (action == 2) {
                 mock.inject(.fail_next_get, null);
                 get_errors += 1;
+                var probe_config = config;
+                probe_config.owner_id += 1;
+                if (mf.Remote.takeover(allocator, mock.store(), probe_config)) |probe| {
+                    probe.abandon();
+                    return error.ExpectedGetFailure;
+                } else |_| {}
             } else if (action == 3) {
                 config.owner_id += 1;
                 const rival = try mf.Remote.takeover(allocator, mock.store(), config);
@@ -607,8 +619,15 @@ fn execute(allocator: Allocator, inner: Store, options: Options) !void {
         fenceS3(allocator, drill.store(), options)
     else
         run(allocator, drill.store(), options);
-    try drill.finish(options.keepObjects());
+    const finish = drill.finish(options.keepObjects());
     try result;
+    try finish;
+}
+
+fn envSpillDir(env: *const std.process.Environ.Map) ?[]const u8 {
+    const value = env.get("TMPDIR") orelse return null;
+    if (value.len == 0 or value[0] != '/') return null;
+    return value;
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -618,10 +637,11 @@ pub fn main(init: std.process.Init) !void {
         print("{s}", .{usage});
         return;
     }
-    const options = Options.parse(args[1..]) catch |err| {
+    var options = Options.parse(args[1..]) catch |err| {
         print("{s}", .{usage});
         return err;
     };
+    options.spill_dir = envSpillDir(init.environ_map);
 
     if (options.fault_seeds != 0) {
         return runFaultSeeds(init.gpa, init.io, options);

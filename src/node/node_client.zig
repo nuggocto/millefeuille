@@ -27,10 +27,11 @@ fn exchange(self: *Client, operation: Protocol.Operation, timeout_ns: ?u64) !Pro
     const id = self.next_id;
     self.next_id +%= 1;
     var buffer: Protocol.Buffer = undefined;
+    const deadline = if (timeout_ns) |ns| try Socket.now() +| ns else null;
     const request: Protocol.Request = .{ .request_id = id, .operation = operation };
-    try Socket.sendAll(fd, Protocol.encodeRequest(&buffer, &request), false);
+    try Socket.sendAll(fd, Protocol.encodeRequest(&buffer, &request), .{ .deadline = deadline });
 
-    const bytes = try Socket.receiveFrame(fd, &buffer, .{ .response = operation }, timeout_ns);
+    const bytes = try Socket.receiveFrameDeadline(fd, &buffer, .{ .response = operation }, deadline);
     const response = try Protocol.decodeResponse(bytes, operation);
     if (response.request_id != id) return error.InvalidFrame;
     return response;

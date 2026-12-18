@@ -73,10 +73,7 @@ pub fn begin(
         captured += 1;
     }
 
-    const baseline = if (current.value == 0)
-        try volume.createSnapshot()
-    else
-        try volume.createSnapshotWithEpoch(current);
+    const baseline = try volume.createSnapshotWithEpoch(current);
     manifest.durable_seq = volume.frontiers().durable;
     volume.backup_active = true;
 
@@ -96,12 +93,12 @@ fn release(self: *Backup) !void {
     self.allocator.free(self.map_bytes);
     for (self.maps[0 .. self.manifest.snapshot_count + 1]) |*map| map.deinit();
     self.volume.releaseReadPin(self.pin);
-    self.volume.backup_active = false;
 
     self.volume.deleteSnapshotWithEpoch(self.manifest.write_epoch, self.baseline) catch |err| switch (err) {
         error.SnapshotNotFound => {},
         else => return err,
     };
+    self.volume.backup_active = false;
 }
 
 pub fn abort(self: *Backup) !void {
@@ -223,6 +220,10 @@ pub fn verify(allocator: Allocator, store: ObjectStore, id: BackupId) !void {
 
 pub fn restore(allocator: Allocator, target: Storage, store: ObjectStore, id: BackupId) !*Volume {
     const manifest = try readManifest(allocator, store, id);
+    const live_map = try fetch(allocator, store, &Format.objectKey("map", manifest.live.map_digest));
+    defer allocator.free(live_map);
+    try Format.verifyMap(live_map, manifest.geometry.block_count, manifest.live.map_digest);
+
     const volume = try Volume.initRestore(allocator, target, manifest.geometry);
     errdefer volume.close() catch {};
 

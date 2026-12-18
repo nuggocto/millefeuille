@@ -154,17 +154,29 @@ fn publish(self: *Authority, entries: []const Entry) !void {
     try self.storage.publishFile(staging, path, bytes, null);
 }
 
-fn find(self: *const Authority, volume_id: VolumeId) ?Entry {
-    for (self.entries) |entry| {
-        if (std.mem.eql(u8, &entry.volume_id, &volume_id)) return entry;
+fn lowerBound(self: *const Authority, volume_id: VolumeId) usize {
+    var lo: usize = 0;
+    var hi: usize = self.entries.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (std.mem.order(u8, &self.entries[mid].volume_id, &volume_id) == .lt) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
     }
+    return lo;
+}
+
+fn find(self: *const Authority, volume_id: VolumeId) ?Entry {
+    const index = self.lowerBound(volume_id);
+    if (index < self.entries.len and std.mem.eql(u8, &self.entries[index].volume_id, &volume_id))
+        return self.entries[index];
     return null;
 }
 
 fn replace(self: *Authority, entry: Entry) !void {
-    var index: usize = 0;
-    while (index < self.entries.len and std.mem.order(u8, &self.entries[index].volume_id, &entry.volume_id) == .lt)
-        index += 1;
+    const index = self.lowerBound(entry.volume_id);
 
     const insert = index == self.entries.len or !std.mem.eql(u8, &self.entries[index].volume_id, &entry.volume_id);
     if (insert and self.entries.len == std.math.maxInt(u32)) return error.TooManyVolumes;
@@ -365,11 +377,13 @@ fn interrupt(change: Change, fault: Fault) !void {
         .sync => |step| sim.fail_sync_at = sim.step + step,
         .acknowledged => {},
     }
+
     switch (fault) {
         .crash, .tear => {
             try testing.expectError(error.PowerLoss, change.perform(&authority));
             try testing.expectError(error.InvalidHandle, authority.close());
         },
+
         .sync => {
             try testing.expectError(error.RecoveryRequired, change.perform(&authority));
             try testing.expect(!authority.verify(first, alice, previous.epoch));
@@ -377,6 +391,7 @@ fn interrupt(change: Change, fault: Fault) !void {
             try authority.close();
             sim.crash();
         },
+
         .acknowledged => {
             try change.perform(&authority);
             sim.crash();

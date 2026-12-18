@@ -256,7 +256,7 @@ test "coordinated shutdown drains an NBD FUA and a binary FUA blocked on the sam
         lab.blockSync();
         defer lab.releaseSync();
         try pair.disk.request(1, 1, 0, types.block_size);
-        try Socket.sendAll(pair.disk.fd, &a, false);
+        try Socket.sendAll(pair.disk.fd, &a, .{});
         try lab.waitForSync();
 
         var write: DurableWrite = .{ .client = &pair.binary, .data = b };

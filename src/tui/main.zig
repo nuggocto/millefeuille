@@ -31,14 +31,13 @@ const Options = struct {
             if (key.setFlag("--once", &options.once, true)) continue;
             if (key.setFlag("--no-motion", &options.model.motion, false)) continue;
 
-            const value = try args.value(.any);
             if (key.is("--socket")) {
-                options.model.socket = value.text;
+                options.model.socket = (try args.value(.any)).text;
             } else if (key.is("--interval-ms")) {
-                options.model.interval_ms = try value.unsigned(u32);
+                options.model.interval_ms = try (try args.value(.any)).unsigned(u32);
                 if (options.model.interval_ms < 25) return error.IntervalTooShort;
             } else if (key.is("--theme")) {
-                options.theme = try Palette.parsePreference(value.text);
+                options.theme = try Palette.parsePreference((try args.value(.any)).text);
             } else return error.UnknownOption;
         }
 
@@ -52,11 +51,10 @@ fn now(io: std.Io) i64 {
     return std.Io.Timestamp.now(io, .awake).toMilliseconds();
 }
 
-fn sample(io: std.Io, path: []const u8) !Model.Sample {
+fn sampleWith(io: std.Io, client: *mf.NodeClient) !Model.Sample {
     const timeout_ms = 500;
     const deadline = now(io) + timeout_ms;
-    var client = try mf.NodeClient.connectBounded(path, timeout_ms * std.time.ns_per_ms);
-    defer client.close();
+    client.timeout_ns = timeout_ms * std.time.ns_per_ms;
 
     const status = try client.status();
     if (status.snapshot_count == 0) return .{ .status = status, .snapshots = .{} };
@@ -66,6 +64,12 @@ fn sample(io: std.Io, path: []const u8) !Model.Sample {
     client.timeout_ns = @as(u64, @intCast(remaining)) * std.time.ns_per_ms;
 
     return .{ .status = status, .snapshots = try client.listSnapshots() };
+}
+
+fn sample(io: std.Io, path: []const u8) !Model.Sample {
+    var client = try mf.NodeClient.connectBounded(path, 500 * std.time.ns_per_ms);
+    defer client.close();
+    return sampleWith(io, &client);
 }
 
 fn poll(io: std.Io, model: *Model) void {
@@ -84,8 +88,20 @@ const Event = union(enum) {
 };
 
 fn watch(loop: *vaxis.Loop(Event), refresh: *std.Io.Event, socket: []const u8, interval: u32) void {
+    var client: ?mf.NodeClient = null;
+    defer if (client) |*open| open.close();
+
     while (true) {
-        const result = sample(loop.io, socket);
+        const result: anyerror!Model.Sample = blk: {
+            if (client == null) {
+                client = mf.NodeClient.connectBounded(socket, 500 * std.time.ns_per_ms) catch |err| break :blk err;
+            }
+            break :blk sampleWith(loop.io, &client.?) catch |err| {
+                client.?.close();
+                client = null;
+                break :blk err;
+            };
+        };
         loop.postEvent(.{ .observation = .{ .result = result, .time = now(loop.io) } }) catch return;
 
         refresh.waitTimeout(loop.io, .{
@@ -201,24 +217,30 @@ fn interactive(init: std.process.Init, model: *Model, theme: Palette.Preference)
 
     var view: View = .{ .palette = Palette.init(scheme, rgb) };
     var tick: u64 = 0;
+
     while (true) {
         var redraw = false;
         var event = try loop.nextEvent();
+
         while (true) {
             switch (event) {
                 .quit => return,
+
                 .tick => if (model.motion) {
                     tick +%= 1;
                     redraw = true;
                 },
+
                 .key_press => |key| {
                     if (key.matches('q', .{}) or key.matches('c', .{ .ctrl = true })) return;
                     if (key.matches('r', .{})) refresh.set(io);
+
                     if (key.matches('m', .{})) {
                         model.motion = !model.motion;
                         ticker.setEnabled(io, model.motion);
                         redraw = true;
                     }
+
                     if (key.matches('t', .{})) {
                         follow_terminal = false;
                         scheme = if (scheme == .dark) .light else .dark;
@@ -226,10 +248,12 @@ fn interactive(init: std.process.Init, model: *Model, theme: Palette.Preference)
                         redraw = true;
                     }
                 },
+
                 .winsize => |size| {
                     try vx.resize(init.gpa, writer, size);
                     redraw = true;
                 },
+
                 .color_scheme => |detected| {
                     if (follow_terminal and scheme != detected) {
                         scheme = detected;
@@ -237,6 +261,7 @@ fn interactive(init: std.process.Init, model: *Model, theme: Palette.Preference)
                         redraw = true;
                     }
                 },
+
                 .color_report => |report| {
                     if (follow_terminal and report.kind == .bg) {
                         const detected = Palette.schemeFromRgb(report.value);
@@ -247,6 +272,7 @@ fn interactive(init: std.process.Init, model: *Model, theme: Palette.Preference)
                         }
                     }
                 },
+
                 .observation => |update| {
                     model.observe(update.result, update.time);
                     redraw = true;

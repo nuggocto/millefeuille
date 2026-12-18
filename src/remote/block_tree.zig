@@ -10,12 +10,14 @@ pub const page_blocks = 64;
 pub const Config = struct {
     io: std.Io,
     cache_blocks: ?usize = null,
+    spill_dir: ?[]const u8 = null,
 };
 
 const Cache = struct {
     const Slot = struct {
         node: std.DoublyLinkedList.Node,
         id: u64,
+        dirty: bool = false,
         data: Block,
     };
 
@@ -27,21 +29,26 @@ const Cache = struct {
     live: std.AutoHashMapUnmanaged(u64, ?*Slot) = .empty,
     resident: usize = 0,
 
-    fn init(allocator: Allocator, io: std.Io, capacity: usize) !Cache {
+    fn init(allocator: Allocator, io: std.Io, capacity: usize, spill_dir: ?[]const u8) !Cache {
         const slots = try allocator.alloc(Slot, capacity);
         errdefer allocator.free(slots);
 
+        const dir_path = spill_dir orelse "/tmp";
+        if (dir_path.len == 0 or dir_path[0] != '/') return error.InvalidConfig;
+        const dir = try std.Io.Dir.openDirAbsolute(io, dir_path, .{});
+        defer dir.close(io);
+
         var nonce: [12]u8 = undefined;
         try io.randomSecure(&nonce);
-        const path = "/tmp/millefeuille-spill-".* ++ std.fmt.bytesToHex(nonce, .lower);
-        const spill = try std.Io.Dir.createFileAbsolute(io, &path, .{
+        const name = "millefeuille-spill-".* ++ std.fmt.bytesToHex(nonce, .lower);
+        const spill = try dir.createFile(io, &name, .{
             .read = true,
             .exclusive = true,
             .truncate = false,
             .permissions = .fromMode(0o600),
         });
         errdefer spill.close(io);
-        try std.Io.Dir.deleteFileAbsolute(io, &path);
+        try dir.deleteFile(io, &name);
 
         var cache = Cache{ .io = io, .spill = spill, .slots = slots };
         for (slots) |*slot| cache.free.append(&slot.node);
@@ -59,10 +66,11 @@ const Cache = struct {
         self.lru.append(&slot.node);
     }
 
-    fn install(self: *Cache, id: u64, entry: *?*Slot, data: *const Block, evictions: *u64) !void {
+    fn install(self: *Cache, id: u64, entry: *?*Slot, data: *const Block, dirty: bool, evictions: *u64) !void {
         if (entry.*) |slot| {
             self.promote(slot);
             slot.data = data.*;
+            if (dirty) slot.dirty = true;
             return;
         }
 
@@ -71,7 +79,9 @@ const Cache = struct {
             break :blk @fieldParentPtr("node", node);
         } else blk: {
             const victim: *Slot = @fieldParentPtr("node", self.lru.first.?);
-            try self.spill.writePositionalAll(self.io, &victim.data, victim.id * @sizeOf(Block));
+            if (victim.dirty) {
+                try self.spill.writePositionalAll(self.io, &victim.data, victim.id * @sizeOf(Block));
+            }
 
             self.live.getPtr(victim.id).?.* = null;
             self.lru.remove(&victim.node);
@@ -80,6 +90,7 @@ const Cache = struct {
         };
 
         slot.id = id;
+        slot.dirty = dirty;
         slot.data = data.*;
         self.lru.append(&slot.node);
         entry.* = slot;
@@ -138,7 +149,7 @@ pub fn init(allocator: Allocator, block_count: u64, config: Config) !BlockTree {
         .block_count = block_count,
         .page_digests = pages,
         .dirty_pages = dirty,
-        .cache = if (config.cache_blocks) |limit| try Cache.init(allocator, config.io, @min(limit, block_count)) else null,
+        .cache = if (config.cache_blocks) |limit| try Cache.init(allocator, config.io, @min(limit, block_count), config.spill_dir) else null,
         .zero_block_digest = zero_block,
         .zero_page_digest = zero_page,
         .zero_last_digest = pages[page_count - 1],
@@ -189,7 +200,7 @@ pub fn read(self: *BlockTree, block_id: u64, out: *Block) !void {
     } else {
         self.cache_misses += 1;
         try self.readSpill(block_id, out);
-        try cache.install(block_id, entry, out, &self.cache_evictions);
+        try cache.install(block_id, entry, out, false, &self.cache_evictions);
     }
 }
 
@@ -199,7 +210,7 @@ fn store(self: *BlockTree, id: u64, data: *const Block) !bool {
         if (!entry.found_existing) entry.value_ptr.* = null;
         errdefer if (!entry.found_existing) cache.live.removeByPtr(entry.key_ptr);
 
-        try cache.install(id, entry.value_ptr, data, &self.cache_evictions);
+        try cache.install(id, entry.value_ptr, data, true, &self.cache_evictions);
         return !entry.found_existing;
     }
 

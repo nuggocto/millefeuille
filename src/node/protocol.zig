@@ -348,12 +348,14 @@ fn payload(bytes: []const u8, direction: Direction) ![]const u8 {
 
 pub fn decodeRequest(bytes: []const u8) !Request {
     const data = try payload(bytes, .request);
-    const op: Op = @fromBackingInt(@intCast(bytes[6]));
+    const op: Op = @fromBackingInt(bytes[6]);
+
     const operation: Operation = switch (op) {
         .read => .{ .read = .{
             .block_id = .{ .value = get64(data[0..8]) },
             .snapshot_id = .{ .value = get64(data[8..16]) },
         } },
+
         .write, .fua_write => blk: {
             const write: Write = .{
                 .block_id = .{ .value = get64(data[0..8]) },
@@ -361,6 +363,7 @@ pub fn decodeRequest(bytes: []const u8) !Request {
             };
             break :blk if (op == .write) .{ .write = write } else .{ .fua_write = write };
         },
+
         .flush => .flush,
         .discard => .{ .discard = .{ .value = get64(data[0..8]) } },
         .create_snapshot => .create_snapshot,
@@ -375,22 +378,26 @@ pub fn decodeRequest(bytes: []const u8) !Request {
 
 pub fn decodeResponse(bytes: []const u8, op: Op) !Response {
     const data = try payload(bytes, .{ .response = op });
-    const code: Code = @fromBackingInt(@intCast(bytes[6]));
+    const code: Code = @fromBackingInt(bytes[6]);
     const id = get64(bytes[8..16]);
     if (code != .ok) return .{ .request_id = id, .code = code };
 
     const result: Result = switch (op) {
         .read => .{ .block = data[0..types.block_size].* },
         .write, .fua_write, .flush, .discard => .{ .sequence = .{ .value = get64(data[0..8]) } },
+
         .create_snapshot => blk: {
             const value = get64(data[0..8]);
             if (value == 0) return error.InvalidFrame;
             break :blk .{ .snapshot_id = .{ .value = value } };
         },
+
         .delete_snapshot, .shutdown => .empty,
+
         .list_snapshots => blk: {
             var list: SnapshotList = .{ .count = get32(data[0..4]) };
             if (list.count != (data.len - 4) / 8) return error.InvalidFrame;
+
             var previous: u64 = 0;
             for (list.ids[0..list.count], 0..) |*item, i| {
                 item.value = get64(data[4 + i * 8 ..][0..8]);
@@ -399,8 +406,10 @@ pub fn decodeResponse(bytes: []const u8, op: Op) !Response {
             }
             break :blk .{ .snapshots = list };
         },
+
         .status => .{ .status = try Status.decode(data[0..Status.size]) },
     };
+
     return .{ .request_id = id, .result = result };
 }
 

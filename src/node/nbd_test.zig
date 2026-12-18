@@ -35,7 +35,7 @@ pub const Client = struct {
 
         var data: [4]u8 = undefined;
         std.mem.writeInt(u32, &data, flags, .big);
-        try Socket.sendAll(fd, &data, false);
+        try Socket.sendAll(fd, &data, .{});
         return self;
     }
 
@@ -60,8 +60,8 @@ pub const Client = struct {
         @memcpy(header[0..8], "IHAVEOPT");
         std.mem.writeInt(u32, header[8..12], tag, .big);
         std.mem.writeInt(u32, header[12..16], @intCast(payload.len), .big);
-        try Socket.sendAll(self.fd, &header, false);
-        try Socket.sendAll(self.fd, payload, false);
+        try Socket.sendAll(self.fd, &header, .{});
+        try Socket.sendAll(self.fd, payload, .{});
     }
 
     fn reply(self: Client, tag: u32, code: u32, out: []u8) !void {
@@ -110,7 +110,7 @@ pub const Client = struct {
         std.mem.writeInt(u64, header[8..16], self.cookie, .big);
         std.mem.writeInt(u64, header[16..24], offset, .big);
         std.mem.writeInt(u32, header[24..28], length, .big);
-        try Socket.sendAll(self.fd, &header, false);
+        try Socket.sendAll(self.fd, &header, .{});
     }
 
     pub fn result(self: Client, expected: u32) !void {
@@ -123,7 +123,7 @@ pub const Client = struct {
 
     pub fn write(self: *Client, offset: u64, data: []const u8, flags: u16, expected: u32) !void {
         try self.request(1, flags, offset, @intCast(data.len));
-        try Socket.sendAll(self.fd, data, false);
+        try Socket.sendAll(self.fd, data, .{});
         try self.result(expected);
     }
 
@@ -173,29 +173,35 @@ test "fixed newstyle options negotiate a named export with and without zero padd
             try client.option(tag, "ignored");
             try client.reply(tag, 0x80000001, &.{});
         }
+
         try client.option(7, "\x00\x00\x00\x00\x00\x00");
         try client.reply(7, 0x80000006, &.{});
+
         for ([_][]const u8{ "", "\xff\xff\xff\xff\x00\x00", "\x00\x00\x00\x04disk\x00\x01", "\x00\x00\x00\x04disk\x00\x00X" }) |bad| {
             try client.option(6, bad);
             try client.reply(6, 0x80000003, &.{});
         }
+
         try client.info(6, "disk", max_payload);
         try client.option(2, "");
         try client.reply(2, 1, &.{});
         try client.expectClosed();
     }
+
     {
         const client = try Client.connect(&lab.nbd_path, 3);
         defer client.close();
         try client.option(1, "wrong");
         try client.expectClosed();
     }
+
     {
         const client = try Client.connect(&lab.nbd_path, 3);
         defer client.close();
-        try Socket.sendAll(client.fd, "IHAVEOPT\x00\x00\x00\x07\x00\x00\x10\x01", false);
+        try Socket.sendAll(client.fd, "IHAVEOPT\x00\x00\x00\x07\x00\x00\x10\x01", .{});
         try client.expectClosed();
     }
+
     {
         var client = try Client.connect(&lab.nbd_path, 3);
         defer client.close();
@@ -262,6 +268,7 @@ test "multi-block reads writes trim FUA and flush match Reference across NBD res
             const count = random.intRangeAtMost(usize, 1, 4);
             const first = random.uintLessThan(usize, 65 - count);
             const flags: u16 = @intFromBool(index % 3 == 0);
+
             if (index % 4 == 0) {
                 try client.request(4, flags, first * block, @intCast(count * block));
                 try client.result(0);
@@ -271,13 +278,16 @@ test "multi-block reads writes trim FUA and flush match Reference across NBD res
                 try client.write(first * block, data[0 .. count * block], flags, 0);
                 for (0..count) |j| _ = try reference.write(first + j, data[j * block ..][0..block]);
             }
+
             if (flags == 1) _ = reference.flush();
             const status = (try server.node.submit(.status, null)).status;
             try testing.expectEqual(reference.durable_seq, status.durable_seq);
         }
+
         try client.request(3, 0, 0, 0);
         try client.result(0);
         _ = reference.flush();
+
         try client.write(0, data[0..block], 0, 0);
         _ = try reference.write(0, data[0..block]);
         try verify(&client, &reference, server.node);
@@ -411,7 +421,7 @@ test "shutdown joins blocked NBD FUA and flush requests and wakes idle readers" 
 
             if (fua) {
                 try client.request(1, 1, 0, block);
-                try Socket.sendAll(client.fd, &data, false);
+                try Socket.sendAll(client.fd, &data, .{});
             } else {
                 try client.write(0, &data, 0, 0);
                 try client.request(3, 0, 0, 0);

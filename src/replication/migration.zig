@@ -148,7 +148,7 @@ pub fn completePromotion(
     if (lease.owner.value != target_owner.value) return error.Fenced;
 
     try ReplicaState.promote(target_volume, lease.epoch);
-    return Repl.Primary.init(allocator, target_volume, .{
+    return Repl.Primary.initPromoted(allocator, target_volume, .{
         .owner = target_owner,
         .epoch = lease.epoch,
         .authority = authority,

@@ -16,10 +16,6 @@ const Arg = struct {
         return true;
     }
 
-    pub fn number(self: Arg, comptime T: type) !T {
-        return std.fmt.parseInt(T, self.text, 10);
-    }
-
     pub fn unsigned(self: Arg, comptime T: type) !T {
         return std.fmt.parseUnsigned(T, self.text, 10);
     }

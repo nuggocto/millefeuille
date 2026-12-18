@@ -18,9 +18,9 @@ const Pin = struct {
 };
 
 fn includeMap(set: *SegmentSet, allocator: std.mem.Allocator, map: *const CowMap) !void {
-    for (0..map.block_count) |index| {
-        const location = try map.get(.{ .value = index }) orelse continue;
-        try set.put(allocator, location.segment_id.value, {});
+    var iter = map.iterator();
+    while (iter.next()) |entry| {
+        try set.put(allocator, entry.location.segment_id.value, {});
     }
 }
 

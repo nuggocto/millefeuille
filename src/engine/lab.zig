@@ -124,10 +124,10 @@ fn readMarker(storage: Storage) !Geometry {
 }
 
 pub fn open(storage: Storage) !Lab {
-    const geometry = try readMarker(storage);
     const lock = try requiredFile(storage, lock_path);
     errdefer storage.closeFile(lock) catch {};
     try acquire(storage, lock);
+    const geometry = try readMarker(storage);
 
     return .{ .storage = storage, .geometry = geometry, .lock_file = lock };
 }

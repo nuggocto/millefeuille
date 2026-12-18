@@ -109,10 +109,6 @@ pub fn fileName(id: types.CheckpointId) [23:0]u8 {
     return Storage.numberedName("chk", id.value);
 }
 
-pub fn parseName(name: []const u8) !types.CheckpointId {
-    return .{ .value = Storage.parseNumberedName("chk", name) orelse return error.InvalidCheckpointName };
-}
-
 pub fn snapshotName(id: types.SnapshotId) [23:0]u8 {
     return Storage.numberedName("snp", id.value);
 }
@@ -158,6 +154,17 @@ pub fn write(
     try writeFile(allocator, lab, id, sequence, map, catalog);
 }
 
+pub fn writeEncoded(
+    lab: *const Lab,
+    id: types.CheckpointId,
+    sequence: types.Sequence,
+    encoded: []const u8,
+    catalog: *const Catalog,
+) !void {
+    if (!catalog.valid(sequence)) return error.InvalidCheckpoint;
+    try writeEncodedFile(lab, id, sequence, encoded, catalog);
+}
+
 pub fn writeSnapshot(
     allocator: std.mem.Allocator,
     lab: *const Lab,
@@ -168,6 +175,15 @@ pub fn writeSnapshot(
     try writeFile(allocator, lab, id, sequence, map, null);
 }
 
+pub fn writeSnapshotEncoded(
+    lab: *const Lab,
+    id: types.SnapshotId,
+    sequence: types.Sequence,
+    encoded: []const u8,
+) !void {
+    try writeEncodedFile(lab, id, sequence, encoded, null);
+}
+
 fn writeFile(
     allocator: std.mem.Allocator,
     lab: *const Lab,
@@ -176,11 +192,21 @@ fn writeFile(
     map: *const CowMap,
     catalog: ?*const Catalog,
 ) !void {
-    const storage = try lab.lockedStorage();
-    if (id.value == 0 or map.block_count != lab.geometry.block_count) return error.InvalidCheckpoint;
-
+    if (map.block_count != lab.geometry.block_count) return error.InvalidCheckpoint;
     const encoded = try map.encode(allocator);
     defer allocator.free(encoded);
+    try writeEncodedFile(lab, id, sequence, encoded, catalog);
+}
+
+fn writeEncodedFile(
+    lab: *const Lab,
+    id: anytype,
+    sequence: types.Sequence,
+    encoded: []const u8,
+    catalog: ?*const Catalog,
+) !void {
+    const storage = try lab.lockedStorage();
+    if (id.value == 0) return error.InvalidCheckpoint;
 
     var buffer: Prefix = undefined;
     const prefix_len = @sizeOf(Header);
@@ -284,9 +310,9 @@ fn readFile(
         if (!std.mem.eql(u8, encoded[encoded.len - expected_digest.len ..], expected_digest)) return error.Corrupt;
     }
 
-    for (0..map.block_count) |index| {
-        const location = try map.get(.{ .value = index }) orelse continue;
-        if (location.sequence.value > sequence.value) return error.Corrupt;
+    var iter = map.iterator();
+    while (iter.next()) |entry| {
+        if (entry.location.sequence.value > sequence.value) return error.Corrupt;
     }
 
     return .{ .map = map, .catalog = catalog };
@@ -299,7 +325,7 @@ const through: types.Sequence = .{ .value = 7 };
 test "only canonical positive checkpoint names parse" {
     try testing.expectEqualStrings("chk-0000000000000001.mf", &fileName(first));
     const max: types.CheckpointId = .{ .value = std.math.maxInt(u64) };
-    try testing.expectEqual(max, try parseName(&fileName(max)));
+    try testing.expectEqual(max.value, Storage.parseNumberedName("chk", &fileName(max)));
 
     for ([_][]const u8{
         "chk-0000000000000000.mf",
@@ -307,7 +333,7 @@ test "only canonical positive checkpoint names parse" {
         "chk-0000000000000001.mf.tmp",
         "seg-0000000000000001.mf",
         "chk-1.mf",
-    }) |name| try testing.expectError(error.InvalidCheckpointName, parseName(name));
+    }) |name| try testing.expectEqual(@as(?u64, null), Storage.parseNumberedName("chk", name));
 }
 
 fn exerciseCheckpoint(storage: Storage) !void {

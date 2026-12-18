@@ -229,6 +229,7 @@ const Driver = struct {
         const flush_steps = sync_steps + 8;
         const slot = self.random.uintLessThan(u64, Manifest.slot_count);
         const base = disk.step;
+
         switch (fault) {
             .power_loss => {
                 const steps = switch (operation) {
@@ -238,6 +239,7 @@ const Driver = struct {
                 };
                 disk.crash_at = base + self.random.intRangeAtMost(u64, 1, steps);
             },
+
             .torn_write => {
                 const checkpoint_writes = [_]u64{ 1, 8, 9, 10, 14, 16, 18, 20 };
                 disk.tear_at = base + switch (operation) {
@@ -246,6 +248,7 @@ const Driver = struct {
                     .checkpoint => flush_steps + checkpoint_writes[self.random.uintLessThan(usize, checkpoint_writes.len)],
                 };
             },
+
             .failed_sync => {
                 const checkpoint_syncs = [_]u64{ 2, 5, 6, 11, 12, 15, 17, 19, 21 };
                 disk.fail_sync_at = base + switch (operation) {
@@ -389,9 +392,11 @@ const Driver = struct {
 
         var reader: Reader = .{};
         defer reader.segments.deinit(self.allocator);
+
         for ([_]types.BlockId{ first, second }) |block| {
             try testing.expectEqual(.copied, try volume.stepCompaction());
             if (block.value == first.value) try reader.acquire(self);
+
             var stale: ?Interleaving = null;
             for (0..self.random.intRangeAtMost(usize, 1, 3)) |_| {
                 const action = self.random.enumValue(Interleaving);
@@ -400,22 +405,27 @@ const Driver = struct {
                         if (action == .write) try self.writeAt(block) else try self.discardAt(block);
                         stale = action;
                     },
+
                     .flush => {
                         try self.commit(.flush);
                         self.coverage.insert(.flushed_during_compaction);
                     },
+
                     .create_snapshot => {
                         _ = try self.createSnapshot();
                         self.coverage.insert(.created_during_compaction);
                     },
+
                     .read_snapshot => {
                         try self.checkSnapshotBlock(try self.randomSnapshot(), self.blockId());
                         self.coverage.insert(.read_during_compaction);
                     },
+
                     .delete_snapshot => {
                         try self.deleteSnapshot(try self.randomSnapshot());
                         self.coverage.insert(.deleted_during_compaction);
                     },
+
                     .toggle_pin => {
                         if (reader.token == null) {
                             try reader.acquire(self);
@@ -425,15 +435,18 @@ const Driver = struct {
                             self.coverage.insert(.released_during_compaction);
                         }
                     },
+
                     .collect => {
                         try self.collect(reader.segments.items);
                         self.coverage.insert(.gc_during_compaction);
                     },
+
                     .crash => {
                         try self.crash();
                         self.coverage.insert(.crash_mid_copy);
                         return;
                     },
+
                     .abort => {
                         volume.abortCompaction();
                         try testing.expectError(error.NoCompaction, volume.stepCompaction());
@@ -442,6 +455,7 @@ const Driver = struct {
                         return self.crash();
                     },
                 }
+
                 try self.checkFrontiers();
             }
 

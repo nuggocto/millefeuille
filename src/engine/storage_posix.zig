@@ -16,12 +16,20 @@ pub const Event = union(enum) {
 dir: std.Io.Dir,
 observe: ?*const fn (*PosixStorage, File, Event) error{InputOutput}!void = null,
 
+fn retry(comptime call: anytype, args: anytype) !usize {
+    while (true) {
+        const rc = @call(.auto, call, args);
+        if (linux.errno(rc) == .INTR) continue;
+        return result(rc);
+    }
+}
+
 fn openDirectory(parent: File, name: [:0]const u8) !File {
-    const fd = result(linux.openat(parent, name, .{
+    const fd = retry(linux.openat, .{ parent, name, linux.O{
         .NOFOLLOW = true,
         .DIRECTORY = true,
         .CLOEXEC = true,
-    }, 0)) catch |err| switch (err) {
+    }, @as(linux.mode_t, 0) }) catch |err| switch (err) {
         error.InvalidPath => return error.UnsafePath,
         else => return err,
     };
@@ -91,7 +99,7 @@ comptime {
 
 fn fstat(file: File) !Storage.Stat {
     var stat: LinuxStat = undefined;
-    _ = try result(linux.syscall2(.fstat, @bitCast(@as(isize, file)), @intFromPtr(&stat)));
+    _ = try retry(linux.syscall2, .{ .fstat, @as(usize, @bitCast(@as(isize, file))), @intFromPtr(&stat) });
 
     return .{
         .kind = switch (stat.mode & linux.S.IFMT) {
@@ -106,11 +114,11 @@ fn fstat(file: File) !Storage.Stat {
 }
 
 pub fn statPath(self: *PosixStorage, path: [:0]const u8) !Storage.Stat {
-    const fd: File = @intCast(try result(linux.openat(self.dir.handle, path, .{
+    const fd: File = @intCast(try retry(linux.openat, .{ self.dir.handle, path, linux.O{
         .PATH = true,
         .NOFOLLOW = true,
         .CLOEXEC = true,
-    }, 0)));
+    }, @as(linux.mode_t, 0) }));
     defer _ = linux.close(fd);
 
     return fstat(fd);
@@ -119,44 +127,47 @@ pub fn statPath(self: *PosixStorage, path: [:0]const u8) !Storage.Stat {
 pub fn openFile(self: *PosixStorage, path: [:0]const u8) !File {
     if ((try self.statPath(path)).kind != .regular) return error.InvalidPath;
 
-    return @intCast(try result(linux.openat(self.dir.handle, path, .{
+    const fd: File = @intCast(try retry(linux.openat, .{ self.dir.handle, path, linux.O{
         .ACCMODE = .RDWR,
         .NOFOLLOW = true,
         .CLOEXEC = true,
-    }, 0)));
+    }, @as(linux.mode_t, 0) }));
+    errdefer _ = linux.close(fd);
+    if ((try fstat(fd)).kind != .regular) return error.InvalidPath;
+    return fd;
 }
 
 pub fn createFile(self: *PosixStorage, path: [:0]const u8) !File {
-    const file: File = @intCast(try result(linux.openat(self.dir.handle, path, .{
+    const file: File = @intCast(try retry(linux.openat, .{ self.dir.handle, path, linux.O{
         .ACCMODE = .RDWR,
         .CREAT = true,
         .EXCL = true,
         .NOFOLLOW = true,
         .CLOEXEC = true,
-    }, 0o600)));
+    }, @as(linux.mode_t, 0o600) }));
     errdefer _ = linux.close(file);
     if (self.observe) |observe| try observe(self, file, .{ .created = path });
     return file;
 }
 
 pub fn pread(_: *PosixStorage, file: File, buffer: []u8, offset: u64) !usize {
-    return result(linux.pread(file, buffer.ptr, buffer.len, @intCast(offset)));
+    return retry(linux.pread, .{ file, buffer.ptr, buffer.len, @as(i64, @intCast(offset)) });
 }
 
 pub fn pwrite(self: *PosixStorage, file: File, bytes: []const u8, offset: u64) !usize {
-    const n = try result(linux.pwrite(file, bytes.ptr, bytes.len, @intCast(offset)));
+    const n = try retry(linux.pwrite, .{ file, bytes.ptr, bytes.len, @as(i64, @intCast(offset)) });
     if (self.observe) |observe| try observe(self, file, .{ .written_through = offset + n });
     return n;
 }
 
 pub fn fsyncFile(self: *PosixStorage, file: File) !void {
     if (self.observe) |observe| try observe(self, file, .before_sync);
-    _ = try result(linux.fsync(file));
+    _ = try retry(linux.fsync, .{file});
     if (self.observe) |observe| try observe(self, file, .after_sync);
 }
 
 pub fn ftruncate(_: *PosixStorage, file: File, size: u64) !void {
-    _ = try result(linux.ftruncate(file, @intCast(size)));
+    _ = try retry(linux.ftruncate, .{ file, @as(i64, @intCast(size)) });
 }
 
 pub fn fileSize(_: *PosixStorage, file: File) !u64 {
@@ -164,24 +175,26 @@ pub fn fileSize(_: *PosixStorage, file: File) !u64 {
 }
 
 pub fn closeFile(_: *PosixStorage, file: File) !void {
-    _ = try result(linux.close(file));
+    const rc = linux.close(file);
+    if (linux.errno(rc) == .INTR) return;
+    _ = try result(rc);
 }
 
 pub fn rename(self: *PosixStorage, from: [:0]const u8, to: [:0]const u8) !void {
-    _ = try result(linux.renameat(self.dir.handle, from, self.dir.handle, to));
+    _ = try retry(linux.renameat, .{ self.dir.handle, from, self.dir.handle, to });
 }
 
 pub fn unlink(self: *PosixStorage, path: [:0]const u8) !void {
     if (self.observe) |observe| try observe(self, self.dir.handle, .{ .before_unlink = path });
-    _ = try result(linux.unlinkat(self.dir.handle, path, 0));
+    _ = try retry(linux.unlinkat, .{ self.dir.handle, path, @as(u32, 0) });
     if (self.observe) |observe| try observe(self, self.dir.handle, .{ .unlinked = path });
 }
 
 pub fn listDir(self: *PosixStorage, allocator: std.mem.Allocator) ![]Storage.Name {
-    const fd: File = @intCast(try result(linux.openat(self.dir.handle, ".", .{
+    const fd: File = @intCast(try retry(linux.openat, .{ self.dir.handle, ".", linux.O{
         .DIRECTORY = true,
         .CLOEXEC = true,
-    }, 0)));
+    }, @as(linux.mode_t, 0) }));
     defer _ = linux.close(fd);
 
     var names: std.ArrayList(Storage.Name) = .empty;
@@ -189,7 +202,7 @@ pub fn listDir(self: *PosixStorage, allocator: std.mem.Allocator) ![]Storage.Nam
 
     var buffer: [4096]u8 = undefined;
     while (true) {
-        const len = try result(linux.getdents64(fd, &buffer, buffer.len));
+        const len = try retry(linux.getdents64, .{ fd, &buffer, buffer.len });
         if (len == 0) break;
 
         var offset: usize = 0;
@@ -213,13 +226,9 @@ pub fn listDir(self: *PosixStorage, allocator: std.mem.Allocator) ![]Storage.Nam
 }
 
 pub fn fsyncDir(self: *PosixStorage) !void {
-    _ = try result(linux.fsync(self.dir.handle));
+    _ = try retry(linux.fsync, .{self.dir.handle});
 }
 
 pub fn lockExclusive(_: *PosixStorage, file: File) !void {
-    _ = try result(linux.flock(file, std.posix.LOCK.EX | std.posix.LOCK.NB));
-}
-
-pub fn unlock(_: *PosixStorage, file: File) !void {
-    _ = try result(linux.flock(file, std.posix.LOCK.UN));
+    _ = try retry(linux.flock, .{ file, @as(i32, std.posix.LOCK.EX | std.posix.LOCK.NB) });
 }

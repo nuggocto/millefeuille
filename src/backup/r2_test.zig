@@ -4,7 +4,6 @@ const allocator = testing.allocator;
 const io = testing.io;
 const net = std.Io.net;
 const R2 = @import("r2.zig");
-const CfR2Store = @import("cf_r2.zig");
 const Drill = @import("r2_workload.zig");
 
 pub const Mock = struct {
@@ -97,6 +96,7 @@ pub const Mock = struct {
         const etag = if (prior) |data| try std.fmt.allocPrint(arena, "\"{s}\"", .{R2.SigV4.shaHex(data)}) else "";
         var status: std.http.Status = .ok;
         var result: []const u8 = "";
+
         switch (method) {
             .PUT => {
                 if (std.mem.endsWith(u8, key, "/remote/head")) {
@@ -106,6 +106,7 @@ pub const Mock = struct {
                         try testing.expect(condition == .if_match);
                     }
                 }
+
                 if (condition == .if_absent and prior != null) {
                     status = .precondition_failed;
                 } else if (condition == .if_match and !std.mem.eql(u8, condition.if_match, etag)) {
@@ -122,11 +123,13 @@ pub const Mock = struct {
                     if (std.mem.startsWith(u8, key, "/test-bucket/lab/drill/lost/")) status = .internal_server_error;
                 }
             },
+
             .GET, .HEAD => if (prior) |data| {
                 result = data;
             } else {
                 status = .not_found;
             },
+
             .DELETE => status = if (self.objects.remove(key)) .no_content else .not_found,
             else => return error.UnexpectedMethod,
         }
@@ -153,25 +156,31 @@ test "loopback S3 enforces conditional headers, opaque ETags and the online back
     const store = s3.store();
     try testing.expectError(error.InvalidKey, store.put("../bad", ""));
     try testing.expect(!try store.exists("head"));
+
     const etag = try s3.putConditional("head", "abc", .any);
     defer allocator.free(etag);
     try testing.expect(try store.exists("head"));
     try testing.expectError(error.ObjectAlreadyExists, store.put("head", "xyz"));
+
     s3.timeout_ms = 5000;
     try testing.expectError(error.ObjectAlreadyExists, store.put("conflict", "x"));
     try testing.expectError(error.PreconditionFailed, s3.putConditional("head", "new", .{ .if_match = "\"wrong\"" }));
     s3.timeout_ms = null;
+
     const limit = s3.max_get_bytes;
     s3.max_get_bytes = 2;
     try testing.expectError(error.StreamTooLong, s3.getWithEtag(allocator, "head"));
     s3.max_get_bytes = limit;
+
     const current = try s3.getWithEtag(allocator, "head");
     defer current.deinit(allocator);
     try testing.expectEqualStrings("abc", current.data);
     try testing.expectEqualStrings(etag, current.etag);
+
     const updated = try s3.putConditional("head", "new", .{ .if_match = current.etag });
     defer allocator.free(updated);
     try testing.expect(!std.mem.eql(u8, updated, etag));
+
     try store.delete("head");
     try store.delete("head");
     try testing.expectError(error.ObjectNotFound, store.get(allocator, "head"));
@@ -193,85 +202,6 @@ test "loopback S3 enforces conditional headers, opaque ETags and the online back
     mock.stop();
     if (mock.failure) |err| return err;
     try testing.expectEqual(0, mock.objects.count());
-}
-
-const mock_cf =
-    \\#!/usr/bin/env python3
-    \\import json, pathlib, sys
-    \\args = sys.argv[1:]
-    \\assert args[:2] == ["r2", "objects"] and args[-1] == "-q"
-    \\op = args[2]
-    \\base = pathlib.Path(__file__).parent / "bucket"
-    \\if op == "list":
-    \\    assert args[3:6] == ["--bucket-name", "test-bucket", "--prefix"]
-    \\    prefix = args[6]
-    \\    assert prefix.startswith("lab/drill/")
-    \\    print(json.dumps([{"key": "lab/drill/" + f.name} for f in base.iterdir() if ("lab/drill/" + f.name).startswith(prefix)]))
-    \\    sys.exit(0)
-    \\key = args[3]
-    \\assert key.startswith("lab/drill/") and args[4:6] == ["--bucket-name", "test-bucket"]
-    \\path = base / key.split("/")[-1]
-    \\if op == "put":
-    \\    assert args[6] == "--file" and not path.exists()
-    \\    path.write_bytes(pathlib.Path(args[7]).read_bytes())
-    \\elif not path.exists():
-    \\    sys.exit("404 Object not found")
-    \\elif op == "get":
-    \\    sys.stdout.buffer.write(path.read_bytes())
-    \\elif op == "delete":
-    \\    assert args[6] == "-f"
-    \\    path.unlink()
-    \\else:
-    \\    sys.exit("unexpected command")
-;
-
-test "mock cf CLI preserves binary data, matches complete keys and runs the online backup drill" {
-    var tmp = testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    try tmp.dir.createDir(io, "bucket", .default_dir);
-    try tmp.dir.createDir(io, "scratch", .default_dir);
-    const scratch = try tmp.dir.openDir(io, "scratch", .{ .iterate = true });
-    defer scratch.close(io);
-    {
-        const file = try tmp.dir.createFile(io, "cf", .{ .permissions = .fromMode(0o700) });
-        defer file.close(io);
-        try file.writeStreamingAll(io, mock_cf);
-    }
-    const path = try tmp.dir.realPathFileAlloc(io, "cf", allocator);
-    defer allocator.free(path);
-    var adapter = try CfR2Store.init(.{
-        .allocator = allocator,
-        .io = io,
-        .bucket = "test-bucket",
-        .prefix = "lab/drill",
-        .cf_bin = path,
-        .scratch_dir = scratch,
-    });
-    const store = adapter.store();
-    try testing.expectError(error.InvalidKey, store.get(allocator, "bad/path"));
-    const bytes = "\x00\xff\n\x01\x00";
-    try store.put("alphabet", bytes);
-    try testing.expect(!try store.exists("alpha"));
-    try testing.expect(try store.exists("alphabet"));
-    try testing.expectError(error.ObjectAlreadyExists, store.put("alphabet", "replacement"));
-    const got = try store.get(allocator, "alphabet");
-    defer allocator.free(got);
-    try testing.expectEqualSlices(u8, bytes, got);
-    try store.delete("alphabet");
-    try store.delete("alphabet");
-    try testing.expectError(error.ObjectNotFound, store.get(allocator, "alphabet"));
-    try testing.expectEqual(R2.Stats{ .puts = 1, .heads = 4, .gets = 2, .deletes = 2, .bytes_uploaded = 5, .bytes_downloaded = 5 }, adapter.stats);
-
-    var report: Drill.Report = .{};
-    try Drill.run(allocator, io, tmp.dir, store, &report);
-    try testing.expectEqual(7, report.uploaded);
-    try testing.expectEqual(report.uploaded, report.deleted);
-    const bucket = try tmp.dir.openDir(io, "bucket", .{ .iterate = true });
-    defer bucket.close(io);
-    for ([_]std.Io.Dir{ scratch, bucket }) |dir| {
-        var entries = dir.iterate();
-        try testing.expect(try entries.next(io) == null);
-    }
 }
 
 test "R2 rejects unsafe prefixes and buckets" {

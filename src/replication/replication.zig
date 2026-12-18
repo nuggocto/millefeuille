@@ -124,6 +124,7 @@ pub const Follower = struct {
                 try self.apply(epoch, entry.block_id, &entry.data);
                 self.received_seq = entry.seq;
             },
+
             .flush => |flush| {
                 if (self.needs_resync or self.received_seq < flush.target_seq) return self.gap();
                 if (self.durable_seq < self.received_seq) {
@@ -131,6 +132,7 @@ pub const Follower = struct {
                     try self.publish(self.received_seq, false);
                 }
             },
+
             .resync_begin => |begin| {
                 if (begin.block_count != count or (!advancing and begin.baseline_seq < self.received_seq))
                     return self.reject(.resync_mismatch);
@@ -138,6 +140,7 @@ pub const Follower = struct {
                 self.session = begin;
                 self.next_block = 0;
             },
+
             .resync_block => |*part| {
                 const session = self.session orelse return self.gap();
                 if (session.baseline_seq != part.baseline_seq or part.block_id.value >= count or
@@ -147,6 +150,7 @@ pub const Follower = struct {
                 try self.apply(epoch, part.block_id, &part.data);
                 self.next_block += 1;
             },
+
             .resync_end => |end| {
                 const session = self.session orelse return self.gap();
                 if (session.baseline_seq != end.baseline_seq or self.next_block != count or
@@ -213,6 +217,14 @@ pub const Primary = struct {
     resyncs: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator, volume: *Volume, config: Config) !Primary {
+        return initInternal(allocator, volume, config, true);
+    }
+
+    pub fn initPromoted(allocator: std.mem.Allocator, volume: *Volume, config: Config) !Primary {
+        return initInternal(allocator, volume, config, false);
+    }
+
+    fn initInternal(allocator: std.mem.Allocator, volume: *Volume, config: Config, check_replica: bool) !Primary {
         if (config.owner.value == 0 or config.epoch.value == 0 or config.max_gap_entries == 0)
             return error.InvalidConfig;
         if (config.authority) |authority| {
@@ -221,6 +233,7 @@ pub const Primary = struct {
 
         if (volume.manifest.record.requires_new_epoch and config.epoch.value == volume.writeEpoch().value)
             return error.StaleEpoch;
+        if (check_replica and try State.present(volume)) return error.ResyncRequired;
 
         const window = try allocator.alloc(?Wire.Append, config.max_gap_entries);
         errdefer allocator.free(window);

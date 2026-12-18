@@ -12,12 +12,51 @@ const Page = struct {
     owner: std.mem.Allocator,
     ref_count: usize = 1,
     live_count: u16 = 0,
-    entries: [page_blocks]?Location = @splat(null),
+    entries: [page_blocks]Location = @splat(.empty),
 
     fn release(self: *Page) void {
         std.debug.assert(self.ref_count > 0);
         self.ref_count -= 1;
         if (self.ref_count == 0) self.owner.destroy(self);
+    }
+};
+
+pub const Entry = struct {
+    block_id: types.BlockId,
+    location: Location,
+};
+
+pub const Iterator = struct {
+    pages: []const ?*Page,
+    page_index: usize = 0,
+    slot_index: usize = 0,
+
+    pub fn next(self: *Iterator) ?Entry {
+        while (self.page_index < self.pages.len) {
+            const page = self.pages[self.page_index] orelse {
+                self.page_index += 1;
+                self.slot_index = 0;
+                continue;
+            };
+
+            while (self.slot_index < page_blocks) {
+                const idx = self.slot_index;
+                self.slot_index += 1;
+
+                const location = page.entries[idx];
+                if (!location.isEmpty()) {
+                    return .{
+                        .block_id = .{ .value = self.page_index * page_blocks + idx },
+                        .location = location,
+                    };
+                }
+            }
+
+            self.page_index += 1;
+            self.slot_index = 0;
+        }
+
+        return null;
     }
 };
 
@@ -83,11 +122,15 @@ pub fn shareMatchingPages(self: *CowMap, previous: *const CowMap) void {
     }
 }
 
+pub fn iterator(self: *const CowMap) Iterator {
+    return .{ .pages = self.pages };
+}
+
 pub fn get(self: *const CowMap, block: types.BlockId) !?Location {
     if (block.value >= self.block_count) return error.OutOfBounds;
     const page = self.pages[block.value / page_blocks] orelse return null;
-
-    return page.entries[block.value % page_blocks];
+    const location = page.entries[block.value % page_blocks];
+    return if (location.isEmpty()) null else location;
 }
 
 fn writablePage(self: *CowMap, slot: *?*Page) !*Page {
@@ -96,15 +139,15 @@ fn writablePage(self: *CowMap, slot: *?*Page) !*Page {
     }
 
     const fresh = try self.allocator.create(Page);
+    fresh.owner = self.allocator;
+    fresh.ref_count = 1;
     if (slot.*) |shared| {
-        fresh.* = .{
-            .owner = self.allocator,
-            .live_count = shared.live_count,
-            .entries = shared.entries,
-        };
+        fresh.live_count = shared.live_count;
+        @memcpy(&fresh.entries, &shared.entries);
         shared.release();
     } else {
-        fresh.* = .{ .owner = self.allocator };
+        fresh.live_count = 0;
+        @memset(&fresh.entries, .empty);
     }
 
     slot.* = fresh;
@@ -117,7 +160,7 @@ pub fn put(self: *CowMap, block: types.BlockId, location: Location) !void {
 
     const page = try self.writablePage(&self.pages[block.value / page_blocks]);
     const entry = &page.entries[block.value % page_blocks];
-    if (entry.* == null) page.live_count += 1;
+    if (entry.isEmpty()) page.live_count += 1;
     entry.* = location;
 }
 
@@ -126,7 +169,7 @@ pub fn discard(self: *CowMap, block: types.BlockId) !void {
     const slot = &self.pages[block.value / page_blocks];
     const page = slot.* orelse return;
     const index = block.value % page_blocks;
-    if (page.entries[index] == null) return;
+    if (page.entries[index].isEmpty()) return;
 
     if (page.live_count == 1) {
         page.release();
@@ -135,7 +178,7 @@ pub fn discard(self: *CowMap, block: types.BlockId) !void {
     }
 
     const writable = try self.writablePage(slot);
-    writable.entries[index] = null;
+    writable.entries[index] = .empty;
     writable.live_count -= 1;
 }
 
@@ -181,7 +224,7 @@ fn serialize(self: *const CowMap, output: ?[]u8) [32]u8 {
     var encoder = BlockMap.Encoder.start(self.block_count, output);
     for (self.pages, 0..) |slot, index| {
         const page = slot orelse continue;
-        encoder.addEntries(index * page_blocks, &page.entries);
+        encoder.addLocations(index * page_blocks, &page.entries);
     }
 
     return encoder.finish();
@@ -191,11 +234,20 @@ pub fn digest(self: *const CowMap) [32]u8 {
     return self.serialize(null);
 }
 
-pub fn encode(self: *const CowMap, allocator: std.mem.Allocator) ![]u8 {
+pub const Encoded = struct {
+    bytes: []u8,
+    digest: [32]u8,
+};
+
+pub fn encodeWithDigest(self: *const CowMap, allocator: std.mem.Allocator) !Encoded {
     const size = BlockMap.Encoder.encodedSize(self.memoryStats().live_blocks);
     const bytes = try allocator.alloc(u8, size);
-    _ = self.serialize(bytes);
-    return bytes;
+    const root = self.serialize(bytes);
+    return .{ .bytes = bytes, .digest = root };
+}
+
+pub fn encode(self: *const CowMap, allocator: std.mem.Allocator) ![]u8 {
+    return (try self.encodeWithDigest(allocator)).bytes;
 }
 
 pub fn decode(
@@ -517,20 +569,24 @@ fn compareWithFlat(seed: u64) !void {
                 try pair.flat.put(block, location);
                 try pair.cow.put(block, location);
             },
+
             4 => {
                 try pair.flat.discard(block);
                 try pair.cow.discard(block);
             },
+
             5 => {
                 const source = (target + 1 + random.uintLessThan(usize, roots.len - 1)) % roots.len;
                 const copy = try roots[source].duplicate();
                 pair.destroy();
                 pair.* = copy;
             },
+
             6 => {
                 pair.flat.clear();
                 pair.cow.clear();
             },
+
             7, 8 => |op| {
                 const current = try pair.flat.get(block);
                 const expected = if (op == 7) current orelse location else location;
@@ -538,6 +594,7 @@ fn compareWithFlat(seed: u64) !void {
                 if (matches) try pair.flat.put(block, location);
                 try testing.expectEqual(matches, try pair.cow.compareAndRelocate(block, expected, location));
             },
+
             9 => try pair.roundTrip(),
             else => unreachable,
         }

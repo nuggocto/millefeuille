@@ -384,15 +384,19 @@ test "crashing at every restore I/O only exposes a complete volume" {
     var step: u64 = 1;
     while (true) : (step += 1) {
         errdefer std.debug.print("restore step {d}\n", .{step});
+
         var target = SimStorage.init(allocator, step);
         defer target.deinit();
         target.reorder_on_crash = true;
         target.crash_at = step;
+
         const result = Backup.restore(allocator, target.storage(), local.store(), id);
         target.crash_at = null;
+
         if (result) |volume| {
             try volume.close();
             target.crash();
+
             const reopened = try Volume.open(allocator, target.storage());
             defer reopened.close() catch @panic("close failed");
             try testing.expectEqual(digest, try reopened.logicalDigest());

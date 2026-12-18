@@ -11,15 +11,23 @@ pub const Handle = u8;
 const slots = 8;
 const header_size = 16;
 const entry_size = 1 + max_name + 8;
+const max_staged_blocks = 64;
 
 const Entry = struct {
     name: [max_name]u8 = @splat(0),
     len: u8 = 0,
     size: u64 = 0,
     blocks: std.ArrayList(u32) = .empty,
+    open_count: u32 = 0,
+    unlinked: bool = false,
+    generation: u32 = 0,
 
     pub fn path(self: *const Entry) []const u8 {
         return self.name[0..self.len];
+    }
+
+    fn visible(self: *const Entry) bool {
+        return self.len != 0 and !self.unlinked;
     }
 };
 
@@ -29,6 +37,8 @@ metadata: []Block,
 metadata_end: usize = 0,
 metadata_changed: []bool,
 used: []bool,
+staged: std.AutoHashMapUnmanaged(u32, ?Block) = .empty,
+staged_order: std.ArrayList(u32) = .empty,
 free_count: usize,
 next_free: usize,
 dirty: bool = false,
@@ -73,6 +83,8 @@ pub fn init(remote: *Remote) !Files {
 
 fn releaseEntries(self: *Files) void {
     for (&self.entries) |*entry| entry.blocks.deinit(self.remote.allocator);
+    self.staged.deinit(self.remote.allocator);
+    self.staged_order.deinit(self.remote.allocator);
     self.remote.allocator.free(self.used);
 }
 
@@ -142,6 +154,50 @@ fn updateMetadata(self: *Files, offset: usize, data: []const u8) void {
     }
 }
 
+fn readBlock(self: *Files, id: u32, out: *Block) !void {
+    if (self.staged.getPtr(id)) |pending| {
+        if (pending.*) |*block| {
+            out.* = block.*;
+        } else {
+            @memset(out, 0);
+        }
+        return;
+    }
+    try self.remote.read(id, out);
+}
+
+fn stageBlock(self: *Files, id: u32, data: ?*const Block) !void {
+    const allocator = self.remote.allocator;
+    const value: ?Block = if (data) |block| block.* else null;
+    if (self.staged.getPtr(id)) |existing| {
+        existing.* = value;
+        return;
+    }
+
+    if (self.staged_order.items.len >= max_staged_blocks) {
+        try self.flushStaged();
+    }
+    try self.staged_order.ensureUnusedCapacity(allocator, 1);
+    try self.staged.put(allocator, id, value);
+    self.staged_order.appendAssumeCapacity(id);
+}
+
+fn flushStaged(self: *Files) !void {
+    if (self.staged_order.items.len == 0) return;
+
+    errdefer self.failed = true;
+    for (self.staged_order.items) |id| {
+        const value = self.staged.getPtr(id).?;
+        if (value.*) |*block| {
+            _ = try self.remote.write(id, block);
+        } else {
+            _ = try self.remote.discard(id);
+        }
+    }
+    self.staged.clearRetainingCapacity();
+    self.staged_order.clearRetainingCapacity();
+}
+
 fn persist(self: *Files) !void {
     if (!self.dirty) return;
 
@@ -157,17 +213,21 @@ fn persist(self: *Files) !void {
     var cursor: usize = header_size;
     for (&self.entries) |*entry| {
         var encoded: [entry_size]u8 = @splat(0);
-        encoded[0] = entry.len;
-        @memcpy(encoded[1..][0..entry.len], entry.path());
-        std.mem.writeInt(u64, encoded[1 + max_name ..], entry.size, .little);
+        if (entry.visible()) {
+            encoded[0] = entry.len;
+            @memcpy(encoded[1..][0..entry.len], entry.path());
+            std.mem.writeInt(u64, encoded[1 + max_name ..], entry.size, .little);
+        }
         self.updateMetadata(cursor, &encoded);
         cursor += entry_size;
 
-        if (comptime @import("builtin").cpu.arch.endian() != .little)
-            @compileError("The SQLite block ID array requires little-endian u32 values");
-        const ids = std.mem.sliceAsBytes(entry.blocks.items);
-        self.updateMetadata(cursor, ids);
-        cursor += ids.len;
+        if (entry.visible()) {
+            if (comptime @import("builtin").cpu.arch.endian() != .little)
+                @compileError("The SQLite block ID array requires little-endian u32 values");
+            const ids = std.mem.sliceAsBytes(entry.blocks.items);
+            self.updateMetadata(cursor, ids);
+            cursor += ids.len;
+        }
     }
 
     const zero: Block = @splat(0);
@@ -194,7 +254,7 @@ fn persist(self: *Files) !void {
 
 fn find(self: *const Files, name: []const u8) ?Handle {
     for (&self.entries, 0..) |*entry, i| {
-        if (entry.len != 0 and std.mem.eql(u8, entry.path(), name)) return @intCast(i);
+        if (entry.visible() and std.mem.eql(u8, entry.path(), name)) return @intCast(i);
     }
     return null;
 }
@@ -211,13 +271,36 @@ pub fn open(self: *Files, name: []const u8, create: bool) !Handle {
     if (!create) return error.FileNotFound;
 
     for (&self.entries, 0..) |*entry, i| {
-        if (entry.len != 0) continue;
+        if (entry.len != 0 or entry.open_count != 0) continue;
         entry.len = @intCast(name.len);
+        entry.unlinked = false;
+        entry.generation +%= 1;
         @memcpy(entry.name[0..name.len], name);
         self.dirty = true;
         return @intCast(i);
     }
     return error.NoSpaceLeft;
+}
+
+pub fn acquireHandle(self: *Files, handle: Handle) u32 {
+    const entry = &self.entries[handle];
+    entry.open_count += 1;
+    return entry.generation;
+}
+
+pub fn releaseHandle(self: *Files, handle: Handle, generation: u32, delete_on_close: bool) !void {
+    const entry = &self.entries[handle];
+    if (entry.generation != generation or entry.open_count == 0) return;
+
+    entry.open_count -= 1;
+    if (delete_on_close) entry.unlinked = true;
+
+    if (entry.open_count == 0 and entry.unlinked and !self.failed) {
+        try self.truncate(handle, 0);
+        entry.len = 0;
+        entry.unlinked = false;
+        self.dirty = true;
+    }
 }
 
 pub fn fileSize(self: *const Files, handle: Handle) u64 {
@@ -236,7 +319,7 @@ pub fn read(self: *Files, handle: Handle, offset: u64, dest: []u8) !usize {
         const start = position % block_size;
         const n = @min(len - done, block_size - start);
         var block: Block = undefined;
-        try self.remote.read(entry.blocks.items[position / block_size], &block);
+        try self.readBlock(entry.blocks.items[position / block_size], &block);
         @memcpy(dest[done..][0..n], block[start..][0..n]);
         done += n;
     }
@@ -253,8 +336,8 @@ fn grow(self: *Files, entry: *Entry, size: u64, zero_blocks: usize) !void {
         while (self.used[self.next_free]) self.next_free += 1;
         if (entry.blocks.items.len < zero_blocks) {
             var block: Block = undefined;
-            try self.remote.read(self.next_free, &block);
-            if (!std.mem.allEqual(u8, &block, 0)) _ = try self.remote.discard(self.next_free);
+            try self.readBlock(@intCast(self.next_free), &block);
+            if (!std.mem.allEqual(u8, &block, 0)) try self.stageBlock(@intCast(self.next_free), null);
         }
         self.used[self.next_free] = true;
         entry.blocks.appendAssumeCapacity(@intCast(self.next_free));
@@ -275,21 +358,24 @@ pub fn write(self: *Files, handle: Handle, offset: u64, src: []const u8) !void {
 
     errdefer self.failed = true;
     var done: usize = 0;
+
     while (done < src.len) {
         const position = offset + done;
         const start = position % block_size;
         const n = @min(src.len - done, block_size - start);
         const id = entry.blocks.items[position / block_size];
+
         var block: Block = undefined;
         if (n != block_size) {
             if (position / block_size < previous_blocks) {
-                try self.remote.read(id, &block);
+                try self.readBlock(id, &block);
             } else {
                 @memset(&block, 0);
             }
         }
+
         @memcpy(block[start..][0..n], src[done..][0..n]);
-        _ = try self.remote.write(id, &block);
+        try self.stageBlock(id, &block);
         done += n;
     }
 }
@@ -304,13 +390,13 @@ pub fn truncate(self: *Files, handle: Handle, size: u64) !void {
     if (size % block_size != 0) {
         const id = entry.blocks.items[keep - 1];
         var block: Block = undefined;
-        try self.remote.read(id, &block);
+        try self.readBlock(id, &block);
         @memset(block[size % block_size ..], 0);
-        _ = try self.remote.write(id, &block);
+        try self.stageBlock(id, &block);
     }
 
     for (entry.blocks.items[keep..]) |id| {
-        _ = try self.remote.discard(id);
+        try self.stageBlock(id, null);
         self.used[id] = false;
         self.next_free = @min(self.next_free, id);
         self.free_count += 1;
@@ -321,19 +407,25 @@ pub fn truncate(self: *Files, handle: Handle, size: u64) !void {
 }
 
 pub fn delete(self: *Files, name: []const u8, sync_dir: bool) !void {
+    if (self.failed) return error.RecoveryRequired;
     const handle = self.find(name) orelse return error.FileNotFound;
-    try self.truncate(handle, 0);
-    self.entries[handle].len = 0;
+    const entry = &self.entries[handle];
+    if (entry.open_count > 0) {
+        entry.unlinked = true;
+    } else {
+        try self.truncate(handle, 0);
+        entry.len = 0;
+        entry.unlinked = false;
+    }
     self.dirty = true;
 
-    errdefer self.failed = true;
-    try self.persist();
     if (sync_dir) try self.sync();
 }
 
 pub fn sync(self: *Files) !void {
     if (self.failed) return error.RecoveryRequired;
     errdefer self.failed = true;
+    try self.flushStaged();
     try self.persist();
     _ = try self.remote.flush();
 }

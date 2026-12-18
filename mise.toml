@@ -87,7 +87,7 @@ depends = ["build:safe"]
 run = "./zig-out/bin/millefeuille-nbd-interop ./zig-out/bin/millefeuille-node"
 
 [tasks."r2:drill"]
-description = "Run the opt-in R2 backup/restore drill (pass --cf-bucket or --s3-endpoint flags)"
+description = "Run the opt-in R2 backup/restore drill (pass --s3-endpoint flags)"
 depends = ["build:safe"]
 run = "./zig-out/bin/millefeuille-r2-drill"
 

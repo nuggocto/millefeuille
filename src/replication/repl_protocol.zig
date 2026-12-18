@@ -121,32 +121,38 @@ pub fn encode(buffer: *Buffer, message: *const Message) ![]const u8 {
         inline .append, .resync_block => |*m, which| blk: {
             const kind: Kind = if (m.data != null) .write else .discard;
             if (which == .append and m.kind != kind) return error.InvalidFrame;
+
             put(body[24..32], if (which == .append) m.seq else m.baseline_seq);
             put(body[32..40], m.block_id.value);
             body[40] = @backingInt(kind);
             if (m.data) |*data| @memcpy(body[41..], data);
             break :blk if (m.data == null) 41 else body.len;
         },
+
         .flush => |m| blk: {
             put(body[24..32], m.target_seq);
             break :blk 32;
         },
+
         .resync_begin => |m| blk: {
             put(body[24..32], m.baseline_seq);
             put(body[32..40], m.block_count);
             @memcpy(body[40..72], &m.logical_digest);
             break :blk 72;
         },
+
         .resync_end => |m| blk: {
             put(body[24..32], m.baseline_seq);
             @memcpy(body[32..64], &m.logical_digest);
             break :blk 64;
         },
+
         .ack => |m| blk: {
             put(body[24..32], m.received_seq);
             put(body[32..40], m.durable_seq);
             break :blk 40;
         },
+
         .gap => |m| blk: {
             put(body[24..32], m.received_seq);
             put(body[32..40], m.durable_seq);
@@ -154,11 +160,13 @@ pub fn encode(buffer: *Buffer, message: *const Message) ![]const u8 {
             body[48] = @intFromBool(m.needs_resync);
             break :blk 49;
         },
+
         .reject => |m| blk: {
             body[24] = @backingInt(m.reason);
             break :blk 25;
         },
     };
+
     std.mem.writeInt(u32, buffer[8..12], @intCast(size), .little);
     const frame = buffer[0 .. header_size + size];
     std.mem.writeInt(u32, buffer[12..16], checksum(frame), .little);
@@ -193,13 +201,16 @@ pub fn decode(bytes: []const u8) !Message {
     const body = bytes[header_size..];
     const id = body[0..16].*;
     const epoch: Epoch = .{ .value = get(body[16..24]) };
+
     switch (tag) {
         .append, .resync_block => {
             const kind = std.enums.fromInt(Kind, body[40]) orelse return error.InvalidFrame;
             if ((body.len > 41) != (kind == .write)) return error.InvalidFrame;
+
             const data: ?Block = if (kind == .write) body[41..][0..types.block_size].* else null;
             const seq = get(body[24..32]);
             const block: types.BlockId = .{ .value = get(body[32..40]) };
+
             if (tag == .append) return .{ .append = .{
                 .volume_id = id,
                 .epoch = epoch,
@@ -208,6 +219,7 @@ pub fn decode(bytes: []const u8) !Message {
                 .kind = kind,
                 .data = data,
             } };
+
             return .{ .resync_block = .{
                 .volume_id = id,
                 .epoch = epoch,
@@ -216,7 +228,9 @@ pub fn decode(bytes: []const u8) !Message {
                 .data = data,
             } };
         },
+
         .flush => return .{ .flush = .{ .volume_id = id, .epoch = epoch, .target_seq = get(body[24..32]) } },
+
         .resync_begin => return .{ .resync_begin = .{
             .volume_id = id,
             .epoch = epoch,
@@ -224,22 +238,26 @@ pub fn decode(bytes: []const u8) !Message {
             .block_count = get(body[32..40]),
             .logical_digest = body[40..72].*,
         } },
+
         .resync_end => return .{ .resync_end = .{
             .volume_id = id,
             .epoch = epoch,
             .baseline_seq = get(body[24..32]),
             .logical_digest = body[32..64].*,
         } },
+
         .ack, .gap => {
             const received = get(body[24..32]);
             const durable = get(body[32..40]);
             if (durable > received) return error.InvalidFrame;
+
             if (tag == .ack) return .{ .ack = .{
                 .volume_id = id,
                 .epoch = epoch,
                 .received_seq = received,
                 .durable_seq = durable,
             } };
+
             if (body[48] > 1 or get(body[40..48]) != received +| 1) return error.InvalidFrame;
             return .{ .gap = .{
                 .volume_id = id,
@@ -250,6 +268,7 @@ pub fn decode(bytes: []const u8) !Message {
                 .needs_resync = body[48] == 1,
             } };
         },
+
         .reject => return .{ .reject = .{
             .volume_id = id,
             .current_epoch = epoch,

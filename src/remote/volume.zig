@@ -15,12 +15,14 @@ pub const Config = struct {
     max_inline_head_bytes: usize = 256 * 1024,
     compact_after_deltas: usize = 8,
     cache_bytes: ?usize = null,
+    spill_dir: ?[]const u8 = null,
     async_compaction: bool = true,
 
     fn treeConfig(self: Config, io: std.Io) BlockTree.Config {
         return .{
             .io = io,
             .cache_blocks = if (self.cache_bytes) |bytes| bytes / @sizeOf(Block) else null,
+            .spill_dir = self.spill_dir,
         };
     }
 };
@@ -72,7 +74,8 @@ status: Status = .active,
 stats: Stats = .{},
 
 fn init(allocator: Allocator, store: RemoteStore, config: Config) !*Remote {
-    if (config.block_count == 0 or config.compact_after_deltas == 0)
+    if (config.block_count == 0 or config.compact_after_deltas == 0 or
+        config.max_unacked_bytes < @sizeOf(Block))
         return error.InvalidConfig;
 
     const self = try allocator.create(Remote);
@@ -83,7 +86,14 @@ fn init(allocator: Allocator, store: RemoteStore, config: Config) !*Remote {
         .store = store,
         .config = config,
         .tree = try .init(allocator, config.block_count, config.treeConfig(store.io)),
-        .head = undefined,
+        .head = .{
+            .volume_id = 0,
+            .block_count = 0,
+            .write_epoch = 0,
+            .state = .vacant,
+            .owner_id = 0,
+            .logical_digest = @splat(0),
+        },
     };
     return self;
 }
@@ -129,6 +139,11 @@ fn acquire(allocator: Allocator, store: RemoteStore, config: Config, force: bool
     const self = try init(allocator, store, config);
     errdefer self.abandon();
 
+    self.stats.cold_start_gets = 1;
+    if (!force) {
+        try self.replay(&prior, &self.tree, false);
+    }
+
     self.head = prior;
     prior.deltas = &.{};
     self.head.state = .occupied;
@@ -139,15 +154,16 @@ fn acquire(allocator: Allocator, store: RemoteStore, config: Config, force: bool
     defer allocator.free(bytes);
     self.head_etag = try store.putConditional(allocator, "head", bytes, .{ .if_match = current.etag });
 
-    self.stats.cold_start_gets = 1;
-    try self.replay(&self.head, &self.tree, false);
+    if (force) {
+        try self.replay(&self.head, &self.tree, false);
+    }
     self.updateCacheStats();
     self.accepted_seq = self.head.commit_seq;
     self.durable_seq = self.head.commit_seq;
     return self;
 }
 
-fn required(self: *Remote, key: []const u8) !RemoteStore.Object {
+fn required(self: *Remote, key: []const u8) anyerror!RemoteStore.Object {
     return self.store.getWithEtag(self.allocator, key) catch |err| switch (err) {
         error.ObjectNotFound => error.Corrupt,
         else => err,
@@ -163,16 +179,76 @@ fn replay(self: *Remote, head: *const Format.Head, tree: *BlockTree, background:
         epoch = try Format.applyBase(object.data, head, tree);
     }
 
-    for (head.deltas) |*delta| {
+    const wave_limit = 8;
+    var index: usize = 0;
+    while (index < head.deltas.len) {
         if (background) try self.checkCompaction();
-        switch (delta.payload) {
-            .inline_data => |bytes| epoch = try Format.applyDelta(bytes, head, delta, epoch, tree),
-            .external => |ref| {
-                if (!background) self.stats.cold_start_gets += 1;
-                const object = try self.required(ref.key.slice());
-                defer object.deinit(self.allocator);
-                epoch = try Format.applyDelta(object.data, head, delta, epoch, tree);
-            },
+        if (head.deltas[index].payload == .inline_data) {
+            const delta = &head.deltas[index];
+            epoch = try Format.applyDelta(delta.payload.inline_data, head, delta, epoch, tree);
+            index += 1;
+            continue;
+        }
+
+        var external_indices: [wave_limit]usize = undefined;
+        var wave_len: usize = 0;
+        var scan = index;
+        while (scan < head.deltas.len and wave_len < wave_limit) : (scan += 1) {
+            if (head.deltas[scan].payload == .external) {
+                external_indices[wave_len] = scan;
+                wave_len += 1;
+            }
+        }
+
+        if (wave_len == 1) {
+            const delta = &head.deltas[index];
+            if (!background) self.stats.cold_start_gets += 1;
+            const object = try self.required(delta.payload.external.key.slice());
+            defer object.deinit(self.allocator);
+            epoch = try Format.applyDelta(object.data, head, delta, epoch, tree);
+            index += 1;
+            continue;
+        }
+
+        const io = self.store.io;
+        var futures: [wave_limit]std.Io.Future(anyerror!RemoteStore.Object) = undefined;
+        var launched: usize = 0;
+        var consumed: usize = 0;
+        defer {
+            for (futures[consumed..launched]) |*fut| {
+                if (fut.cancel(io)) |obj| obj.deinit(self.allocator) else |_| {}
+            }
+        }
+
+        for (external_indices[0..wave_len]) |delta_idx| {
+            const key = head.deltas[delta_idx].payload.external.key.slice();
+            futures[launched] = io.concurrent(required, .{ self, key }) catch break;
+            launched += 1;
+        }
+
+        const wave_end = external_indices[wave_len - 1] + 1;
+        var ext_pos: usize = 0;
+
+        while (index < wave_end) : (index += 1) {
+            if (background) try self.checkCompaction();
+
+            const delta = &head.deltas[index];
+            switch (delta.payload) {
+                .inline_data => |bytes| epoch = try Format.applyDelta(bytes, head, delta, epoch, tree),
+                .external => |ref| {
+                    if (!background) self.stats.cold_start_gets += 1;
+
+                    const object = if (ext_pos < launched) blk: {
+                        const res = futures[ext_pos].await(io);
+                        consumed = ext_pos + 1;
+                        break :blk try res;
+                    } else try self.required(ref.key.slice());
+                    defer object.deinit(self.allocator);
+
+                    ext_pos += 1;
+                    epoch = try Format.applyDelta(object.data, head, delta, epoch, tree);
+                },
+            }
         }
     }
 
@@ -180,22 +256,29 @@ fn replay(self: *Remote, head: *const Format.Head, tree: *BlockTree, background:
         return error.Corrupt;
 }
 
-fn compactionDue(deltas: []const Format.Delta, threshold: usize) bool {
-    if (deltas.len < threshold) return false;
-    if (deltas.len >= threshold *| 4) return true;
-
+fn compactionDue(deltas: []const Format.Delta, threshold: usize, inline_cap: usize) bool {
     var external: usize = 0;
+    var inline_count: usize = 0;
+    var inline_bytes: usize = 0;
     for (deltas) |delta| {
-        if (delta.payload == .external) external += 1;
+        switch (delta.payload) {
+            .external => external += 1,
+            .inline_data => |bytes| {
+                inline_count += 1;
+                inline_bytes += bytes.len;
+            },
+        }
     }
-    return external >= threshold;
+    if (inline_cap > 0 and inline_count >= 2 and inline_bytes >= inline_cap * 3 / 4) return true;
+    if (deltas.len < threshold) return false;
+    return deltas.len >= threshold *| 4 or external >= threshold;
 }
 
 fn startCompaction(self: *Remote) !void {
     if (!self.config.async_compaction or self.stopping or self.status != .active or
         self.compacting or self.ready_base != null) return;
 
-    if (!compactionDue(self.head.deltas, self.config.compact_after_deltas)) return;
+    if (!compactionDue(self.head.deltas, self.config.compact_after_deltas, self.config.max_inline_head_bytes)) return;
 
     self.joinWorker();
     const snapshot = try self.head.clone(self.allocator);
@@ -210,7 +293,7 @@ fn checkCompaction(self: *Remote) !void {
     self.mutex.lockUncancelable(self.store.io);
     defer self.mutex.unlock(self.store.io);
 
-    if (self.stopping or self.status != .active) return error.Canceled;
+    if (self.stopping or self.status != .active) return error.CompactionAborted;
 }
 
 fn baseRef(seq: u64, bytes: []const u8) Format.Ref {
@@ -264,7 +347,7 @@ fn compact(self: *Remote, snapshot: Format.Head) void {
             self.mutex.lockUncancelable(io);
         }
     } else |err| {
-        if (err != error.Canceled) self.compaction_error = err;
+        if (err != error.CompactionAborted) self.compaction_error = err;
     }
     self.compacting = false;
     self.changed.broadcast(io);
@@ -394,10 +477,10 @@ pub fn close(self: *Remote) !void {
     {
         defer self.stopWorker(false);
         if (self.status != .active) return;
-        if (self.accepted_seq != self.durable_seq) _ = try self.flush();
+        if (self.accepted_seq != self.durable_seq) _ = try self.flushBatch(false, false);
     }
 
-    if (self.ready_base != null) _ = try self.flushBatch(true);
+    if (self.ready_base != null) _ = try self.flushBatch(true, false);
     self.stopCleaner(false);
 
     var vacant = self.head;
@@ -484,16 +567,17 @@ fn accept(self: *Remote, block_id: u64, data: ?*const Block) !u64 {
 }
 
 pub fn flush(self: *Remote) !u64 {
-    return self.flushBatch(false);
+    return self.flushBatch(false, true);
 }
 
-fn flushBatch(self: *Remote, swap_only: bool) !u64 {
+fn flushBatch(self: *Remote, swap_only: bool, allow_compaction: bool) !u64 {
     const io = self.store.io;
     self.mutex.lockUncancelable(io);
     defer self.mutex.unlock(io);
 
     self.stats.flushes += 1;
     const target = self.accepted_seq;
+    var canceled_retries: usize = 0;
     while (true) {
         while (self.uploading and target > self.durable_seq)
             self.changed.waitUncancelable(io, &self.mutex);
@@ -503,10 +587,14 @@ fn flushBatch(self: *Remote, swap_only: bool) !u64 {
         if (target <= self.durable_seq) return self.durable_seq;
         if (!self.config.async_compaction or self.ready_base != null) break;
 
-        if (!compactionDue(self.head.deltas, self.config.compact_after_deltas *| 2)) break;
+        if (!compactionDue(self.head.deltas, self.config.compact_after_deltas *| 2, 0)) break;
         if (self.compaction_error) |err| {
             self.compaction_error = null;
-            return err;
+            if (err == error.Canceled and canceled_retries == 0) {
+                canceled_retries += 1;
+            } else {
+                return err;
+            }
         }
         try self.startCompaction();
         self.changed.waitUncancelable(io, &self.mutex);
@@ -526,9 +614,11 @@ fn flushBatch(self: *Remote, swap_only: bool) !u64 {
     self.mutex.lockUncancelable(io);
 
     try batch.finish(self, result);
-    self.startCompaction() catch |err| {
-        self.compaction_error = err;
-    };
+    if (allow_compaction) {
+        self.startCompaction() catch |err| {
+            self.compaction_error = err;
+        };
+    }
     return self.durable_seq;
 }
 
@@ -600,35 +690,62 @@ fn prepare(self: *Remote, swap_only: bool) !Batch {
     if (swap_only) return batch;
 
     var remaining = self.config.max_inline_head_bytes;
+    var external_count: usize = 0;
+    var inline_count: usize = 0;
     for (prior) |delta| {
-        if (delta.payload == .inline_data) remaining -|= delta.payload.inline_data.len;
+        switch (delta.payload) {
+            .inline_data => |bytes| {
+                remaining -|= bytes.len;
+                inline_count += 1;
+            },
+            .external => external_count += 1,
+        }
+    }
+
+    const projected_len = Format.encodedDeltaSize(self.pending.items);
+    const next_external = projected_len > remaining;
+
+    if (!self.config.async_compaction) {
+        const threshold = self.config.compact_after_deltas;
+        const total_deltas = prior.len + 1;
+        const total_external = external_count + @as(usize, @intFromBool(next_external));
+        const total_inline = inline_count + @as(usize, @intFromBool(!next_external));
+        const inline_used = self.config.max_inline_head_bytes - remaining + if (next_external) 0 else projected_len;
+        const inline_full = self.config.max_inline_head_bytes > 0 and total_inline >= 2 and
+            inline_used >= self.config.max_inline_head_bytes * 3 / 4;
+
+        if (inline_full or (total_deltas >= threshold and
+            (total_deltas >= threshold *| 4 or total_external >= threshold)))
+        {
+            batch.bytes = try Format.encodeBase(self.allocator, head, &self.tree);
+            self.allocator.free(deltas);
+            head.deltas = &.{};
+
+            const ref = baseRef(head.commit_seq, batch.bytes);
+            head.base_ref = ref;
+            batch.upload_key = ref.key;
+            batch.superseded = prior;
+            return batch;
+        }
     }
 
     const bytes = try Format.encodeDelta(self.allocator, head, self.pending.items);
     batch.bytes = bytes;
     const start = self.durable_seq + 1;
+
     deltas[prior.len] = .{
         .seq_start = start,
         .seq_end = head.commit_seq,
         .payload = .{ .inline_data = bytes },
     };
-    if (bytes.len > remaining) {
+
+    if (next_external) {
         const hash = Format.digest(bytes);
         const key = Format.Key.delta(start, head.commit_seq, hash);
         batch.upload_key = key;
         deltas[prior.len].payload = .{ .external = .{ .key = key, .digest = hash, .byte_len = bytes.len } };
     }
 
-    if (!self.config.async_compaction and compactionDue(deltas, self.config.compact_after_deltas)) {
-        defer self.allocator.free(bytes);
-        batch.bytes = try Format.encodeBase(self.allocator, head, &self.tree);
-        self.allocator.free(deltas);
-        head.deltas = &.{};
-        const ref = baseRef(head.commit_seq, batch.bytes);
-        head.base_ref = ref;
-        batch.upload_key = ref.key;
-        batch.superseded = prior;
-    }
     return batch;
 }
 
@@ -656,7 +773,6 @@ fn replaceHead(self: *Remote, next: *const Format.Head, staged: ?Format.Ref) ![]
 
 fn reconcile(self: *Remote, proposed: []const u8) ![]u8 {
     self.mutex.lockUncancelable(self.store.io);
-    self.status = .recovery_required;
     self.stats.reconciliations += 1;
     self.mutex.unlock(self.store.io);
 

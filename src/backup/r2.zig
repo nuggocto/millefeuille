@@ -130,6 +130,37 @@ pub const S3Store = struct {
         return if (method == .PUT) error.OutcomeUnknown else error.RequestTimeout;
     }
 
+    fn mapTransportError(method: std.http.Method, err: anyerror) anyerror {
+        return switch (err) {
+            error.ReadFailed, error.WriteFailed, error.WouldBlock, error.Timeout, error.ConnectionTimedOut => timeoutError(method),
+            else => err,
+        };
+    }
+
+    fn drainBounded(req: *std.http.Client.Request, response: *std.http.Client.Response) void {
+        const limit: usize = 64 * 1024;
+        if (req.method == .HEAD) return;
+
+        if (req.response_content_length) |len| {
+            if (len == 0) return;
+            if (len > limit) {
+                if (req.connection) |conn| conn.closing = true;
+                return;
+            }
+        }
+
+        var buffer: [4096]u8 = undefined;
+        const reader = response.reader(&buffer);
+        const drained = reader.discard(.limited(limit)) catch {
+            if (req.connection) |conn| conn.closing = true;
+            return;
+        };
+
+        if (req.reader.state != .ready or drained == limit) {
+            if (req.connection) |conn| conn.closing = true;
+        }
+    }
+
     fn request(
         self: *S3Store,
         allocator: Allocator,
@@ -140,7 +171,8 @@ pub const S3Store = struct {
         need_etag: bool,
     ) !Reply {
         const ms = self.timeout_ms orelse
-            return self.exchange(allocator, method, key, body, condition, need_etag, null);
+            return self.exchange(allocator, method, key, body, condition, need_etag, null) catch |err|
+                return mapTransportError(method, err);
 
         const io = self.client.io;
         var done: std.Io.Event = .unset;
@@ -158,10 +190,7 @@ pub const S3Store = struct {
             return if (err == error.Timeout) timeoutError(method) else err;
         };
 
-        return task.await(io) catch |err| switch (err) {
-            error.ReadFailed, error.WriteFailed, error.WouldBlock, error.Timeout, error.ConnectionTimedOut => timeoutError(method),
-            else => err,
-        };
+        return task.await(io) catch |err| return mapTransportError(method, err);
     }
 
     fn exchange(
@@ -179,11 +208,18 @@ pub const S3Store = struct {
         var memory = std.heap.ArenaAllocator.init(self.client.allocator);
         defer memory.deinit();
         const arena = memory.allocator();
+
         const full_key = try self.namespace.fullKey(arena, key);
         const path = try std.fmt.allocPrint(arena, "/{s}/{s}", .{ self.namespace.bucket, full_key });
         const now = std.Io.Timestamp.now(self.client.io, .real).toSeconds();
+        if (now < 0 or now >= 253_402_300_800) return error.InvalidTimestamp;
+
         const date = SigV4.timestamp(@intCast(now));
-        const signed = try SigV4.sign(arena, self.credentials, method, self.host, path, &date, body, condition);
+        const signed = if (std.mem.startsWith(u8, self.endpoint, "https://"))
+            try SigV4.signUnsigned(arena, self.credentials, method, self.host, path, &date, condition)
+        else
+            try SigV4.sign(arena, self.credentials, method, self.host, path, &date, body, condition);
+
         const url = try std.mem.concat(arena, u8, &.{ self.endpoint, signed.path });
         var req = try self.client.request(method, try std.Uri.parse(url), .{
             .redirect_behavior = .unhandled,
@@ -195,8 +231,10 @@ pub const S3Store = struct {
             .extra_headers = signed.headers,
         });
         defer req.deinit();
-        errdefer if (req.connection) |conn| {
-            conn.closing = true;
+
+        var keep_connection = false;
+        errdefer if (!keep_connection) {
+            if (req.connection) |conn| conn.closing = true;
         };
 
         switch (method) {
@@ -225,13 +263,16 @@ pub const S3Store = struct {
             },
             else => return err,
         };
+
         const status = response.head.status;
         var reply: Reply = .{};
         errdefer if (reply.etag) |value| allocator.free(value);
+
         if (need_etag and status == .ok) {
             var iter = response.head.iterateHeaders();
             while (iter.next()) |header| {
                 if (std.ascii.eqlIgnoreCase(header.name, "etag")) {
+                    if (!SigV4.validValue(header.value)) return error.InvalidETag;
                     reply.etag = try allocator.dupe(u8, header.value);
                     break;
                 }
@@ -242,6 +283,7 @@ pub const S3Store = struct {
             req.response_content_length = 0;
             req.response_transfer_encoding = .none;
         }
+
         if (status == .ok and method == .GET) {
             if (need_etag and reply.etag == null) return error.MissingETag;
             var buffer: [4096]u8 = undefined;
@@ -251,17 +293,33 @@ pub const S3Store = struct {
         }
 
         switch (status) {
-            .ok => if (need_etag and reply.etag == null) return error.MissingETag,
+            .ok => {
+                if (need_etag and reply.etag == null) return error.MissingETag;
+                drainBounded(&req, &response);
+            },
+
             .no_content => if (method != .DELETE) return error.UnexpectedStatus,
+
             .not_found => {
-                if (method != .HEAD and method != .DELETE) return error.ObjectNotFound;
+                drainBounded(&req, &response);
+                if (method != .HEAD and method != .DELETE) {
+                    keep_connection = true;
+                    return error.ObjectNotFound;
+                }
                 reply.found = false;
             },
-            .conflict, .precondition_failed => return if (condition == .if_absent) error.ObjectAlreadyExists else error.PreconditionFailed,
+
+            .conflict, .precondition_failed => {
+                drainBounded(&req, &response);
+                keep_connection = true;
+                return if (condition == .if_absent) error.ObjectAlreadyExists else error.PreconditionFailed;
+            },
+
             .request_timeout, .gateway_timeout => return timeoutError(method),
             .forbidden, .unauthorized => return error.AccessDenied,
             else => return error.UnexpectedStatus,
         }
+
         return reply;
     }
 

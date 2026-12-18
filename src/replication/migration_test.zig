@@ -80,7 +80,7 @@ test "online migration over Unix sockets verifies the logical image and reverses
         defer remote.close() catch @panic("close failed");
 
         var follower = try Repl.Follower.open(remote);
-        var server: Transport.Server = undefined;
+        var server: Transport.Server = .{};
         try server.start(testing.io, &follower, path);
         defer server.shutdown() catch @panic("shutdown failed");
         var client = try Transport.Client.connect(path);
@@ -150,7 +150,7 @@ test "online migration over Unix sockets verifies the logical image and reverses
     try checkOldLease(&authority, local, remote, old);
 
     var follower = try Repl.Follower.open(local);
-    var server: Transport.Server = undefined;
+    var server: Transport.Server = .{};
     try server.start(testing.io, &follower, path);
     defer server.shutdown() catch @panic("shutdown failed");
     var client = try Transport.Client.connect(path);
@@ -529,4 +529,41 @@ test "migration validates destination geometry and rechecks the exact source lea
     try testing.expectEqual(renewed, authority.current(id).?);
     try testing.expectEqual(lease.epoch, remote.writeEpoch());
     try checkFenced(&primary);
+}
+
+test "Primary.init rejects a volume with replica.mf still present" {
+    var control = SimStorage.init(allocator, 201);
+    defer control.deinit();
+    var source = SimStorage.init(allocator, 202);
+    defer source.deinit();
+    var target = SimStorage.init(allocator, 203);
+    defer target.deinit();
+
+    var authority = try Authority.init(allocator, control.storage());
+    defer authority.close() catch @panic("close failed");
+    const lease = try authority.acquire(id, original);
+
+    const local = try Volume.init(allocator, source.storage(), geometry);
+    defer local.close() catch @panic("close failed");
+    const remote = try Volume.init(allocator, target.storage(), geometry);
+    defer remote.close() catch @panic("close failed");
+
+    var follower = try Repl.Follower.open(remote);
+    var network: SimNetwork = .{ .follower = &follower };
+    var primary = try Repl.Primary.init(allocator, local, .{
+        .owner = original,
+        .epoch = lease.epoch,
+        .authority = &authority,
+        .mode = .local_plus_one,
+        .link = network.link(),
+    });
+    defer primary.deinit();
+    _ = try primary.fuaWrite(first, &a);
+
+    try testing.expectError(error.ResyncRequired, Repl.Primary.init(allocator, remote, .{
+        .owner = original,
+        .epoch = lease.epoch,
+        .authority = &authority,
+        .mode = .local,
+    }));
 }

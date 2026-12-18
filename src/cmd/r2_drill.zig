@@ -2,44 +2,33 @@ const std = @import("std");
 const Args = @import("args");
 const mf = @import("millefeuille");
 const R2 = mf.R2;
-const CfR2Store = mf.CfR2Store;
 const Drill = R2.Drill;
 
 const usage =
-    \\millefeuille-r2-drill --cf-bucket NAME --prefix PREFIX [--cf-bin PATH]
     \\millefeuille-r2-drill --s3-endpoint URL --bucket NAME --prefix PREFIX
     \\S3 reads R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY. R2_SESSION_TOKEN and R2_REGION are optional.
     \\
 ;
 
 const Options = struct {
-    cf_bucket: ?[]const u8 = null,
-    cf_bin: ?[]const u8 = null,
     s3: @import("s3.zig") = .{},
 
     fn parse(argv: []const [:0]const u8) !Options {
         var options: Options = .{};
         var args: Args = .{ .remaining = argv };
         while (args.next()) |key| {
+            if (!@import("s3.zig").accepts(key.text)) return error.UnknownOption;
             const value = try args.value(.nonempty);
-            if (key.is("--cf-bucket")) {
-                options.cf_bucket = value.text;
-            } else if (key.is("--cf-bin")) {
-                options.cf_bin = value.text;
-            } else try options.s3.set(key.text, value.text);
+            try options.s3.set(key.text, value.text);
         }
 
         if (options.s3.prefix == null) return error.MissingPrefix;
-        if (options.cf_bucket != null) {
-            if (options.s3.endpoint != null or options.s3.bucket != null) return error.ConflictingBackends;
-        } else if (options.s3.endpoint == null or options.s3.bucket == null or options.cf_bin != null) {
-            return error.InvalidBackend;
-        }
+        if (options.s3.endpoint == null or options.s3.bucket == null) return error.InvalidBackend;
         return options;
     }
 };
 
-fn execute(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, backend: anytype) !void {
+fn execute(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, backend: *R2.S3Store) !void {
     var report: Drill.Report = .{};
     defer {
         const stats = backend.stats;
@@ -65,7 +54,7 @@ pub fn main(init: std.process.Init) !void {
         return err;
     };
 
-    const namespace = try R2.Namespace.init(options.cf_bucket orelse options.s3.bucket.?, options.s3.prefix.?);
+    const namespace = try R2.Namespace.init(options.s3.bucket.?, options.s3.prefix.?);
     var nonce: [16]u8 = undefined;
     try init.io.randomSecure(&nonce);
     const name = try std.fmt.allocPrint(arena, "millefeuille-r2-{s}", .{std.fmt.bytesToHex(nonce, .lower)});
@@ -78,18 +67,6 @@ pub fn main(init: std.process.Init) !void {
     defer dir.close(init.io);
 
     std.debug.print("Drill prefix {s}/{s}/\n", .{ namespace.bucket, prefix });
-    if (options.cf_bucket) |bucket| {
-        var backend = try CfR2Store.init(.{
-            .allocator = init.gpa,
-            .io = init.io,
-            .bucket = bucket,
-            .prefix = prefix,
-            .cf_bin = options.cf_bin orelse "cf",
-            .scratch_dir = dir,
-        });
-        return execute(init.gpa, init.io, dir, &backend);
-    }
-
     var backend = try options.s3.open(init.gpa, init.io, init.environ_map, prefix, null);
     defer backend.deinit();
     try execute(init.gpa, init.io, dir, &backend);

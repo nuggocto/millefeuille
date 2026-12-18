@@ -49,10 +49,6 @@ pub fn fileName(id: types.SegmentId) [23:0]u8 {
     return Storage.numberedName("seg", id.value);
 }
 
-pub fn parseName(name: []const u8) !types.SegmentId {
-    return .{ .value = Storage.parseNumberedName("seg", name) orelse return error.InvalidSegmentName };
-}
-
 pub fn create(lab: *const Lab, id: types.SegmentId) !Segment {
     if (id.value == 0) return error.InvalidSegmentId;
     const storage = try lab.lockedStorage();
@@ -177,7 +173,15 @@ pub const BlockReader = struct {
             self.id = location.segment_id;
         }
 
-        storage.readExact(self.file.?, &self.buffer, location.offset) catch |err| switch (err) {
+        return self.readFromOpen(self.file.?, block_id, location);
+    }
+
+    pub fn readFromOpen(self: *BlockReader, file: Storage.File, block_id: types.BlockId, location: Location) !*const types.Block {
+        const storage = try self.lab.lockedStorage();
+        if (block_id.value >= self.lab.geometry.block_count or
+            !location.valid(self.lab.geometry.segment_max_bytes)) return error.Corrupt;
+
+        storage.readExact(file, &self.buffer, location.offset) catch |err| switch (err) {
             error.Truncated => return error.Corrupt,
             else => return err,
         };
@@ -189,6 +193,18 @@ pub const BlockReader = struct {
         return record.payload.write;
     }
 };
+
+pub fn readOpenBlock(
+    lab: *const Lab,
+    file: Storage.File,
+    location: Location,
+    expected_block_id: types.BlockId,
+    out: *types.Block,
+) !void {
+    var reader: BlockReader = .{ .lab = lab };
+    const data = try reader.readFromOpen(file, expected_block_id, location);
+    out.* = data.*;
+}
 
 pub fn readBlock(
     lab: *const Lab,
@@ -222,6 +238,9 @@ pub const Scanner = struct {
     offset: u64 = 0,
     summary: Summary = .{},
     sealed: bool = false,
+    buf: [32 * 1024]u8 = undefined,
+    buf_start: u64 = 0,
+    buf_len: usize = 0,
 
     pub fn close(self: *Scanner) !void {
         const file = self.file orelse return;
@@ -246,6 +265,17 @@ pub const Scanner = struct {
         };
     }
 
+    fn slice(self: *Scanner, file: Storage.File, storage: Storage, needed: usize) ![]const u8 {
+        if (self.offset < self.buf_start or self.offset - self.buf_start + needed > self.buf_len) {
+            const chunk: usize = @intCast(@min(@as(u64, self.buf.len), self.limit - self.offset));
+            try storage.readExact(file, self.buf[0..chunk], self.offset);
+            self.buf_start = self.offset;
+            self.buf_len = chunk;
+        }
+        const rel: usize = @intCast(self.offset - self.buf_start);
+        return self.buf[rel..][0..needed];
+    }
+
     pub fn next(self: *Scanner) !?Entry {
         const file = self.file orelse return error.InvalidHandle;
         const storage = try self.lab.lockedStorage();
@@ -253,14 +283,12 @@ pub const Scanner = struct {
 
         const remaining = self.limit - self.offset;
         if (remaining < Record.header_size) return error.Truncated;
-        var buffer: Record.Buffer = undefined;
-        try storage.readExact(file, buffer[0..Record.header_size], self.offset);
-        const kind = try Record.parseHeader(buffer[0..Record.header_size]);
+        const header = try self.slice(file, storage, Record.header_size);
+        const kind = try Record.parseHeader(header);
         if (kind.size() > remaining) return error.Truncated;
 
-        const bytes = buffer[0..kind.size()];
-        try storage.readExact(file, bytes[Record.header_size..], self.offset + Record.header_size);
-        const record = try Record.decode(bytes);
+        const bytes = try self.slice(file, storage, kind.size());
+        const record = try Record.decodeWithKind(bytes, kind);
         const end = self.offset + bytes.len;
 
         switch (record.payload) {
@@ -316,7 +344,7 @@ const sample_block: types.Block = @splat(0x71);
 test "segment filenames round trip only in canonical form" {
     try testing.expectEqualStrings("seg-0000000000000001.mf", &fileName(first_id));
     const max: types.SegmentId = .{ .value = std.math.maxInt(u64) };
-    try testing.expectEqual(max, try parseName(&fileName(max)));
+    try testing.expectEqual(max.value, Storage.parseNumberedName("seg", &fileName(max)));
 
     for ([_][]const u8{
         "seg-0000000000000000.mf",
@@ -326,7 +354,7 @@ test "segment filenames round trip only in canonical form" {
         "seg-1.mf",
         "foo-0000000000000001.mf",
         "seg-0000000000000001.db",
-    }) |name| try testing.expectError(error.InvalidSegmentName, parseName(name));
+    }) |name| try testing.expectEqual(@as(?u64, null), Storage.parseNumberedName("seg", name));
 }
 
 fn exerciseSegments(storage: Storage) !void {

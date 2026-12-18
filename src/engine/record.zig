@@ -116,6 +116,10 @@ pub fn parseHeader(bytes: []const u8) !Kind {
 
 pub fn decode(bytes: []const u8) !Record {
     const kind = try parseHeader(bytes);
+    return decodeWithKind(bytes, kind);
+}
+
+pub fn decodeWithKind(bytes: []const u8, kind: Kind) !Record {
     if (bytes.len < kind.size()) return error.Truncated;
     if (bytes.len != kind.size()) return error.Corrupt;
 

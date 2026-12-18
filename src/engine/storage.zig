@@ -105,6 +105,8 @@ pub fn writeAll(self: Storage, file: File, bytes: []const u8, offset: u64) !void
 
 pub fn publishFile(self: Storage, staging: [:0]const u8, path: [:0]const u8, bytes: []const u8, charge_on_rename: ?*u64) !void {
     const file = try self.createFile(staging);
+    var renamed = false;
+    errdefer if (!renamed) self.unlink(staging) catch {};
     {
         errdefer self.closeFile(file) catch {};
         try self.writeAll(file, bytes, 0);
@@ -112,6 +114,7 @@ pub fn publishFile(self: Storage, staging: [:0]const u8, path: [:0]const u8, byt
     }
     try self.closeFile(file);
     try self.rename(staging, path);
+    renamed = true;
     if (charge_on_rename) |used_bytes| used_bytes.* += bytes.len;
     try requireSync(self.fsyncDir());
 }
@@ -159,10 +162,6 @@ pub fn lockExclusive(self: Storage, file: File) !void {
     return self.dispatch(void, "lockExclusive", .{file});
 }
 
-pub fn unlock(self: Storage, file: File) !void {
-    return self.dispatch(void, "unlock", .{file});
-}
-
 fn testFileOperations(storage: Storage) !void {
     const testing = std.testing;
 
@@ -170,13 +169,13 @@ fn testFileOperations(storage: Storage) !void {
     try testing.expectError(error.InvalidPath, storage.openFile("name\x00extra"));
     try testing.expectError(error.FileNotFound, storage.openFile("a"));
 
-    const first = try storage.createFile("a");
-    defer storage.closeFile(first) catch |err| std.debug.panic("close failed with {t}", .{err});
+    var first: ?File = try storage.createFile("a");
+    defer if (first) |f| storage.closeFile(f) catch |err| std.debug.panic("close failed with {t}", .{err});
     try testing.expectError(error.PathAlreadyExists, storage.createFile("a"));
 
-    try testing.expectEqual(3, try storage.pwrite(first, "abc", 2));
-    try testing.expectEqual(5, try storage.fileSize(first));
-    try storage.fsyncFile(first);
+    try testing.expectEqual(3, try storage.pwrite(first.?, "abc", 2));
+    try testing.expectEqual(5, try storage.fileSize(first.?));
+    try storage.fsyncFile(first.?);
     try storage.rename("a", "b");
     try storage.fsyncDir();
 
@@ -189,20 +188,21 @@ fn testFileOperations(storage: Storage) !void {
 
     const second = try storage.openFile("b");
     defer storage.closeFile(second) catch |err| std.debug.panic("close failed with {t}", .{err});
-    try storage.lockExclusive(first);
+    try storage.lockExclusive(first.?);
     try testing.expectError(error.WouldBlock, storage.lockExclusive(second));
-    try storage.unlock(first);
+    try storage.closeFile(first.?);
+    first = null;
     try storage.lockExclusive(second);
 
-    try storage.ftruncate(first, 4);
-    try storage.ftruncate(first, 5);
+    try storage.ftruncate(second, 4);
+    try storage.ftruncate(second, 5);
     try storage.unlink("b");
     try testing.expectError(error.FileNotFound, storage.openFile("b"));
 
     var bytes: [8]u8 = undefined;
     try testing.expectEqual(5, try storage.pread(second, &bytes, 0));
     try testing.expectEqualStrings("\x00\x00ab\x00", bytes[0..5]);
-    try testing.expectEqual(0, try storage.pread(first, &bytes, 5));
+    try testing.expectEqual(0, try storage.pread(second, &bytes, 5));
 }
 
 const test_storage = @import("test_storage.zig");

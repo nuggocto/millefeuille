@@ -132,8 +132,10 @@ not start replication.
    worker exclusive access to that follower and volume.
 2. Connect with `ReplTransport.Client.connect(path)`. Initialize
    `Replication.Primary` with the source volume, owner, lease epoch,
-   authority pointer, durability mode and `client.link()`. Keep the
-   client at a stable address. Serialize primary calls and lease changes.
+   authority pointer, durability mode and `client.link()`. `Primary.init`
+   rejects any volume that still has `replica.mf` on disk with
+   `ResyncRequired`. Keep the client at a stable address. Serialize
+   primary calls and lease changes.
 3. Use `write`, `discard`, `flush` and `fuaWrite`. In `.local`, flush
    waits only for the source. Call `ship()` to commit locally and send
    retained entries, or `syncReplica()` to repair gaps and wait for
@@ -232,12 +234,13 @@ destination. Use a new empty directory for a retry. The ordinary volume
 manifest only appears after verification. See the
 [format and publication rules](decisions/0012-online-backup-and-restore.md).
 
-## R2 object stores
+## R2 object store
 
-Pass either adapter's `store()` to `Backup.begin`, `Backup.readManifest`,
-`Backup.verify` or `Backup.restore`. Keep the adapter and its configuration strings alive
-until the job finishes. Use a relative prefix such as `lab/backups`.
-The adapters insert a single slash before each flat key.
+Pass `s3.store()` to `Backup.begin`, `Backup.readManifest`,
+`Backup.verify` or `Backup.restore`. Keep the adapter and its
+configuration strings alive until the job finishes. Use a relative
+prefix such as `lab/backups`. The adapter inserts a single slash before
+each flat key.
 
 - Initialize `R2.S3Store` with `allocator`, `io`, an HTTPS endpoint
   without a bucket or path, `bucket`, `prefix`, `access_key_id` and
@@ -245,11 +248,9 @@ The adapters insert a single slash before each flat key.
   (default `auto`), `timeout_ms` and `max_get_bytes`. GET bodies larger
   than the limit (256 MiB by default) return `StreamTooLong`. Raise it
   before using a larger base or map. Immutable PUTs use conditional
-  requests. Call `deinit()` when done.
-- Initialize `CfR2Store` with `allocator`, `io`, `bucket`, `prefix` and
-  a writable `scratch_dir`. The default `cf_bin` is `cf`. Configure
-  CLI authentication and account selection first. The CLI checks a
-  listing before uploading, so use one writer per prefix.
+  requests. Requests over `https://` sign with `UNSIGNED-PAYLOAD`, while
+  plain `http://` loopback endpoints keep SHA-256 payload hashes. Call
+  `deinit()` when done.
 
 For conditional updates use `s3.getWithEtag(allocator, key)` and pass
 the returned ETag unchanged to
@@ -258,7 +259,7 @@ Other conditions are `.if_absent` and `.any`. Call
 `object.deinit(allocator)` and free the returned PUT ETag with the
 store allocator. See [R2 storage decisions](decisions/0013-r2-object-store.md).
 
-With `timeout_ms` set, the native adapter runs the HTTP exchange through
+With `timeout_ms` set, the adapter runs the HTTP exchange through
 `std.Io.concurrent`. At the deadline it cancels and joins the request
 before releasing its buffers. A timed-out PUT returns `OutcomeUnknown`.
 GET, HEAD and DELETE return `RequestTimeout`. HTTP 409 and 412 remain
@@ -268,16 +269,9 @@ exchange to finish.
 ### Opt-in R2 drill
 
 Build with `zig build`. Use an existing test bucket with read, write
-and delete access. The CLI adapter also needs listing access. Choose
-one command. Both write synthetic data and delete the run's objects.
-
-```sh
-./zig-out/bin/millefeuille-r2-drill --cf-bucket "$R2_BUCKET" --prefix lab/drills
-```
-
-Pass `--cf-bin PATH` to select another executable. For native S3, supply
-`R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` through the environment.
-Set `R2_SESSION_TOKEN` and `R2_REGION` when needed.
+and delete access. Supply `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`
+through the environment. Set `R2_SESSION_TOKEN` and `R2_REGION` when
+needed. The drill writes synthetic data and deletes the run's objects.
 
 ```sh
 ./zig-out/bin/millefeuille-r2-drill \
@@ -292,12 +286,10 @@ partial backup and a corrupt manifest. A successful run uploads and
 deletes seven objects. If interrupted, inspect the printed subprefix
 for leftovers.
 
-The counters cover PUT, GET, HEAD and DELETE attempts. CLI list calls
-count as HEADs. Byte counts cover object payloads, excluding headers,
-error bodies and listings. Native uploads count sent bytes even on
-a failed condition. CLI uploads count successful puts. `zig build test`
-uses loopback HTTP and a mock CLI that requires Python 3. It needs no
-cloud credentials and never launches the live drill.
+The counters cover PUT, GET, HEAD and DELETE attempts. Byte counts cover
+object payloads, excluding headers and error bodies. Uploads count sent
+bytes even on a failed condition. `zig build test` uses loopback HTTP,
+needs no cloud credentials and never launches the live drill.
 
 ## Remote durable flush
 
@@ -326,10 +318,13 @@ try volume.close();
 
 Use `Remote.open(allocator, store, config)` for a clean restart. It
 requires the same volume ID and block count. An occupied head returns
-`HeadOccupied`. After confirming the previous writer has stopped, a
-supervisor can call `Remote.takeover(allocator, store, config)`. Both
-paths acquire a new epoch and verify all committed data before returning.
-A missing or corrupt committed object returns `Corrupt`. A failure after
+`HeadOccupied`. Clean `open()` replays committed objects before claiming
+the head so a transient read error leaves the head vacant. After
+confirming the previous writer has stopped, a supervisor can call
+`Remote.takeover(allocator, store, config)`. Both paths acquire a new
+epoch, fetch external deltas in bounded concurrent waves and verify all
+committed data in sequence order before returning. A missing or corrupt
+committed object returns `Corrupt`. A takeover failure after head
 acquisition can leave the head occupied.
 
 `read(id, &block)` sees pending writes immediately. A discard reads back
@@ -353,10 +348,13 @@ frames and any new inline frame. If publication fails, the writer frees
 the batch's new buffers and keeps the previous head intact.
 
 With `compact_after_deltas = N` (default 8), a worker starts at N external
-deltas or 4N total deltas. Inline frames cost no extra GETs. The total
-limit still bounds replay work. The worker replays committed objects,
-checks the digest and uploads a base. The next flush adopts that base
-and keeps later deltas. Use a thread-safe allocator and store.
+deltas, 4N total deltas, or once two or more inline deltas fill 75% of
+`max_inline_head_bytes`. Inline frames cost no extra GETs, and starting
+compaction before the inline budget fills keeps steady writes on the
+single-PUT path. The total limit still bounds replay work. The worker
+replays committed objects, checks the digest and uploads a base. The next
+flush adopts that base and keeps later deltas. Use a thread-safe allocator
+and store.
 
 At 2N external or 8N total deltas, the next flush waits for compaction.
 With the defaults, cold recovery reads one head, at most one base and
@@ -368,9 +366,11 @@ Leave `cache_bytes` unset to keep every nonzero block in memory. Set it
 to at least 4096 to limit each tree to `cache_bytes / 4096` resident
 blocks, rounded down. `residentBlocks()` counts the foreground slots in
 use. The least recently used block spills to a private, immediately
-unlinked file under `/tmp`. A read verifies the spilled block against
-its leaf hash. Plan space for the spill file even after discards.
-On tmpfs, spilled pages still use memory.
+unlinked file under `spill_dir` (`/tmp` by default, or `TMPDIR` in
+`millefeuille-wipe-drill`). Clean reloads already present in the spill
+file skip rewriting on eviction. A read verifies the spilled block
+against its leaf hash. Plan space for the spill file even after
+discards. On tmpfs, spilled pages still use memory.
 
 `liveBlocks()` counts visible nonzero blocks. A discard or an all-zero
 write removes the block. Each group of 64 blocks with at least one live
@@ -516,9 +516,10 @@ failed cleanup on stderr with the affected prefix.
 
 All runs below used Zig `0.17.1` (`-Doptimize=safe`) on Linux `x86_64` with an
 Intel Core Ultra 9 288V. The remote group-commit and SQLite tables use
-format v3 with inline deltas. The historical comparisons also include v2.
-The recorded live runs predate the change to count external deltas
-separately when scheduling compaction.
+format v3 with inline deltas, concurrent 8-way cold-start replay, HTTPS
+`UNSIGNED-PAYLOAD` signing, and inline-budget compaction. The Giga
+1,500-op SQLite row, the 10,000-flush endurance row, and the container
+shootout remain from the v1.0.0 qualification run.
 
 #### Local storage engine (NVMe `btrfs` vs. `tmpfs`)
 
@@ -529,66 +530,65 @@ Huge (`25,000` ops) and Endurance (`100,000` ops = `400 MiB` overwritten onto a
 
 | Local tier (64 MiB volume) | Backend | Seq write IOPS (MiB/s) | Rand read IOPS (p50 µs) | Rand FUA p50 / p99 (ms) | Write amp | Space amp (before → after GC) | Compact + GC (ms) | Clean / dirty recovery (ms) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Small (`2,000` ops) | NVMe `btrfs` | 31,000 (121.1) | 503,540 (1.78) | 4.88 / 6.11 | 1.08× | 7.91× → 1.03× | 33.58 | 5.23 / 15.31 |
-| Medium (`10,000` ops) | NVMe `btrfs` | 28,872 (112.8) | 404,958 (2.10) | 6.07 / 8.00 | 1.02× | 39.43× → 1.03× | 38.21 | 18.55 / 77.01 |
-| Huge (`25,000` ops) | NVMe `btrfs` | 30,194 (117.9) | 573,087 (1.62) | 6.73 / 9.46 | 1.01× | 98.55× → 1.03× | 47.59 | 27.70 / 164.07 |
-| Endurance (`100,000` ops) | NVMe `btrfs` | 30,041 (117.3) | 607,765 (1.61) | 6.83 / 8.73 | 1.01× | 394.12× → 1.03× | 52.16 | 27.31 / 568.73 |
-| Small (`2,000` ops) | `tmpfs` | 164,224 (641.5) | 630,268 (1.54) | 0.09 / 0.11 | 1.08× | 7.91× → 1.03× | 3.29 | 3.73 / 14.30 |
-| Medium (`10,000` ops) | `tmpfs` | 157,050 (613.5) | 641,215 (1.50) | 0.41 / 0.48 | 1.02× | 39.43× → 1.03× | 4.19 | 14.91 / 69.49 |
-| Huge (`25,000` ops) | `tmpfs` | 170,090 (664.4) | 592,648 (1.65) | 0.65 / 0.74 | 1.01× | 98.55× → 1.03× | 6.88 | 25.90 / 175.91 |
+| Small (`2,000` ops) | NVMe `btrfs` | 53,882 (210.5) | 612,238 (1.66) | 4.61 / 16.34 | 1.08× | 7.91× → 1.03× | 25.39 | 3.16 / 11.74 |
+| Medium (`10,000` ops) | NVMe `btrfs` | 56,429 (220.4) | 516,526 (1.91) | 4.82 / 9.18 | 1.02× | 39.43× → 1.03× | 33.47 | 10.92 / 81.98 |
+| Huge (`25,000` ops) | NVMe `btrfs` | 51,328 (200.5) | 497,227 (1.98) | 8.60 / 17.10 | 1.01× | 98.55× → 1.03× | 63.16 | 19.03 / 148.76 |
+| Endurance (`100,000` ops) | NVMe `btrfs` | 41,617 (162.6) | 519,369 (1.90) | 6.08 / 9.51 | 1.01× | 394.12× → 1.03× | 76.66 | 17.07 / 574.11 |
+| Small (`2,000` ops) | `tmpfs` | 146,454 (572.1) | 679,852 (1.53) | 0.08 / 0.10 | 1.08× | 7.91× → 1.03× | 3.21 | 2.35 / 11.10 |
+| Medium (`10,000` ops) | `tmpfs` | 157,613 (615.7) | 505,982 (1.95) | 0.44 / 0.49 | 1.02× | 39.43× → 1.03× | 4.00 | 10.47 / 55.34 |
+| Huge (`25,000` ops) | `tmpfs` | 164,952 (644.3) | 490,359 (2.01) | 0.69 / 0.79 | 1.01× | 98.55× → 1.03× | 6.69 | 15.01 / 140.45 |
 
 Across all scales, write amplification converged to `1.01×`, compaction plus GC
-collapsed `394.12×` dead-segment overhead back to `1.03×` in `52.2 ms` on NVMe,
-snapshot creation took `8.2–9.6 ms` on NVMe (`33–39 µs` on `tmpfs`) with
-`21–46 µs` first-write CoW p50, and every clean and dirty recovery matched the
-pre-close logical BLAKE3 digest. The NVMe FUA column (`4.88–6.83 ms` p50)
+collapsed `394.12×` dead-segment overhead back to `1.03×` in `76.7 ms` on NVMe,
+snapshot creation took `8.5–15.7 ms` on NVMe (`18–24 µs` on `tmpfs`) with
+`16–28 µs` first-write CoW p50, and every clean and dirty recovery matched the
+pre-close logical BLAKE3 digest. The NVMe FUA column (`4.61–8.60 ms` p50)
 reflects real `btrfs` `fsync` barriers, while buffered reads hit the OS
-page cache (`1.5–2.1 µs` p50).
+page cache (`1.5–2.0 µs` p50).
 
 #### Deterministic crash-fault campaign (`--fault-seeds 5000`)
 
 `millefeuille-wipe-drill --fault-seeds 5000 --seed 1` ran 16 steps for
 each of 5,000 seeds. The stripped safe build completed 63,882 acknowledged
-flushes and 29,200 takeovers in 10.515 seconds. It found zero corruptions
+flushes and 29,200 takeovers in 8.691 seconds. It found zero corruptions
 and zero lost acknowledgements.
 
 | Fault | Scheduled | Consumed |
 | --- | ---: | ---: |
 | Lost reply after publication | 7,955 | 7,955 |
 | Drop before publication | 8,036 | 8,036 |
-| GET timeout | 7,961 | 0 |
+| GET timeout | 7,961 | 7,961 |
 | Stale writer after takeover | 8,082 | 8,082 |
-| Total | 32,034 | 24,073 |
+| Total | 32,034 | 32,034 |
 
-The mock clears any unused fault after each flush. No matching GET ran
-while a timeout was armed in this campaign. Separate recovery tests force
-GET failures during lost-reply readback and background rebuilds. Earlier reports
-counted all scheduled faults as exercised.
+Every scheduled fault category reached 100% consumption, including GET
+timeouts exercised against takeover probes without disturbing the active
+writer.
 
 #### Remote group-commit saturation (25 ms mock RTT and live Cloudflare R2)
 
 `millefeuille-bench --suite remote` measured concurrent multi-writer group
 commit across `1 → 128` workers (`256` flushes/level with background
-superseded-object deletes enabled) plus a sustained **`10,000`-flush endurance
-storm** at `128` workers on live Cloudflare R2 (`weur` bucket, European
-residential uplink) alongside a `1 → 32` worker 25 ms mock RTT baseline (`128`
-flushes/level). Every level verified all surviving blocks after a fresh-owner
-crash takeover:
+superseded-object deletes enabled) on live Cloudflare R2 (`weur` bucket,
+European residential uplink) alongside a `1 → 32` worker 25 ms mock RTT
+baseline (`128` flushes/level) and the v1.0.0 `10,000`-flush endurance
+run. Every level verified all surviving blocks after a fresh-owner crash
+takeover:
 
 | Store | Workers | Flushes | Wall (s) | Flushes/s | Flush p50 / p99 (ms) | Batches | Batch ratio | PUTs / flush | List cost / 100k | Uploaded (MiB) |
 | --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| Mock (25 ms RTT) | 1 | 128 | 3.31 | 38.64 | 25.8 / 26.9 | 128 | 1.00× | 1.023 | $0.46 | 10.23 |
-| Mock (25 ms RTT) | 4 | 128 | 1.72 | 74.26 | 51.7 / 104.5 | 57 | 2.25× | 0.523 | $0.24 | 8.25 |
-| Mock (25 ms RTT) | 8 | 128 | 1.31 | 97.62 | 53.3 / 106.4 | 32 | 4.00× | 0.391 | $0.18 | 6.51 |
-| Mock (25 ms RTT) | 16 | 128 | 0.60 | 212.03 | 78.4 / 104.5 | 16 | 8.00× | 0.180 | $0.08 | 3.20 |
-| Mock (25 ms RTT) | 32 | 128 | 0.29 | 437.26 | 77.5 / 82.0 | 8 | 16.00× | 0.086 | $0.04 | 1.37 |
-| Live R2 (`weur`) | 1 | 256 | 50.81 | 5.04 | 167.0 / 509.1 | 256 | 1.00× | 1.027 | $0.46 | 22.98 |
-| Live R2 (`weur`) | 4 | 256 | 27.87 | 9.19 | 347.7 / 1,198.3 | 116 | 2.21× | 0.527 | $0.24 | 18.75 |
-| Live R2 (`weur`) | 8 | 256 | 19.25 | 13.30 | 452.9 / 1,023.2 | 62 | 4.13× | 0.371 | $0.17 | 12.96 |
-| Live R2 (`weur`) | 16 | 256 | 9.46 | 27.05 | 561.6 / 1,082.8 | 32 | 8.00× | 0.215 | $0.10 | 7.53 |
-| Live R2 (`weur`) | 32 | 256 | 5.23 | 48.98 | 569.5 / 935.6 | 16 | 16.00× | 0.090 | $0.04 | 3.36 |
-| Live R2 (`weur`) | 64 | 256 | 2.56 | 99.81 | 612.8 / 732.8 | 8 | 32.00× | 0.047 | $0.02 | 1.27 |
-| Live R2 (`weur`) | 128 | 256 | 1.53 | 167.55 | 737.6 / 783.7 | 4 | 64.00× | 0.023 | $0.011 | 1.10 |
+| Mock (25 ms RTT) | 1 | 128 | 3.29 | 38.87 | 25.7 / 26.3 | 128 | 1.00× | 1.016 | $0.46 | 13.04 |
+| Mock (25 ms RTT) | 4 | 128 | 1.50 | 85.55 | 50.9 / 54.8 | 58 | 2.21× | 0.469 | $0.21 | 6.93 |
+| Mock (25 ms RTT) | 8 | 128 | 0.83 | 153.97 | 51.4 / 53.4 | 32 | 4.00× | 0.266 | $0.12 | 4.71 |
+| Mock (25 ms RTT) | 16 | 128 | 0.47 | 271.18 | 52.7 / 78.3 | 16 | 8.00× | 0.156 | $0.07 | 2.91 |
+| Mock (25 ms RTT) | 32 | 128 | 0.29 | 443.06 | 77.0 / 80.8 | 8 | 16.00× | 0.086 | $0.04 | 1.40 |
+| Live R2 (`weur`) | 1 | 256 | 89.09 | 2.87 | 337.6 / 512.7 | 256 | 1.00× | 1.020 | $0.46 | 29.00 |
+| Live R2 (`weur`) | 4 | 256 | 39.16 | 6.54 | 614.2 / 922.6 | 108 | 2.37× | 0.441 | $0.20 | 15.35 |
+| Live R2 (`weur`) | 8 | 256 | 22.20 | 11.53 | 683.2 / 1,039.8 | 63 | 4.06× | 0.266 | $0.12 | 11.72 |
+| Live R2 (`weur`) | 16 | 256 | 13.13 | 19.50 | 772.0 / 1,227.1 | 32 | 8.00× | 0.152 | $0.07 | 6.64 |
+| Live R2 (`weur`) | 32 | 256 | 7.81 | 32.77 | 1,056.9 / 1,213.6 | 16 | 16.00× | 0.090 | $0.04 | 3.66 |
+| Live R2 (`weur`) | 64 | 256 | 4.40 | 58.16 | 1,080.2 / 1,126.6 | 8 | 32.00× | 0.047 | $0.02 | 1.26 |
+| Live R2 (`weur`) | 128 | 256 | 2.22 | 115.07 | 1,107.8 / 1,113.5 | 4 | 64.00× | 0.023 | $0.011 | 1.02 |
 | Live R2 (`weur`, Giga) | 128 | 10,000 | 53.54 | 186.77 | 680.0 / 1,032.1 | 158 | 63.29× | 0.030 | $0.013 | 85.96 |
 
 Moving best-effort superseded-object `DELETE`s off the foreground commit path
@@ -607,8 +607,10 @@ tail latency and throughput:
 
 Run the drill with synthetic data on the in-memory conditional store.
 The default run uses exclusive WAL, 40 inserts, five wipes, seed 1 and
-1024 blocks (4 MiB). Each insert commits separately. The default compaction
-threshold is eight external or 32 total deltas.
+1024 blocks (4 MiB). Each insert commits separately. The SQLite VFS
+coalesces repeated sub-block writes in a bounded dirty-block cache
+before flushing at `xSync`. The default compaction threshold is eight
+external or 32 total deltas.
 
 Optimized builds of the wipe drill use the libc allocator for the SQLite
 workload and object store. Debug builds and the fault simulator keep Zig's
@@ -713,14 +715,14 @@ precondition required by the head protocol (`4` PUTs, `2` GETs, `1` DELETE):
 
 | Probe step | Expected result | Measured latency (ms) |
 | --- | --- | ---: |
-| `PutObject` with `If-None-Match: *` (create) | `200 OK` + ETag | 446.1 |
-| `PutObject` with `If-None-Match: *` (duplicate) | `412 Precondition Failed` | 83.7 |
-| `GetObject` + ETag verification | `200 OK`, body & ETag match | 222.9 |
-| `PutObject` with stale `If-Match` | `412 Precondition Failed` | 97.6 |
-| `PutObject` with current `If-Match` (CAS advance) | `200 OK`, new ETag | 219.6 |
-| `DeleteObject` + post-delete `404` check | `204` / `404` | 90.8 |
+| `PutObject` with `If-None-Match: *` (create) | `200 OK` + ETag | 432.7 |
+| `PutObject` with `If-None-Match: *` (duplicate) | `412 Precondition Failed` | 119.7 |
+| `GetObject` + ETag verification | `200 OK`, body & ETag match | 137.1 |
+| `PutObject` with stale `If-Match` | `412 Precondition Failed` | 114.6 |
+| `PutObject` with current `If-Match` (CAS advance) | `200 OK`, new ETag | 398.5 |
+| `DeleteObject` + post-delete `404` check | `204` / `404` | 201.4 |
 
-The successful conditional update took 219.6 ms in this probe. The
+The successful conditional update took 398.5 ms in this probe. The
 first create also includes connection setup. Network timings varied
 between sessions on the residential link. The probe and benchmark
 tables come from separate runs, so a change in median latency cannot
@@ -732,8 +734,8 @@ rounds against live R2: Owner `k` committed `5` rows and paused, Owner `k+1`
 took over and advanced the head, and Owner `k` woke up and attempted a zombie
 SQLite commit. Every zombie commit (`5/5`) was rejected with `error.Fenced`
 via live R2 `If-Match` `412 Precondition Failed`, leaving all `25/25`
-legitimate rows intact and `PRAGMA integrity_check = ok` (`14.4 s`, `61`
-PUTs, `26` GETs, `10` DELETEs).
+legitimate rows intact and `PRAGMA integrity_check = ok` (`22.6 s`, `67`
+PUTs, `44` GETs, `15` DELETEs).
 
 Wiped-disk SQLite drills then ran against live Cloudflare R2 across Small,
 Medium, Huge and Giga scales plus a `DELETE + EXTRA` baseline (`seed=1`,
@@ -744,17 +746,20 @@ with zero data loss:
 
 | Live R2 tier (`weur`) | Mode & payload | Rows | Wipes | Lost | Live / res. blocks (~MiB) | Cache evictions | Commit p50 / p95 / p99 / max (ms) | TPS | Cold p50 / max (s) | PUT / GET / DELETE |
 | --- | --- | ---: | ---: | ---: | --- | ---: | --- | ---: | --- | --- |
-| Baseline (64 MiB) | `DELETE + EXTRA`, 0 B | 10 | 2 | 0 | 4 / 4 (<0.1) | 0 | 721.9 / 1633.2 / 1633.2 / 1633.2 | 1.03 | 0.61 / 0.90 | 61 / 15 / 14 |
-| Small (64 MiB) | `WAL + FULL`, 0 B | 50 | 5 | 0 | 102 / 102 (0.4) | 0 | 325.7 / 657.4 / 762.2 / 762.2 | 3.18 | 1.28 / 1.52 | 94 / 80 / 33 |
-| Medium (64 MiB, v3) | `WAL + FULL`, 4 KiB + idx, 4 MiB cache | 200 | 10 | 0 | 1,235 / 1,024 (4.8) | 459 | 341.6 / 543.7 / 684.8 / 2828.3 | 2.85 | 1.48 / 3.06 | 390 / 280 / 170 |
-| Huge (64 MiB, v3) | `WAL + FULL`, 8 KiB + idx, 4 MiB cache | 500 | 15 | 0 | 2,060 / 1,024 (8.0) | 12,435 | 367.1 / 566.3 / 1610.2 / 3400.1 | 2.53 | 2.89 / 4.67 | 970 / 636 / 439 |
+| Baseline (64 MiB) | `DELETE + EXTRA`, 0 B | 10 | 2 | 0 | 4 / 4 (<0.1) | 0 | 1376.2 / 2355.3 / 2355.3 / 2355.3 | 0.65 | 0.36 / 0.73 | 59 / 13 / 12 |
+| Small (64 MiB) | `WAL + FULL`, 0 B | 50 | 5 | 0 | 102 / 102 (0.4) | 0 | 394.6 / 555.4 / 715.7 / 715.7 | 2.51 | 0.83 / 0.91 | 68 / 18 / 7 |
+| Medium (64 MiB, v3) | `WAL + FULL`, 4 KiB + idx, 4 MiB cache | 200 | 10 | 0 | 1,235 / 1,024 (4.8) | 459 | 360.8 / 753.9 / 828.2 / 1709.0 | 2.28 | 1.19 / 1.40 | 291 / 121 / 71 |
+| Huge (64 MiB, v3) | `WAL + FULL`, 8 KiB + idx, 4 MiB cache | 500 | 15 | 0 | 2,060 / 1,024 (8.0) | 12,495 | 386.2 / 787.8 / 888.8 / 2036.9 | 2.21 | 1.55 / 2.15 | 703 / 255 / 172 |
 | Giga (128 MiB, v3) | `WAL + FULL`, 16 KiB + idx, 4 MiB cache | 1,500 | 20 | 0 | 7,119 / 1,024 (27.8) | 225,635 | 393.7 / 1319.7 / 4891.3 / 11250.4 | 1.78 | 3.80 / 11.42 | 2,992 / 1,703 / 1,425 |
 
 Exclusive WAL needed one remote flush per steady commit. DELETE with
-EXTRA used four. Median WAL commit latency ranged from 326 to 367 ms
-through 8.0 MiB and reached 393.7 ms at 27.8 MiB. The largest run
-recorded 225,635 evictions and 148,448 spill reloads with a 4 MiB block
-cache per tree.
+EXTRA used four. Median WAL commit latency stayed between 361 and 395 ms
+across the refreshed tiers, while SQLite VFS dirty-block coalescing and
+inline-budget compaction cut total R2 API calls by 43–55% across Small,
+Medium and Huge (for example, Huge fell from 970/636/439 to 703/255/172
+PUT/GET/DELETE, and its p99 commit latency dropped from 1,610 ms to
+889 ms). The Giga row retains the v1.0.0 27.8 MiB run (225,635 evictions
+and 148,448 spill reloads with a 4 MiB block cache per tree).
 
 Giga uploaded 2,674 MiB and downloaded 3,022 MiB across 149 compactions
 (down from 176 compactions / 3,037 MiB before separating external delta
@@ -1024,7 +1029,8 @@ field offsets, operation tags and result codes.
 
 `zig build` installs `zig-out/bin/millefeuille-node`. To create a volume
 with the specimen defaults, start in a private, empty directory. Use
-synthetic data. Anyone who can access the sockets can change the volume.
+synthetic data. Listening Unix sockets are created with mode `0600`.
+Anyone who can access the sockets can change the volume.
 
 ```sh
 lab=$(mktemp -d)

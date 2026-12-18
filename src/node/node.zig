@@ -1,6 +1,7 @@
 const std = @import("std");
 const Io = std.Io;
 const types = @import("../engine/types.zig");
+const Capacity = @import("../engine/capacity.zig");
 const Volume = @import("../engine/volume.zig");
 const Protocol = @import("protocol.zig");
 const Socket = @import("unix_socket.zig");
@@ -54,7 +55,7 @@ const Connection = struct {
                 response.code = Protocol.Code.fromError(err);
             }
 
-            try Socket.sendAll(fd, Protocol.encodeResponse(&buffer, &response), true);
+            try Socket.sendAll(fd, Protocol.encodeResponse(&buffer, &response), .{ .stop_fd = self.node.stop_fd });
         }
     }
 };
@@ -76,6 +77,7 @@ stopping: Io.Event = .unset,
 join_mutex: Io.Mutex = .init,
 executor: ?std.Thread = null,
 listener: ?Socket.Listener = null,
+stop_fd: ?Socket.File = null,
 accept_thread: ?std.Thread = null,
 connections: []Connection,
 
@@ -95,12 +97,16 @@ pub fn init(allocator: std.mem.Allocator, io: Io, volume: *Volume, config: Confi
     errdefer allocator.free(connections);
     @memset(connections, .{ .node = self });
 
+    const stop_fd: ?Socket.File = if (config.socket_path != null) try Socket.createStopEvent() else null;
+    errdefer if (stop_fd) |fd| Socket.close(fd);
+
     self.* = .{
         .allocator = allocator,
         .io = io,
         .volume = volume,
         .slots = slots,
         .ring = ring,
+        .stop_fd = stop_fd,
         .connections = connections,
     };
     errdefer self.shutdown() catch {};
@@ -116,9 +122,15 @@ pub fn init(allocator: std.mem.Allocator, io: Io, volume: *Volume, config: Confi
 
 fn acceptLoop(self: *Node) void {
     while (!self.stopping.isSet()) {
-        const fd = self.listener.?.accept() catch {
-            self.initiateShutdown();
-            return;
+        const fd = self.listener.?.accept() catch |err| switch (err) {
+            error.TransientAcceptFailed => {
+                Socket.sleepMs(50);
+                continue;
+            },
+            else => {
+                self.initiateShutdown();
+                return;
+            },
         };
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -146,6 +158,7 @@ fn stopLocked(self: *Node) void {
         if (connection.fd) |fd| Socket.stopReading(fd);
         connection.ready.signal(self.io);
     }
+    if (self.stop_fd) |fd| Socket.signalStopEvent(fd);
     self.work.signal(self.io);
 }
 
@@ -197,6 +210,7 @@ pub fn deinit(self: *Node) !void {
     defer self.allocator.free(self.slots);
     defer self.allocator.free(self.ring);
     defer self.allocator.free(self.connections);
+    defer if (self.stop_fd) |fd| Socket.close(fd);
     try self.shutdown();
 }
 
@@ -271,6 +285,7 @@ fn executeLoop(self: *Node) void {
 
 fn execute(self: *Node, operation: *const Protocol.Operation) !Protocol.Result {
     const volume = self.volume;
+
     return switch (operation.*) {
         .read => |read| blk: {
             var data: types.Block = undefined;
@@ -281,20 +296,24 @@ fn execute(self: *Node, operation: *const Protocol.Operation) !Protocol.Result {
             }
             break :blk .{ .block = data };
         },
+
         .write => |*write| .{ .sequence = try volume.write(write.block_id, &write.data) },
         .fua_write => |*write| .{ .sequence = try volume.fuaWrite(write.block_id, &write.data) },
         .flush => .{ .sequence = try volume.flush() },
         .discard => |id| .{ .sequence = try volume.discard(id) },
         .create_snapshot => .{ .snapshot_id = try volume.createSnapshot() },
+
         .delete_snapshot => |id| blk: {
             try volume.deleteSnapshot(id);
             break :blk .empty;
         },
+
         .list_snapshots => blk: {
             var list: Protocol.SnapshotList = .{};
             list.count = @intCast((try volume.snapshotIds(&list.ids)).len);
             break :blk .{ .snapshots = list };
         },
+
         .status => .{ .status = try self.status() },
         .shutdown => unreachable,
     };
@@ -302,7 +321,10 @@ fn execute(self: *Node, operation: *const Protocol.Operation) !Protocol.Result {
 
 fn status(self: *Node) !Protocol.Status {
     const volume = self.volume;
-    const capacity = try volume.capacityStatus();
+    const capacity = if (volume.lab.geometry.capacity_bytes != 0)
+        Capacity.limits(volume.lab.geometry, volume.used_bytes)
+    else
+        try volume.capacityStatus();
     const progress = volume.frontiers();
     const record = &volume.manifest.record;
     const job = if (volume.compaction) |*active| active else null;

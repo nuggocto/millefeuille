@@ -59,6 +59,7 @@ fn run(init: std.process.Init, binary: [:0]const u8, tui: []const u8, path: [:0]
     var pipe: [2]linux.fd_t = undefined;
     if (linux.pipe2(&pipe, .{}) != 0) return error.PipeFailed;
     defer _ = linux.close(pipe[0]);
+
     var fd_buf: [16]u8 = undefined;
     const ready = std.fmt.bufPrintSentinel(&fd_buf, "{d}", .{pipe[1]}, 0) catch unreachable;
     const base = [_]?[*:0]const u8{
@@ -72,6 +73,7 @@ fn run(init: std.process.Init, binary: [:0]const u8, tui: []const u8, path: [:0]
         "--export-name",
         "disk",
     };
+
     const dual = [_]?[*:0]const u8{ "--socket", socket.ptr };
     const create = [_]?[*:0]const u8{ "--init", "--blocks", "8", "--segment-bytes", "16384", "--capacity-bytes", "1048576" };
     var args: [base.len + dual.len + create.len:null]?[*:0]const u8 = @splat(null);

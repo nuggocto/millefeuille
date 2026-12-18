@@ -3,6 +3,15 @@ const Args = @import("args");
 const linux = std.os.linux;
 const mf = @import("millefeuille");
 
+const usage =
+    \\Usage: millefeuille-node --reset --dir PATH
+    \\       millefeuille-node --dir PATH [--socket PATH] [--nbd-socket PATH]
+    \\       [--export-name NAME] [--ready-fd FD]
+    \\       [--init [--blocks N] [--segment-bytes N] [--capacity-bytes N]]
+    \\       millefeuille-node --help
+    \\
+;
+
 const Options = struct {
     dir: ?[:0]const u8 = null,
     initialize: bool = false,
@@ -20,25 +29,24 @@ const Options = struct {
         while (args.next()) |key| {
             if (key.setFlag("--init", &options.initialize, true)) continue;
 
-            const value = try args.value(.any);
             if (key.is("--dir")) {
-                options.dir = value.text;
+                options.dir = (try args.value(.any)).text;
             } else if (key.is("--socket")) {
-                options.socket = value.text;
+                options.socket = (try args.value(.any)).text;
             } else if (key.is("--nbd-socket")) {
-                options.nbd_socket = value.text;
+                options.nbd_socket = (try args.value(.any)).text;
             } else if (key.is("--export-name")) {
-                options.export_name = value.text;
+                options.export_name = (try args.value(.any)).text;
             } else if (key.is("--ready-fd")) {
-                options.ready_fd = try value.unsigned(linux.fd_t);
+                options.ready_fd = try (try args.value(.any)).unsigned(linux.fd_t);
             } else if (key.is("--blocks")) {
-                options.geometry.block_count = try value.unsigned(u64);
+                options.geometry.block_count = try (try args.value(.any)).unsigned(u64);
                 geometry_set = true;
             } else if (key.is("--segment-bytes")) {
-                options.geometry.segment_max_bytes = try value.unsigned(u64);
+                options.geometry.segment_max_bytes = try (try args.value(.any)).unsigned(u64);
                 geometry_set = true;
             } else if (key.is("--capacity-bytes")) {
-                options.geometry.capacity_bytes = try value.unsigned(u64);
+                options.geometry.capacity_bytes = try (try args.value(.any)).unsigned(u64);
                 geometry_set = true;
             } else return error.UnknownOption;
         }
@@ -122,6 +130,9 @@ fn runListeners(allocator: std.mem.Allocator, options: Options, node: *mf.Node, 
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len == 2 and std.mem.eql(u8, args[1], "--help")) {
+        return std.Io.File.stdout().writeStreamingAll(init.io, usage);
+    }
     if (args.len == 4 and std.mem.eql(u8, args[1], "--reset") and std.mem.eql(u8, args[2], "--dir")) {
         var posix: mf.PosixStorage = .{ .dir = try mf.PosixStorage.openLabDir(args[3]) };
         defer posix.dir.close(init.io);
@@ -129,13 +140,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     var options = Options.parse(args[1..]) catch |err| {
-        std.debug.print(
-            \\Usage: millefeuille-node --reset --dir PATH
-            \\       millefeuille-node --dir PATH [--socket PATH] [--nbd-socket PATH]
-            \\       [--export-name NAME] [--ready-fd FD]
-            \\       [--init [--blocks N] [--segment-bytes N] [--capacity-bytes N]]
-            \\
-        , .{});
+        std.debug.print("{s}", .{usage});
         return err;
     };
     if (options.ready_fd) |fd| {

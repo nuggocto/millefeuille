@@ -47,13 +47,26 @@ pub fn limits(geometry: Lab.Geometry, used_bytes: u64) CapacityStatus {
     const capacity = geometry.capacity_bytes;
     const reserve = reserveBytes(geometry);
     const client_limit = capacity -| reserve;
-    return .{
+    const low_space = @min(percent(capacity, 80), client_limit);
+    const hard_refusal = @min(percent(capacity, 90), client_limit);
+
+    var result: CapacityStatus = .{
         .used_bytes = used_bytes,
         .capacity_bytes = capacity,
         .reserve_bytes = reserve,
-        .low_space_bytes = @min(percent(capacity, 80), client_limit),
-        .hard_refusal_bytes = @min(percent(capacity, 90), client_limit),
+        .low_space_bytes = low_space,
+        .hard_refusal_bytes = hard_refusal,
     };
+
+    if (capacity != 0) {
+        if (used_bytes >= hard_refusal) {
+            result.pressure = .hard_refusal;
+        } else if (used_bytes >= low_space) {
+            result.pressure = .low_space;
+        }
+    }
+
+    return result;
 }
 
 pub fn status(allocator: std.mem.Allocator, lab: *const Lab) !CapacityStatus {

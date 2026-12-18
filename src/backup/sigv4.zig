@@ -16,7 +16,6 @@ pub const Signed = struct {
     path: []const u8,
     authorization: []const u8,
     headers: []const std.http.Header,
-    canonical_hash: [64]u8,
 };
 
 pub fn timestamp(seconds: u64) [16]u8 {
@@ -65,7 +64,7 @@ fn signingKey(arena: Allocator, credentials: Credentials, date: []const u8) ![32
     return hmac(&service, "aws4_request");
 }
 
-fn validValue(value: []const u8) bool {
+pub fn validValue(value: []const u8) bool {
     if (value.len == 0) return false;
     for (value) |c| if (c < 33 or c > 126) return false;
     return true;
@@ -81,12 +80,40 @@ pub fn sign(
     body: []const u8,
     condition: Condition,
 ) !Signed {
+    return signPayload(arena, credentials, method, host, path, date, &shaHex(body), condition);
+}
+
+pub fn signUnsigned(
+    arena: Allocator,
+    credentials: Credentials,
+    method: std.http.Method,
+    host: []const u8,
+    path: []const u8,
+    date: *const [16]u8,
+    condition: Condition,
+) !Signed {
+    return signPayload(arena, credentials, method, host, path, date, "UNSIGNED-PAYLOAD", condition);
+}
+
+fn signPayload(
+    arena: Allocator,
+    credentials: Credentials,
+    method: std.http.Method,
+    host: []const u8,
+    path: []const u8,
+    date: *const [16]u8,
+    payload_hash: []const u8,
+    condition: Condition,
+) !Signed {
     if (!validValue(credentials.access_key_id) or !validValue(credentials.region) or
-        credentials.secret_access_key.len == 0 or !validValue(host)) return error.InvalidCredentials;
+        credentials.secret_access_key.len == 0 or !validValue(host) or !validValue(date)) return error.InvalidCredentials;
+
     const uri = try encodePath(arena, path);
-    const payload = try arena.dupe(u8, &shaHex(body));
+    const payload = try arena.dupe(u8, payload_hash);
+
     var headers: std.ArrayList(std.http.Header) = .empty;
     try headers.append(arena, .{ .name = "host", .value = host });
+
     switch (condition) {
         .any => {},
         .if_absent => try headers.append(arena, .{ .name = "if-none-match", .value = "*" }),
@@ -95,6 +122,7 @@ pub fn sign(
             try headers.append(arena, .{ .name = "if-match", .value = etag });
         },
     }
+
     try headers.append(arena, .{ .name = "x-amz-content-sha256", .value = payload });
     try headers.append(arena, .{ .name = "x-amz-date", .value = date });
     if (credentials.session_token) |token| {
@@ -121,7 +149,7 @@ pub fn sign(
         credentials.access_key_id, scope, names.items, signature,
     });
 
-    return .{ .path = uri, .headers = headers.items[1..], .authorization = auth, .canonical_hash = hash };
+    return .{ .path = uri, .headers = headers.items[1..], .authorization = auth };
 }
 
 test "SigV4 canonical request, derived key and signature for a conditional session upload" {
@@ -134,7 +162,6 @@ test "SigV4 canonical request, derived key and signature for a conditional sessi
     try testing.expectEqualStrings("20250102T030405Z", &date);
     const signed = try sign(arena, creds, .PUT, "example.test:9000", "/bucket/a b/+?%", &date, "hello", .if_absent);
     try testing.expectEqualStrings("/bucket/a%20b/%2B%3F%25", signed.path);
-    try testing.expectEqualStrings("7b1555678806fa6a0253f50820ec3a26b111a8224ede315e019f9500976b772a", &signed.canonical_hash);
     const key = try signingKey(arena, creds, date[0..8]);
     try testing.expectEqualStrings("e9d1765ef108c74c239483f354a25eba11ed5f08c5b6859efdf04472b08c2228", &std.fmt.bytesToHex(key, .lower));
     try testing.expectEqualStrings("AWS4-HMAC-SHA256 Credential=EXAMPLE/20250102/auto/s3/aws4_request, " ++

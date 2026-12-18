@@ -365,6 +365,7 @@ fn interrupt(transition: Transition, step: u64, tear: bool) !bool {
     if (!complete) try testing.expectEqual(.recovery_required, result.reject.reason);
 
     f = try Follower.open(try target.restart());
+
     switch (transition) {
         .flush => {
             if (!complete) {
@@ -375,6 +376,7 @@ fn interrupt(transition: Transition, step: u64, tear: bool) !bool {
             try testing.expectEqual(1, f.durable_seq);
             try testing.expectEqual(digest, try f.logicalDigest());
         },
+
         .begin, .end => {
             if (transition == .begin and !complete) {
                 try testing.expectEqual(1, f.durable_seq);
@@ -387,6 +389,7 @@ fn interrupt(transition: Transition, step: u64, tear: bool) !bool {
                 try testing.expectEqual(0, f.durable_seq);
                 try testing.expect(f.handle(&append(1)).gap.needs_resync);
                 try testing.expect(f.handle(&flush(0)).gap.needs_resync);
+
                 try testing.expectEqual(0, f.handle(&begin(digest)).ack.durable_seq);
                 try sendBlocks(&f);
                 try testing.expectEqual(2, f.handle(&end(digest)).ack.durable_seq);
@@ -394,6 +397,7 @@ fn interrupt(transition: Transition, step: u64, tear: bool) !bool {
             }
         },
     }
+
     return complete;
 }
 

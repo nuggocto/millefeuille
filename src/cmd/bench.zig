@@ -50,33 +50,34 @@ const Options = struct {
         while (args.next()) |key| {
             if (key.setFlag("--json", &options.json, true)) continue;
 
-            const value = try args.value(.non_flag);
             if (key.is("--suite")) {
-                options.suite = std.meta.stringToEnum(Suite, value.text) orelse return error.InvalidSuite;
+                options.suite = std.meta.stringToEnum(Suite, (try args.value(.non_flag)).text) orelse return error.InvalidSuite;
             } else if (key.is("--dir")) {
-                options.dir = value.text;
+                options.dir = (try args.value(.non_flag)).text;
             } else if (key.is("--ops")) {
-                options.ops = try value.number(u32);
+                options.ops = try (try args.value(.non_flag)).unsigned(u32);
             } else if (key.is("--recovery-snapshots")) {
-                options.recovery_snapshots = try value.number(usize);
+                options.recovery_snapshots = try (try args.value(.non_flag)).unsigned(usize);
                 if (options.recovery_snapshots > mf.types.max_snapshots) return error.InvalidSnapshotCount;
             } else if (key.is("--remote-ops")) {
-                options.remote_ops = try value.number(u32);
+                options.remote_ops = try (try args.value(.non_flag)).unsigned(u32);
             } else if (key.is("--workers")) {
                 var levels: std.ArrayList(usize) = .empty;
-                var parts = std.mem.splitScalar(u8, value.text, ',');
+                var parts = std.mem.splitScalar(u8, (try args.value(.non_flag)).text, ',');
                 while (parts.next()) |part| {
-                    const count = try std.fmt.parseInt(usize, part, 10);
+                    const count = try std.fmt.parseUnsigned(usize, part, 10);
                     if (count == 0 or count > remote_blocks) return error.InvalidWorkerCount;
                     try levels.append(arena, count);
                 }
                 options.workers = levels.items;
             } else if (key.is("--delay-ms")) {
-                options.delay_ms = try value.number(u32);
+                options.delay_ms = try (try args.value(.non_flag)).unsigned(u32);
                 explicit_delay = true;
             } else if (key.is("--timeout-ms")) {
-                options.timeout_ms = try value.number(u32);
-            } else try options.s3.set(key.text, value.text);
+                options.timeout_ms = try (try args.value(.non_flag)).unsigned(u32);
+            } else if (@import("s3.zig").accepts(key.text)) {
+                try options.s3.set(key.text, (try args.value(.non_flag)).text);
+            } else return error.UnknownOption;
         }
 
         if (options.ops == 0 or options.remote_ops == 0) return error.InvalidOperationCount;
@@ -624,8 +625,10 @@ fn remoteLevel(
 ) !RemoteResult {
     var tracked = DrillStore{ .inner = inner, .allocator = allocator, .delay_ms = options.delay_ms };
     const result = groupCommit(allocator, tracked.store(), counters, options, count);
-    try tracked.finish(false);
-    return result;
+    const finish = tracked.finish(false);
+    const value = try result;
+    try finish;
+    return value;
 }
 
 fn remote(allocator: Allocator, io: Io, env: *const std.process.Environ.Map, options: Options, count: usize) !RemoteResult {

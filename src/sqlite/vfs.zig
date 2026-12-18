@@ -12,6 +12,7 @@ const File = extern struct {
     base: c.sqlite3_file,
     vfs: *Vfs,
     handle: Files.Handle,
+    generation: u32,
     flags: c_int,
     lock: c_int = c.SQLITE_LOCK_NONE,
 
@@ -27,6 +28,7 @@ last_error: ?anyerror = null,
 
 pub fn register(self: *Vfs, remote: *mf.Remote, name: [:0]const u8) !void {
     if (name.len == 0 or c.sqlite3_vfs_find(name.ptr) != null) return error.InvalidVfsName;
+
     self.* = .{
         .files = try Files.init(remote),
         .raw = .{
@@ -47,6 +49,7 @@ pub fn register(self: *Vfs, remote: *mf.Remote, name: [:0]const u8) !void {
         },
     };
     errdefer self.files.deinit();
+
     if (c.sqlite3_vfs_register(&self.raw, 0) != c.SQLITE_OK) return error.RegistrationFailed;
 }
 
@@ -78,7 +81,7 @@ pub fn open(self: *Vfs, name: [:0]const u8, mode: Mode) !Db {
 }
 
 pub fn close(db: Db) void {
-    const rc = c.sqlite3_close(db);
+    const rc = c.sqlite3_close_v2(db);
     std.debug.assert(rc == c.SQLITE_OK);
 }
 
@@ -136,13 +139,17 @@ fn xOpen(raw: Raw, path: [*c]const u8, output: RawFile, flags: c_int, out_flags:
         break :blk std.fmt.bufPrint(&temp, "tmp-{s}", .{std.fmt.bytesToHex(nonce, .lower)}) catch unreachable;
     };
     if (flags & c.SQLITE_OPEN_EXCLUSIVE != 0 and self.files.exists(name)) return c.SQLITE_CANTOPEN;
-    const handle = self.files.open(name, flags & c.SQLITE_OPEN_CREATE != 0) catch |err|
+    const handle = self.files.open(name, flags & c.SQLITE_OPEN_CREATE != 0) catch |err| {
+        if (err == error.FileNotFound) return c.SQLITE_CANTOPEN;
         return self.failure(err, c.SQLITE_CANTOPEN);
+    };
+    const generation = self.files.acquireHandle(handle);
 
     File.from(output).* = .{
         .base = .{ .pMethods = &methods },
         .vfs = self,
         .handle = handle,
+        .generation = generation,
         .flags = flags,
     };
     if (main) self.main_open = true;
@@ -151,6 +158,7 @@ fn xOpen(raw: Raw, path: [*c]const u8, output: RawFile, flags: c_int, out_flags:
 }
 
 fn xDelete(raw: Raw, path: [*c]const u8, sync_dir: c_int) callconv(.c) c_int {
+    if (path == null) return c.SQLITE_IOERR_DELETE;
     const self = from(raw);
     self.files.delete(std.mem.span(path), sync_dir != 0) catch |err| {
         if (err == error.FileNotFound) return c.SQLITE_IOERR_DELETE_NOENT;
@@ -160,23 +168,27 @@ fn xDelete(raw: Raw, path: [*c]const u8, sync_dir: c_int) callconv(.c) c_int {
 }
 
 fn xAccess(raw: Raw, path: [*c]const u8, _: c_int, result: [*c]c_int) callconv(.c) c_int {
+    if (path == null or result == null) return c.SQLITE_IOERR_ACCESS;
     result.* = @intFromBool(from(raw).files.exists(std.mem.span(path)));
     return c.SQLITE_OK;
 }
 
 fn xFullPathname(_: Raw, path: [*c]const u8, capacity: c_int, out: [*c]u8) callconv(.c) c_int {
+    if (path == null or out == null or capacity <= 0) return c.SQLITE_CANTOPEN;
     const name = std.mem.span(path);
-    if (capacity <= name.len or name.len > Files.max_name) return c.SQLITE_CANTOPEN;
+    if (@as(usize, @intCast(capacity)) <= name.len or name.len > Files.max_name) return c.SQLITE_CANTOPEN;
     @memcpy(out[0 .. name.len + 1], name.ptr[0 .. name.len + 1]);
     return c.SQLITE_OK;
 }
 
 fn xRandomness(raw: Raw, count: c_int, out: [*c]u8) callconv(.c) c_int {
+    if (count <= 0 or out == null) return 0;
     from(raw).files.remote.store.io.random(out[0..@intCast(count)]);
     return count;
 }
 
 fn xSleep(raw: Raw, us: c_int) callconv(.c) c_int {
+    if (us <= 0) return 0;
     std.Io.sleep(from(raw).files.remote.store.io, .fromMicroseconds(us), .awake) catch return 0;
     return us;
 }
@@ -212,7 +224,7 @@ const methods: c.sqlite3_io_methods = .{
     .xSync = xSync,
     .xFileSize = xFileSize,
     .xLock = xLock,
-    .xUnlock = xLock,
+    .xUnlock = xUnlock,
     .xCheckReservedLock = xCheckReservedLock,
     .xFileControl = xFileControl,
     .xSectorSize = xSectorSize,
@@ -224,27 +236,29 @@ fn xClose(raw: RawFile) callconv(.c) c_int {
     const self = file.vfs;
     raw.*.pMethods = null;
     if (file.flags & c.SQLITE_OPEN_MAIN_DB != 0) self.main_open = false;
-    if (file.flags & c.SQLITE_OPEN_DELETEONCLOSE != 0 and !self.files.failed) {
-        const name = self.files.entries[file.handle].path();
-        self.files.delete(name, false) catch |err| return self.failure(err, c.SQLITE_IOERR_DELETE);
-    }
+    self.files.releaseHandle(file.handle, file.generation, file.flags & c.SQLITE_OPEN_DELETEONCLOSE != 0) catch |err|
+        return self.failure(err, c.SQLITE_IOERR_DELETE);
     return c.SQLITE_OK;
 }
 
 fn xRead(raw: RawFile, ptr: ?*anyopaque, amount: c_int, offset: i64) callconv(.c) c_int {
-    if (offset < 0 or amount <= 0) return c.SQLITE_IOERR_READ;
+    if (offset < 0 or amount < 0) return c.SQLITE_IOERR_READ;
+    if (amount == 0) return c.SQLITE_OK;
+    const base = ptr orelse return c.SQLITE_IOERR_READ;
     const file = File.from(raw);
-    const dest = @as([*]u8, @ptrCast(ptr.?))[0..@intCast(amount)];
+    const dest = @as([*]u8, @ptrCast(base))[0..@intCast(amount)];
     const n = file.vfs.files.read(file.handle, @intCast(offset), dest) catch |err|
         return file.vfs.failure(err, c.SQLITE_IOERR_READ);
     return if (n == dest.len) c.SQLITE_OK else c.SQLITE_IOERR_SHORT_READ;
 }
 
 fn xWrite(raw: RawFile, ptr: ?*const anyopaque, amount: c_int, offset: i64) callconv(.c) c_int {
-    if (offset < 0 or amount <= 0) return c.SQLITE_IOERR_WRITE;
+    if (offset < 0 or amount < 0) return c.SQLITE_IOERR_WRITE;
     const file = File.from(raw);
     if (file.flags & c.SQLITE_OPEN_READONLY != 0) return c.SQLITE_READONLY;
-    const src = @as([*]const u8, @ptrCast(ptr.?))[0..@intCast(amount)];
+    if (amount == 0) return c.SQLITE_OK;
+    const base = ptr orelse return c.SQLITE_IOERR_WRITE;
+    const src = @as([*]const u8, @ptrCast(base))[0..@intCast(amount)];
     file.vfs.files.write(file.handle, @intCast(offset), src) catch |err|
         return file.vfs.failure(err, c.SQLITE_IOERR_WRITE);
     return c.SQLITE_OK;
@@ -253,6 +267,7 @@ fn xWrite(raw: RawFile, ptr: ?*const anyopaque, amount: c_int, offset: i64) call
 fn xTruncate(raw: RawFile, size: i64) callconv(.c) c_int {
     if (size < 0) return c.SQLITE_IOERR_TRUNCATE;
     const file = File.from(raw);
+    if (file.flags & c.SQLITE_OPEN_READONLY != 0) return c.SQLITE_READONLY;
     file.vfs.files.truncate(file.handle, @intCast(size)) catch |err|
         return file.vfs.failure(err, c.SQLITE_IOERR_TRUNCATE);
     return c.SQLITE_OK;
@@ -265,17 +280,26 @@ fn xSync(raw: RawFile, _: c_int) callconv(.c) c_int {
 }
 
 fn xFileSize(raw: RawFile, size: [*c]i64) callconv(.c) c_int {
+    if (size == null) return c.SQLITE_IOERR_FSTAT;
     const file = File.from(raw);
     size.* = @intCast(file.vfs.files.fileSize(file.handle));
     return c.SQLITE_OK;
 }
 
 fn xLock(raw: RawFile, level: c_int) callconv(.c) c_int {
-    File.from(raw).lock = level;
+    const file = File.from(raw);
+    if (level > file.lock) file.lock = level;
+    return c.SQLITE_OK;
+}
+
+fn xUnlock(raw: RawFile, level: c_int) callconv(.c) c_int {
+    const file = File.from(raw);
+    if (level < file.lock) file.lock = level;
     return c.SQLITE_OK;
 }
 
 fn xCheckReservedLock(raw: RawFile, result: [*c]c_int) callconv(.c) c_int {
+    if (result == null) return c.SQLITE_IOERR_CHECKRESERVEDLOCK;
     result.* = @intFromBool(File.from(raw).lock >= c.SQLITE_LOCK_RESERVED);
     return c.SQLITE_OK;
 }

@@ -331,12 +331,6 @@ pub fn lockExclusive(self: *SimStorage, file: File) !void {
     inode.lock = file;
 }
 
-pub fn unlock(self: *SimStorage, file: File) !void {
-    try self.begin();
-    const inode = try self.get(file);
-    if (inode.lock == file) inode.lock = null;
-}
-
 test "directory durability is independent of file contents across replacement and unlink" {
     var sim = init(testing.allocator, 8);
     defer sim.deinit();

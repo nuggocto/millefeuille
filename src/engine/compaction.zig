@@ -18,8 +18,10 @@ candidates: []Candidate,
 cursor: usize = 0,
 staged: bool = false,
 buffer: types.Block = undefined,
+reader: Segment.BlockReader,
 
 pub fn deinit(self: *Compaction, allocator: std.mem.Allocator) void {
+    self.reader.close() catch {};
     allocator.free(self.candidates);
 }
 
@@ -30,9 +32,9 @@ fn choose(volume: *const Volume, requested: ?types.SegmentId) !?struct { id: typ
 
     var counts: std.AutoHashMapUnmanaged(u64, usize) = .empty;
     defer counts.deinit(volume.allocator);
-    for (0..volume.map.block_count) |index| {
-        const location = try volume.map.get(.{ .value = index }) orelse continue;
-        const id = location.segment_id.value;
+    var iter = volume.map.iterator();
+    while (iter.next()) |item| {
+        const id = item.location.segment_id.value;
         if (id >= volume.active.id.value or (requested != null and id != requested.?.value)) continue;
 
         const entry = try counts.getOrPutValue(volume.allocator, id, 0);
@@ -87,13 +89,14 @@ pub fn begin(volume: *const Volume, requested: ?types.SegmentId) !?Compaction {
     if (!scanner.sealed or count != candidates.len) return error.Corrupt;
     try scanner.close();
 
-    return .{ .source = source.id, .candidates = candidates };
+    return .{ .source = source.id, .candidates = candidates, .reader = .{ .lab = &volume.lab } };
 }
 
 pub fn stage(self: *Compaction, volume: *const Volume) !void {
+    _ = volume;
     const candidate = self.candidates[self.cursor];
-    const expected = candidate.expected;
-    try Segment.readBlock(&volume.lab, self.source, expected.offset, expected.sequence, candidate.block, &self.buffer);
+    const data = try self.reader.read(candidate.block, candidate.expected);
+    self.buffer = data.*;
     self.staged = true;
 }
 

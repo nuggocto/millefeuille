@@ -392,9 +392,11 @@ fn exercise(dir: std.Io.Dir, scenario: Scenario) !void {
     const sequence = scenario.expectedSequence();
     const next = if (scenario == .low_space) sequence + 2 else sequence + 1;
     const replacement = if (scenario == .create or scenario == .delete) &b else &a;
+
     {
         errdefer volume.close() catch {};
         try verify(volume, sequence, if (sequence == 1) &a else &b);
+
         switch (scenario) {
             .create, .delete => try verifyCatalog(volume, scenario),
             .compaction => {
@@ -408,9 +410,11 @@ fn exercise(dir: std.Io.Dir, scenario: Scenario) !void {
             .low_space => try recoverSpace(volume),
             else => {},
         }
+
         _ = try volume.write(seven, replacement);
         try testing.expectEqual(next, (try volume.flush()).value);
     }
+
     try volume.close();
 
     const reopened = try Volume.open(allocator, storage);

@@ -22,8 +22,24 @@ pub fn close(fd: File) void {
     _ = linux.close(fd);
 }
 
+pub const Wait = struct {
+    deadline: ?u64 = null,
+    stop_fd: ?File = null,
+};
+
 pub fn stopReading(fd: File) void {
     _ = linux.shutdown(fd, linux.SHUT.RD);
+}
+
+pub fn createStopEvent() !File {
+    const rc = linux.eventfd(0, linux.EFD.CLOEXEC);
+    if (linux.errno(rc) != .SUCCESS) return error.EventFailed;
+    return @intCast(rc);
+}
+
+pub fn signalStopEvent(fd: File) void {
+    const one: u64 = 1;
+    while (linux.errno(linux.write(fd, std.mem.asBytes(&one), 8)) == .INTR) {}
 }
 
 pub const Listener = struct {
@@ -34,6 +50,8 @@ pub const Listener = struct {
         const addr = try address(path);
         const fd = try socket(0);
         errdefer close(fd);
+
+        if (linux.errno(linux.fchmod(fd, 0o600)) != .SUCCESS) return error.BindFailed;
 
         switch (linux.errno(linux.bind(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.un)))) {
             .SUCCESS => {},
@@ -51,7 +69,8 @@ pub const Listener = struct {
             const rc = linux.accept4(self.fd, null, null, linux.SOCK.CLOEXEC);
             switch (linux.errno(rc)) {
                 .SUCCESS => return @intCast(rc),
-                .INTR, .CONNABORTED => continue,
+                .INTR, .CONNABORTED, .AGAIN => continue,
+                .MFILE, .NFILE, .NOMEM, .NOBUFS => return error.TransientAcceptFailed,
                 else => return error.AcceptFailed,
             }
         }
@@ -66,6 +85,14 @@ pub const Listener = struct {
     }
 };
 
+pub fn sleepMs(ms: u32) void {
+    var req: linux.timespec = .{
+        .sec = @intCast(ms / 1000),
+        .nsec = @intCast((@as(u64, ms % 1000)) * std.time.ns_per_ms),
+    };
+    _ = linux.nanosleep(&req, null);
+}
+
 pub fn connect(path: []const u8) !File {
     return connectWithFlags(path, 0);
 }
@@ -79,21 +106,12 @@ fn connectWithFlags(path: []const u8, flags: u32) !File {
     const fd = try socket(flags);
     errdefer close(fd);
 
-    if (linux.connect(fd, &addr, @sizeOf(linux.sockaddr.un)) != 0) return error.ConnectFailed;
-    return fd;
-}
-
-pub fn sendAll(fd: File, bytes: []const u8, nonblocking: bool) !void {
-    const flags = linux.MSG.NOSIGNAL | @as(u32, if (nonblocking) linux.MSG.DONTWAIT else 0);
-    var sent: usize = 0;
-    while (sent < bytes.len) {
-        const rc = linux.sendto(fd, bytes[sent..].ptr, bytes.len - sent, flags, null, 0);
-        switch (linux.errno(rc)) {
-            .SUCCESS => if (rc == 0) return error.ConnectionClosed,
+    while (true) {
+        switch (linux.errno(linux.connect(fd, &addr, @sizeOf(linux.sockaddr.un)))) {
+            .SUCCESS => return fd,
             .INTR => continue,
-            else => return error.ConnectionClosed,
+            else => return error.ConnectFailed,
         }
-        sent += rc;
     }
 }
 
@@ -103,18 +121,48 @@ pub fn now() !u64 {
     return @intCast(ts.sec * std.time.ns_per_s + ts.nsec);
 }
 
-fn waitReadable(fd: File, deadline: u64) !void {
-    var pollfd: linux.pollfd = .{ .fd = fd, .events = linux.POLL.IN };
+fn waitReady(fd: File, events: i16, wait: Wait) !void {
+    var fds: [2]linux.pollfd = .{
+        .{ .fd = fd, .events = events, .revents = 0 },
+        .{ .fd = wait.stop_fd orelse -1, .events = linux.POLL.IN, .revents = 0 },
+    };
+    const count: usize = if (wait.stop_fd != null) 2 else 1;
     while (true) {
-        const left = deadline -| try now();
-        var timeout: linux.timespec = .{
-            .sec = @intCast(left / std.time.ns_per_s),
-            .nsec = @intCast(left % std.time.ns_per_s),
-        };
-        const rc = linux.ppoll(@ptrCast(&pollfd), 1, &timeout, null);
+        var timeout: linux.timespec = undefined;
+        const timeout_ptr: ?*linux.timespec = if (wait.deadline) |deadline| blk: {
+            const left = deadline -| try now();
+            timeout = .{
+                .sec = @intCast(left / std.time.ns_per_s),
+                .nsec = @intCast(left % std.time.ns_per_s),
+            };
+            break :blk &timeout;
+        } else null;
+
+        const rc = linux.ppoll(&fds, count, timeout_ptr, null);
         switch (linux.errno(rc)) {
-            .SUCCESS => if (rc == 0) return error.OutcomeUnknown else return,
+            .SUCCESS => {
+                if (rc == 0) return error.OutcomeUnknown;
+                if (wait.stop_fd != null and fds[1].revents != 0) return error.ConnectionClosed;
+                return;
+            },
             .INTR => continue,
+            else => return error.ConnectionClosed,
+        }
+    }
+}
+
+pub fn sendAll(fd: File, bytes: []const u8, wait: Wait) !void {
+    const flags = linux.MSG.NOSIGNAL | @as(u32, if (wait.deadline != null or wait.stop_fd != null) linux.MSG.DONTWAIT else 0);
+    var sent: usize = 0;
+    while (sent < bytes.len) {
+        const rc = linux.sendto(fd, bytes[sent..].ptr, bytes.len - sent, flags, null, 0);
+        switch (linux.errno(rc)) {
+            .SUCCESS => {
+                if (rc == 0) return error.ConnectionClosed;
+                sent += rc;
+            },
+            .INTR => continue,
+            .AGAIN => try waitReady(fd, linux.POLL.OUT, wait),
             else => return error.ConnectionClosed,
         }
     }
@@ -123,11 +171,15 @@ fn waitReadable(fd: File, deadline: u64) !void {
 pub fn readExact(fd: File, bytes: []u8, deadline: ?u64) !void {
     var received: usize = 0;
     while (received < bytes.len) {
-        if (deadline) |end| try waitReadable(fd, end);
+        if (deadline) |end| try waitReady(fd, linux.POLL.IN, .{ .deadline = end });
         const rc = linux.read(fd, bytes[received..].ptr, bytes.len - received);
         switch (linux.errno(rc)) {
             .SUCCESS => if (rc == 0) return error.ConnectionClosed,
             .INTR => continue,
+            .AGAIN => {
+                try waitReady(fd, linux.POLL.IN, .{ .deadline = deadline });
+                continue;
+            },
             else => return error.ConnectionClosed,
         }
         received += rc;
@@ -136,6 +188,10 @@ pub fn readExact(fd: File, bytes: []u8, deadline: ?u64) !void {
 
 pub fn receiveFrame(fd: File, buffer: *Protocol.Buffer, direction: Protocol.Direction, timeout_ns: ?u64) ![]const u8 {
     const deadline = if (timeout_ns) |ns| try now() +| ns else null;
+    return receiveFrameDeadline(fd, buffer, direction, deadline);
+}
+
+pub fn receiveFrameDeadline(fd: File, buffer: *Protocol.Buffer, direction: Protocol.Direction, deadline: ?u64) ![]const u8 {
     const header = buffer[0..Protocol.header_size];
     try readExact(fd, header, deadline);
 

@@ -191,7 +191,7 @@ test "shutdown rejects new work and waits for blocked and queued writes before r
         var idle = try Client.connect(path);
         defer idle.close();
         _ = try idle.status();
-        try Socket.sendAll(idle.fd.?, "MF", false);
+        try Socket.sendAll(idle.fd.?, "MF", .{});
 
         const timeout = std.time.ns_per_ms;
         const first: Protocol.Operation = .{ .fua_write = .{ .block_id = seven, .data = a } };
@@ -257,7 +257,7 @@ test "bad frames close the offending connection and leave a healthy client usabl
             .checksum => frame.len,
             .truncated => frame.len - 1,
         };
-        try Socket.sendAll(fd, frame[0..size], false);
+        try Socket.sendAll(fd, frame[0..size], .{});
         if (damage == .truncated) _ = std.os.linux.shutdown(fd, std.os.linux.SHUT.WR);
         const reply = Socket.receiveFrame(fd, &buffer, .{ .response = .write }, std.time.ns_per_s);
         try testing.expectError(error.ConnectionClosed, reply);
@@ -272,8 +272,8 @@ test "bad frames close the offending connection and leave a healthy client usabl
     defer Socket.close(raw);
     var buffer: Protocol.Buffer = undefined;
     const frame = Protocol.encodeRequest(&buffer, &.{ .request_id = 4242, .operation = .flush });
-    try Socket.sendAll(raw, frame[0..5], false);
-    try Socket.sendAll(raw, frame[5..], false);
+    try Socket.sendAll(raw, frame[0..5], .{});
+    try Socket.sendAll(raw, frame[5..], .{});
     const reply = try Socket.receiveFrame(raw, &buffer, .{ .response = .flush }, std.time.ns_per_s);
     const decoded = try Protocol.decodeResponse(reply, .flush);
     try testing.expectEqual(4242, decoded.request_id);
@@ -329,7 +329,7 @@ test "wire shutdown bypasses a full queue and an admitted socket write still rec
         .request_id = 17,
         .operation = .{ .fua_write = .{ .block_id = seven, .data = b } },
     };
-    try Socket.sendAll(writer, Protocol.encodeRequest(&buffer, &request), false);
+    try Socket.sendAll(writer, Protocol.encodeRequest(&buffer, &request), .{});
     try lab.waitForSync();
     try testing.expectError(error.QueueFull, control.flush());
     try control.shutdown();
@@ -420,4 +420,16 @@ test "status observes an active relocation, a read pin and the sealed checkpoint
     try testing.expectEqual(2, status.compaction_candidates);
     try testing.expectEqual(3, status.accepted_seq);
     try testing.expectEqual(2, status.durable_seq);
+}
+
+test "listening Unix sockets are created with owner-only 0600 permissions" {
+    var lab: TestLab = .init();
+    defer lab.deinit();
+    const path = &lab.node_path;
+    const listener = try Socket.Listener.listen(path, 1);
+    defer listener.deinit() catch @panic("listener cleanup failed");
+
+    const stat = try std.Io.Dir.cwd().statFile(testing.io, path, .{ .follow_symlinks = false });
+    try testing.expectEqual(.unix_domain_socket, stat.kind);
+    try testing.expectEqual(@as(u32, 0o600), @as(u32, @intCast(stat.permissions.toMode())) & 0o777);
 }
