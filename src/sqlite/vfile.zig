@@ -8,10 +8,20 @@ const Files = @This();
 
 pub const max_name = 255;
 pub const Handle = u8;
+pub const OpenMode = enum { existing, create };
+pub const DeleteSync = enum { deferred, sync_dir };
+pub const ReleaseMode = enum { keep, delete_on_close };
+
 const slots = 8;
 const header_size = 16;
 const entry_size = 1 + max_name + 8;
 const max_staged_blocks = 64;
+
+comptime {
+    std.debug.assert(block_size == 4096);
+    std.debug.assert(header_size == 16);
+    std.debug.assert(entry_size == 264);
+}
 
 const Entry = struct {
     name: [max_name]u8 = @splat(0),
@@ -54,8 +64,10 @@ pub fn init(remote: *Remote) !Files {
 
     const metadata = try remote.allocator.alloc(Block, reserved);
     errdefer remote.allocator.free(metadata);
+
     const changed = try remote.allocator.alloc(bool, reserved);
     errdefer remote.allocator.free(changed);
+
     const used = try remote.allocator.alloc(bool, count);
     @memset(used[0..reserved], true);
     @memset(used[reserved..], false);
@@ -78,6 +90,8 @@ pub fn init(remote: *Remote) !Files {
         for (metadata, 0..) |*block, i| try remote.read(i, block);
         try self.decode(std.mem.sliceAsBytes(metadata));
     }
+
+    std.debug.assert(self.free_count <= self.used.len);
     return self;
 }
 
@@ -100,11 +114,12 @@ fn blockCount(size: u64) usize {
 
 fn decode(self: *Files, bytes: []const u8) !void {
     const end = bytes.len - 4;
-    if (std.mem.readInt(u32, bytes[end..][0..4], .little) != Crc32c.hash(bytes[0..end]) or
-        !std.mem.eql(u8, bytes[0..4], "MFSF") or
-        std.mem.readInt(u16, bytes[4..6], .little) != 1 or
-        std.mem.readInt(u16, bytes[6..8], .little) != slots or
-        std.mem.readInt(u64, bytes[8..16], .little) != self.used.len) return error.Corrupt;
+    const stored_crc = std.mem.readInt(u32, bytes[end..][0..4], .little);
+    if (stored_crc != Crc32c.hash(bytes[0..end])) return error.Corrupt;
+    if (!std.mem.eql(u8, bytes[0..4], "MFSF")) return error.Corrupt;
+    if (std.mem.readInt(u16, bytes[4..6], .little) != 1) return error.Corrupt;
+    if (std.mem.readInt(u16, bytes[6..8], .little) != slots) return error.Corrupt;
+    if (std.mem.readInt(u64, bytes[8..16], .little) != self.used.len) return error.Corrupt;
 
     var cursor: usize = header_size;
     for (&self.entries) |*entry| {
@@ -112,6 +127,7 @@ fn decode(self: *Files, bytes: []const u8) !void {
         const path = bytes[cursor + 1 ..][0..len];
         const size_at = cursor + 1 + max_name;
         if (!std.mem.allEqual(u8, bytes[cursor + 1 + len .. size_at], 0)) return error.Corrupt;
+
         const size = std.mem.readInt(u64, bytes[size_at..][0..8], .little);
         cursor += entry_size;
 
@@ -119,13 +135,16 @@ fn decode(self: *Files, bytes: []const u8) !void {
             if (size != 0) return error.Corrupt;
             continue;
         }
-        if (std.mem.findScalar(u8, path, 0) != null or self.exists(path)) return error.Corrupt;
+        if (std.mem.findScalar(u8, path, 0) != null) return error.Corrupt;
+        if (self.exists(path)) return error.Corrupt;
+
         entry.len = len;
         @memcpy(entry.name[0..len], path);
         entry.size = size;
 
         const count = blockCount(size);
         if (count > self.free_count) return error.Corrupt;
+
         for (try entry.blocks.addManyAsSlice(self.remote.allocator, count)) |*id| {
             id.* = std.mem.readInt(u32, bytes[cursor..][0..4], .little);
             if (id.* >= self.used.len or self.used[id.*]) return error.Corrupt;
@@ -133,7 +152,9 @@ fn decode(self: *Files, bytes: []const u8) !void {
             cursor += 4;
         }
         self.free_count -= count;
+        std.debug.assert(entry.blocks.items.len == blockCount(entry.size));
     }
+
     if (!std.mem.allEqual(u8, bytes[cursor..end], 0)) return error.Corrupt;
     self.metadata_end = cursor;
 }
@@ -177,12 +198,16 @@ fn stageBlock(self: *Files, id: u32, data: ?*const Block) !void {
     if (self.staged_order.items.len >= max_staged_blocks) {
         try self.flushStaged();
     }
+
     try self.staged_order.ensureUnusedCapacity(allocator, 1);
     try self.staged.put(allocator, id, value);
     self.staged_order.appendAssumeCapacity(id);
+    std.debug.assert(self.staged_order.items.len == self.staged.count());
+    std.debug.assert(self.staged_order.items.len <= max_staged_blocks);
 }
 
 fn flushStaged(self: *Files) !void {
+    std.debug.assert(self.staged_order.items.len == self.staged.count());
     if (self.staged_order.items.len == 0) return;
 
     errdefer self.failed = true;
@@ -194,8 +219,10 @@ fn flushStaged(self: *Files) !void {
             _ = try self.remote.discard(id);
         }
     }
+
     self.staged.clearRetainingCapacity();
     self.staged_order.clearRetainingCapacity();
+    std.debug.assert(self.staged.count() == 0);
 }
 
 fn persist(self: *Files) !void {
@@ -263,15 +290,16 @@ pub fn exists(self: *const Files, name: []const u8) bool {
     return self.find(name) != null;
 }
 
-pub fn open(self: *Files, name: []const u8, create: bool) !Handle {
+pub fn open(self: *Files, name: []const u8, mode: OpenMode) !Handle {
     if (self.failed) return error.RecoveryRequired;
-    if (name.len == 0 or name.len > max_name or std.mem.findScalar(u8, name, 0) != null)
-        return error.InvalidName;
+    if (name.len == 0 or name.len > max_name) return error.InvalidName;
+    if (std.mem.findScalar(u8, name, 0) != null) return error.InvalidName;
     if (self.find(name)) |handle| return handle;
-    if (!create) return error.FileNotFound;
+    if (mode == .existing) return error.FileNotFound;
 
     for (&self.entries, 0..) |*entry, i| {
         if (entry.len != 0 or entry.open_count != 0) continue;
+
         entry.len = @intCast(name.len);
         entry.unlinked = false;
         entry.generation +%= 1;
@@ -279,21 +307,24 @@ pub fn open(self: *Files, name: []const u8, create: bool) !Handle {
         self.dirty = true;
         return @intCast(i);
     }
+
     return error.NoSpaceLeft;
 }
 
 pub fn acquireHandle(self: *Files, handle: Handle) u32 {
+    std.debug.assert(handle < slots);
     const entry = &self.entries[handle];
     entry.open_count += 1;
     return entry.generation;
 }
 
-pub fn releaseHandle(self: *Files, handle: Handle, generation: u32, delete_on_close: bool) !void {
+pub fn releaseHandle(self: *Files, handle: Handle, generation: u32, mode: ReleaseMode) !void {
+    std.debug.assert(handle < slots);
     const entry = &self.entries[handle];
     if (entry.generation != generation or entry.open_count == 0) return;
 
     entry.open_count -= 1;
-    if (delete_on_close) entry.unlinked = true;
+    if (mode == .delete_on_close) entry.unlinked = true;
 
     if (entry.open_count == 0 and entry.unlinked and !self.failed) {
         try self.truncate(handle, 0);
@@ -304,12 +335,17 @@ pub fn releaseHandle(self: *Files, handle: Handle, generation: u32, delete_on_cl
 }
 
 pub fn fileSize(self: *const Files, handle: Handle) u64 {
+    std.debug.assert(handle < slots);
     return self.entries[handle].size;
 }
 
 pub fn read(self: *Files, handle: Handle, offset: u64, dest: []u8) !usize {
     if (self.failed) return error.RecoveryRequired;
+    std.debug.assert(handle < slots);
+
     const entry = &self.entries[handle];
+    std.debug.assert(entry.blocks.items.len == blockCount(entry.size));
+
     const len = @min(dest.len, entry.size -| offset);
     @memset(dest[len..], 0);
 
@@ -323,12 +359,14 @@ pub fn read(self: *Files, handle: Handle, offset: u64, dest: []u8) !usize {
         @memcpy(dest[done..][0..n], block[start..][0..n]);
         done += n;
     }
+
     return len;
 }
 
 fn grow(self: *Files, entry: *Entry, size: u64, zero_blocks: usize) !void {
     const needed = blockCount(size) - entry.blocks.items.len;
     if (needed > self.free_count) return error.NoSpaceLeft;
+
     try entry.blocks.ensureUnusedCapacity(self.remote.allocator, needed);
 
     errdefer self.failed = true;
@@ -337,20 +375,26 @@ fn grow(self: *Files, entry: *Entry, size: u64, zero_blocks: usize) !void {
         if (entry.blocks.items.len < zero_blocks) {
             var block: Block = undefined;
             try self.readBlock(@intCast(self.next_free), &block);
-            if (!std.mem.allEqual(u8, &block, 0)) try self.stageBlock(@intCast(self.next_free), null);
+            if (!std.mem.allEqual(u8, &block, 0)) {
+                try self.stageBlock(@intCast(self.next_free), null);
+            }
         }
         self.used[self.next_free] = true;
         entry.blocks.appendAssumeCapacity(@intCast(self.next_free));
         self.next_free += 1;
     }
+
     self.free_count -= needed;
     entry.size = size;
     self.dirty = true;
+    std.debug.assert(entry.blocks.items.len == blockCount(entry.size));
 }
 
 pub fn write(self: *Files, handle: Handle, offset: u64, src: []const u8) !void {
     if (self.failed) return error.RecoveryRequired;
+    std.debug.assert(handle < slots);
     if (src.len == 0) return;
+
     const end = std.math.add(u64, offset, src.len) catch return error.OutOfBounds;
     const entry = &self.entries[handle];
     const previous_blocks = entry.blocks.items.len;
@@ -382,6 +426,8 @@ pub fn write(self: *Files, handle: Handle, offset: u64, src: []const u8) !void {
 
 pub fn truncate(self: *Files, handle: Handle, size: u64) !void {
     if (self.failed) return error.RecoveryRequired;
+    std.debug.assert(handle < slots);
+
     const entry = &self.entries[handle];
     if (size >= entry.size) return self.grow(entry, size, blockCount(size));
 
@@ -401,13 +447,17 @@ pub fn truncate(self: *Files, handle: Handle, size: u64) !void {
         self.next_free = @min(self.next_free, id);
         self.free_count += 1;
     }
+
     entry.blocks.shrinkRetainingCapacity(keep);
     entry.size = size;
     self.dirty = true;
+    std.debug.assert(entry.blocks.items.len == blockCount(entry.size));
+    std.debug.assert(self.free_count <= self.used.len);
 }
 
-pub fn delete(self: *Files, name: []const u8, sync_dir: bool) !void {
+pub fn delete(self: *Files, name: []const u8, sync_mode: DeleteSync) !void {
     if (self.failed) return error.RecoveryRequired;
+
     const handle = self.find(name) orelse return error.FileNotFound;
     const entry = &self.entries[handle];
     if (entry.open_count > 0) {
@@ -419,7 +469,7 @@ pub fn delete(self: *Files, name: []const u8, sync_dir: bool) !void {
     }
     self.dirty = true;
 
-    if (sync_dir) try self.sync();
+    if (sync_mode == .sync_dir) try self.sync();
 }
 
 pub fn sync(self: *Files) !void {

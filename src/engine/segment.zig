@@ -125,21 +125,43 @@ fn append(self: *Segment, record: Record) !Location {
     const remaining = self.lab.geometry.segment_max_bytes - self.offset;
     if (self.state == .sealed or remaining < bytes.len + Record.seal_size) try self.rotate();
 
-    const location: Location = .{ .segment_id = self.id, .offset = self.offset, .sequence = record.sequence };
+    const location: Location = .{
+        .segment_id = self.id,
+        .offset = self.offset,
+        .sequence = record.sequence,
+    };
     errdefer self.state = .recovery_required;
     try storage.writeAll(self.file, bytes, self.offset);
 
     self.summary.add(record.sequence, bytes);
     self.offset += bytes.len;
+    std.debug.assert(self.offset + Record.seal_size <= self.lab.geometry.segment_max_bytes);
     return location;
 }
 
-pub fn appendWrite(self: *Segment, sequence: types.Sequence, block_id: types.BlockId, data: *const types.Block) !Location {
-    return self.append(.{ .sequence = sequence, .block_id = block_id, .payload = .{ .write = data } });
+pub fn appendWrite(
+    self: *Segment,
+    sequence: types.Sequence,
+    block_id: types.BlockId,
+    data: *const types.Block,
+) !Location {
+    return self.append(.{
+        .sequence = sequence,
+        .block_id = block_id,
+        .payload = .{ .write = data },
+    });
 }
 
-pub fn appendDiscard(self: *Segment, sequence: types.Sequence, block_id: types.BlockId) !Location {
-    return self.append(.{ .sequence = sequence, .block_id = block_id, .payload = .discard });
+pub fn appendDiscard(
+    self: *Segment,
+    sequence: types.Sequence,
+    block_id: types.BlockId,
+) !Location {
+    return self.append(.{
+        .sequence = sequence,
+        .block_id = block_id,
+        .payload = .discard,
+    });
 }
 
 fn openExisting(storage: Storage, id: types.SegmentId) !Storage.File {
@@ -162,10 +184,14 @@ pub const BlockReader = struct {
         try self.lab.storage.closeFile(file);
     }
 
-    pub fn read(self: *BlockReader, block_id: types.BlockId, location: Location) !*const types.Block {
+    pub fn read(
+        self: *BlockReader,
+        block_id: types.BlockId,
+        location: Location,
+    ) !*const types.Block {
         const storage = try self.lab.lockedStorage();
-        if (block_id.value >= self.lab.geometry.block_count or
-            !location.valid(self.lab.geometry.segment_max_bytes)) return error.Corrupt;
+        if (block_id.value >= self.lab.geometry.block_count) return error.Corrupt;
+        if (!location.valid(self.lab.geometry.segment_max_bytes)) return error.Corrupt;
 
         if (self.file == null or self.id.value != location.segment_id.value) {
             try self.close();
@@ -176,10 +202,15 @@ pub const BlockReader = struct {
         return self.readFromOpen(self.file.?, block_id, location);
     }
 
-    pub fn readFromOpen(self: *BlockReader, file: Storage.File, block_id: types.BlockId, location: Location) !*const types.Block {
+    pub fn readFromOpen(
+        self: *BlockReader,
+        file: Storage.File,
+        block_id: types.BlockId,
+        location: Location,
+    ) !*const types.Block {
         const storage = try self.lab.lockedStorage();
-        if (block_id.value >= self.lab.geometry.block_count or
-            !location.valid(self.lab.geometry.segment_max_bytes)) return error.Corrupt;
+        if (block_id.value >= self.lab.geometry.block_count) return error.Corrupt;
+        if (!location.valid(self.lab.geometry.segment_max_bytes)) return error.Corrupt;
 
         storage.readExact(file, &self.buffer, location.offset) catch |err| switch (err) {
             error.Truncated => return error.Corrupt,
@@ -187,8 +218,9 @@ pub const BlockReader = struct {
         };
 
         const record = try Record.decode(&self.buffer);
-        if (record.payload != .write or record.sequence.value != location.sequence.value or
-            record.block_id.value != block_id.value) return error.Corrupt;
+        if (record.payload != .write) return error.Corrupt;
+        if (record.sequence.value != location.sequence.value) return error.Corrupt;
+        if (record.block_id.value != block_id.value) return error.Corrupt;
 
         return record.payload.write;
     }
@@ -216,7 +248,13 @@ pub fn readBlock(
 ) !void {
     var reader: BlockReader = .{ .lab = lab };
     errdefer reader.close() catch {};
-    const data = try reader.read(expected_block_id, .{ .segment_id = id, .offset = offset, .sequence = expected_seq });
+
+    const location: Location = .{
+        .segment_id = id,
+        .offset = offset,
+        .sequence = expected_seq,
+    };
+    const data = try reader.read(expected_block_id, location);
     try reader.close();
     out.* = data.*;
 }
@@ -298,9 +336,11 @@ pub const Scanner = struct {
                 self.sealed = true;
             },
             .write, .discard => {
-                if (record.block_id.value >= self.lab.geometry.block_count or
-                    record.sequence.value <= self.summary.last.value or
-                    end > self.lab.geometry.segment_max_bytes - Record.seal_size) return error.Corrupt;
+                if (record.block_id.value >= self.lab.geometry.block_count) return error.Corrupt;
+                if (record.sequence.value <= self.summary.last.value) return error.Corrupt;
+                if (end > self.lab.geometry.segment_max_bytes - Record.seal_size) {
+                    return error.Corrupt;
+                }
 
                 self.summary.add(record.sequence, bytes);
             },

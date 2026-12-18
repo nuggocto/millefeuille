@@ -56,7 +56,7 @@ const JournalProbe = struct {
         defer files.deinit();
 
         var page: mf.Remote.Block = undefined;
-        _ = try files.read(try files.open("db", false), 4096, &page);
+        _ = try files.read(try files.open("db", .existing), 4096, &page);
         const changed = !std.mem.eql(u8, &page, &self.original);
         if (!files.exists("db-journal")) {
             try testing.expect(changed and self.database_synced);
@@ -65,7 +65,7 @@ const JournalProbe = struct {
             return;
         }
 
-        const journal = try files.open("db-journal", false);
+        const journal = try files.open("db-journal", .existing);
         var magic: [8]u8 = undefined;
         _ = try files.read(journal, 0, &magic);
         const hot = std.mem.eql(u8, &magic, &.{ 0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7 });
@@ -94,7 +94,7 @@ fn rollbackProbe(interrupt: bool) !u64 {
 
         var probe = JournalProbe{ .mock = &mock, .remote = remote, .original = undefined, .interrupt = interrupt };
         const files = &session.vfs.files;
-        _ = try files.read(try files.open("db", false), 4096, &probe.original);
+        _ = try files.read(try files.open("db", .existing), 4096, &probe.original);
         probe.arm();
 
         const before = remote.stats.batches;
@@ -247,8 +247,8 @@ test "unaligned writes preserve neighbors and freed blocks and partial tails rea
         var files = try Vfs.Files.init(remote);
         defer files.deinit();
 
-        const db = try files.open("db", true);
-        const journal = try files.open("db-journal", true);
+        const db = try files.open("db", .create);
+        const journal = try files.open("db-journal", .create);
         try files.write(db, 4094, "abcdef");
         try files.write(db, 4095, "12");
         try files.write(journal, 0, "private");
@@ -261,8 +261,8 @@ test "unaligned writes preserve neighbors and freed blocks and partial tails rea
 
         try files.truncate(db, 4095);
         try files.truncate(db, 4102);
-        try files.delete("db-journal", true);
-        const other = try files.open("other", true);
+        try files.delete("db-journal", .sync_dir);
+        const other = try files.open("other", .create);
         try files.write(other, 7, "x");
         try files.sync();
     }
@@ -275,11 +275,11 @@ test "unaligned writes preserve neighbors and freed blocks and partial tails rea
     try testing.expect(!files.exists("db-journal"));
 
     var buf: [8]u8 = undefined;
-    const db = try files.open("db", false);
+    const db = try files.open("db", .existing);
     try testing.expectEqual(4102, files.fileSize(db));
     try testing.expectEqual(8, try files.read(db, 4094, &buf));
     try testing.expectEqualSlices(u8, "a" ++ "\x00\x00\x00\x00\x00\x00\x00", &buf);
-    try testing.expectEqual(8, try files.read(try files.open("other", false), 0, &buf));
+    try testing.expectEqual(8, try files.read(try files.open("other", .existing), 0, &buf));
     try testing.expectEqualSlices(u8, "\x00\x00\x00\x00\x00\x00\x00" ++ "x", &buf);
 }
 
@@ -297,9 +297,9 @@ test "a small write budget covers changed directory blocks and recovery clears o
         var files = try Vfs.Files.init(remote);
         defer files.deinit();
 
-        const db = try files.open("db", true);
+        const db = try files.open("db", .create);
         try files.truncate(db, 950 * 4096);
-        const journal = try files.open("db-journal", true);
+        const journal = try files.open("db-journal", .create);
         try files.write(journal, 0, "saved");
         try files.sync();
     }
@@ -311,7 +311,7 @@ test "a small write budget covers changed directory blocks and recovery clears o
         var files = try Vfs.Files.init(remote);
         defer files.deinit();
 
-        const db = try files.open("db", false);
+        const db = try files.open("db", .existing);
         try testing.expectEqual(950 * 4096, files.fileSize(db));
         try files.truncate(db, 4096);
         try files.sync();
@@ -322,9 +322,9 @@ test "a small write budget covers changed directory blocks and recovery clears o
     var files = try Vfs.Files.init(remote);
     defer files.deinit();
 
-    try testing.expectEqual(4096, files.fileSize(try files.open("db", false)));
+    try testing.expectEqual(4096, files.fileSize(try files.open("db", .existing)));
     var buf: [5]u8 = undefined;
-    try testing.expectEqual(buf.len, try files.read(try files.open("db-journal", false), 0, &buf));
+    try testing.expectEqual(buf.len, try files.read(try files.open("db-journal", .existing), 0, &buf));
     try testing.expectEqualStrings("saved", &buf);
 }
 
@@ -338,7 +338,7 @@ test "metadata damage and duplicate block references fail closed even with a val
             defer remote.abandon();
             var files = try Vfs.Files.init(remote);
             defer files.deinit();
-            try files.write(try files.open("db", true), 4096, "x");
+            try files.write(try files.open("db", .create), 4096, "x");
             try files.sync();
 
             var block: mf.Remote.Block = undefined;
@@ -421,7 +421,7 @@ test "a clean remote close before the first file sync leaves a valid empty catal
         errdefer remote.abandon();
         var files = try Vfs.Files.init(remote);
         defer files.deinit();
-        try files.write(try files.open("db", true), 0, "unsynced");
+        try files.write(try files.open("db", .create), 0, "unsynced");
     }
     try remote.close();
 
@@ -429,9 +429,9 @@ test "a clean remote close before the first file sync leaves a valid empty catal
     defer fresh.abandon();
     var files = try Vfs.Files.init(fresh);
     defer files.deinit();
-    try testing.expectError(error.FileNotFound, files.open("db", false));
+    try testing.expectError(error.FileNotFound, files.open("db", .existing));
 
-    const other = try files.open("other", true);
+    const other = try files.open("other", .create);
     try files.write(other, 7, "x");
     var bytes: [8]u8 = undefined;
     try testing.expectEqual(bytes.len, try files.read(other, 0, &bytes));

@@ -14,6 +14,8 @@ pub const Config = struct {
 };
 
 const Cache = struct {
+    const InstallMode = enum { clean, dirty };
+
     const Slot = struct {
         node: std.DoublyLinkedList.Node,
         id: u64,
@@ -66,11 +68,18 @@ const Cache = struct {
         self.lru.append(&slot.node);
     }
 
-    fn install(self: *Cache, id: u64, entry: *?*Slot, data: *const Block, dirty: bool, evictions: *u64) !void {
+    fn install(
+        self: *Cache,
+        id: u64,
+        entry: *?*Slot,
+        data: *const Block,
+        mode: InstallMode,
+        evictions: *u64,
+    ) !void {
         if (entry.*) |slot| {
             self.promote(slot);
             slot.data = data.*;
-            if (dirty) slot.dirty = true;
+            if (mode == .dirty) slot.dirty = true;
             return;
         }
 
@@ -80,7 +89,8 @@ const Cache = struct {
         } else blk: {
             const victim: *Slot = @fieldParentPtr("node", self.lru.first.?);
             if (victim.dirty) {
-                try self.spill.writePositionalAll(self.io, &victim.data, victim.id * @sizeOf(Block));
+                const offset = victim.id * @sizeOf(Block);
+                try self.spill.writePositionalAll(self.io, &victim.data, offset);
             }
 
             self.live.getPtr(victim.id).?.* = null;
@@ -90,15 +100,17 @@ const Cache = struct {
         };
 
         slot.id = id;
-        slot.dirty = dirty;
+        slot.dirty = mode == .dirty;
         slot.data = data.*;
         self.lru.append(&slot.node);
         entry.* = slot;
+        std.debug.assert(self.resident <= self.slots.len);
     }
 
     fn remove(self: *Cache, id: u64) bool {
         const entry = self.live.fetchRemove(id) orelse return false;
         if (entry.value) |slot| {
+            std.debug.assert(self.resident > 0);
             self.lru.remove(&slot.node);
             self.free.append(&slot.node);
             self.resident -= 1;
@@ -144,12 +156,17 @@ pub fn init(allocator: Allocator, block_count: u64, config: Config) !BlockTree {
     var dirty = try std.DynamicBitSetUnmanaged.initEmpty(allocator, page_count);
     errdefer dirty.deinit(allocator);
 
+    const cache = if (config.cache_blocks) |limit|
+        try Cache.init(allocator, config.io, @min(limit, block_count), config.spill_dir)
+    else
+        null;
+
     return .{
         .allocator = allocator,
         .block_count = block_count,
         .page_digests = pages,
         .dirty_pages = dirty,
-        .cache = if (config.cache_blocks) |limit| try Cache.init(allocator, config.io, @min(limit, block_count), config.spill_dir) else null,
+        .cache = cache,
         .zero_block_digest = zero_block,
         .zero_page_digest = zero_page,
         .zero_last_digest = pages[page_count - 1],
@@ -200,7 +217,7 @@ pub fn read(self: *BlockTree, block_id: u64, out: *Block) !void {
     } else {
         self.cache_misses += 1;
         try self.readSpill(block_id, out);
-        try cache.install(block_id, entry, out, false, &self.cache_evictions);
+        try cache.install(block_id, entry, out, .clean, &self.cache_evictions);
     }
 }
 
@@ -210,7 +227,7 @@ fn store(self: *BlockTree, id: u64, data: *const Block) !bool {
         if (!entry.found_existing) entry.value_ptr.* = null;
         errdefer if (!entry.found_existing) cache.live.removeByPtr(entry.key_ptr);
 
-        try cache.install(id, entry.value_ptr, data, true, &self.cache_evictions);
+        try cache.install(id, entry.value_ptr, data, .dirty, &self.cache_evictions);
         return !entry.found_existing;
     }
 
@@ -231,6 +248,9 @@ pub fn set(self: *BlockTree, block_id: u64, data: *const Block) !void {
     const leaves = entry.value_ptr;
     if (!entry.found_existing) leaves.* = .{ .hashes = @splat(self.zero_block_digest) };
     if (inserted) leaves.live_count += 1;
+    std.debug.assert(leaves.live_count <= page_blocks);
+    std.debug.assert(self.liveCount() <= self.block_count);
+    std.debug.assert(self.residentCount() <= self.liveCount());
 
     leaves.hashes[block_id % page_blocks] = Format.digest(data);
     self.dirty_pages.set(page);
@@ -238,11 +258,15 @@ pub fn set(self: *BlockTree, block_id: u64, data: *const Block) !void {
 
 pub fn clear(self: *BlockTree, block_id: u64) void {
     std.debug.assert(block_id < self.block_count);
-    const removed = if (self.cache) |*cache| cache.remove(block_id) else self.blocks.remove(block_id);
+    const removed = if (self.cache) |*cache|
+        cache.remove(block_id)
+    else
+        self.blocks.remove(block_id);
     if (!removed) return;
 
     const page = block_id / page_blocks;
     const leaves = self.leaf_pages.getPtr(page).?;
+    std.debug.assert(leaves.live_count > 0);
     leaves.live_count -= 1;
     if (leaves.live_count == 0) {
         _ = self.leaf_pages.remove(page);
@@ -253,8 +277,10 @@ pub fn clear(self: *BlockTree, block_id: u64) void {
 }
 
 fn pageDigest(self: *const BlockTree, page: usize) Digest {
-    const leaves = self.leaf_pages.getPtr(page) orelse
-        return if (page == self.page_digests.len - 1) self.zero_last_digest else self.zero_page_digest;
+    const leaves = self.leaf_pages.getPtr(page) orelse {
+        const is_last = page == self.page_digests.len - 1;
+        return if (is_last) self.zero_last_digest else self.zero_page_digest;
+    };
 
     const len = @min(page_blocks, self.block_count - page * page_blocks);
     return Format.digest(std.mem.sliceAsBytes(leaves.hashes[0..len]));

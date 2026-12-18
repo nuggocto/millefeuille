@@ -9,6 +9,12 @@ pub const max_payload = 8 + types.block_size;
 pub const Header = [header_size]u8;
 pub const Buffer = [header_size + max_payload]u8;
 
+comptime {
+    std.debug.assert(header_size == 28);
+    std.debug.assert(max_payload == 8 + 4096);
+    std.debug.assert(Status.size == 128);
+}
+
 pub const Op = enum(u8) {
     read = 1,
     write = 2,
@@ -197,19 +203,31 @@ pub const Status = struct {
             .read_pins = get32(bytes[124..128]),
         };
 
-        if (result.snapshot_count > types.max_snapshots or result.durable_seq > result.os_written_seq or
-            result.os_written_seq > result.accepted_seq or result.checkpoint_seq > result.durable_seq or
-            (result.checkpoint_id == 0 and result.checkpoint_seq != 0)) return error.InvalidFrame;
+        if (result.snapshot_count > types.max_snapshots) return error.InvalidFrame;
+        if (result.durable_seq > result.os_written_seq) return error.InvalidFrame;
+        if (result.os_written_seq > result.accepted_seq) return error.InvalidFrame;
+        if (result.checkpoint_seq > result.durable_seq) return error.InvalidFrame;
+        if (result.checkpoint_id == 0 and result.checkpoint_seq != 0) return error.InvalidFrame;
 
-        if (result.block_count == 0 or result.block_count > std.math.maxInt(u64) / types.block_size or
-            result.first_segment_id > result.last_segment_id or result.last_segment_id == 0) return error.InvalidFrame;
-
-        if (result.compaction_cursor > result.compaction_candidates or result.compaction_candidates > result.block_count)
+        if (result.block_count == 0) return error.InvalidFrame;
+        if (result.block_count > std.math.maxInt(u64) / types.block_size) {
             return error.InvalidFrame;
+        }
+        if (result.first_segment_id > result.last_segment_id or result.last_segment_id == 0) {
+            return error.InvalidFrame;
+        }
+
+        if (result.compaction_cursor > result.compaction_candidates) return error.InvalidFrame;
+        if (result.compaction_candidates > result.block_count) return error.InvalidFrame;
         if (result.compaction_active) {
-            if (result.compaction_source_segment == 0 or result.compaction_source_segment >= result.last_segment_id or
-                result.compaction_candidates == 0) return error.InvalidFrame;
-        } else if (result.compaction_source_segment != 0 or result.compaction_candidates != 0) return error.InvalidFrame;
+            if (result.compaction_source_segment == 0) return error.InvalidFrame;
+            if (result.compaction_source_segment >= result.last_segment_id) {
+                return error.InvalidFrame;
+            }
+            if (result.compaction_candidates == 0) return error.InvalidFrame;
+        } else if (result.compaction_source_segment != 0 or result.compaction_candidates != 0) {
+            return error.InvalidFrame;
+        }
 
         return result;
     }

@@ -40,6 +40,15 @@ pub const Stats = struct {
 
 pub const Status = enum { active, recovery_required, fenced };
 
+const AcquireMode = enum { normal, takeover };
+const ReplayMode = enum { foreground, background };
+const StopMode = enum { drain, abandon };
+
+const FlushOptions = struct {
+    swap_only: bool = false,
+    allow_compaction: bool = true,
+};
+
 const ReadyBase = struct {
     base_seq: u64,
     base_ref: Format.Ref,
@@ -74,9 +83,9 @@ status: Status = .active,
 stats: Stats = .{},
 
 fn init(allocator: Allocator, store: RemoteStore, config: Config) !*Remote {
-    if (config.block_count == 0 or config.compact_after_deltas == 0 or
-        config.max_unacked_bytes < @sizeOf(Block))
-        return error.InvalidConfig;
+    if (config.block_count == 0) return error.InvalidConfig;
+    if (config.compact_after_deltas == 0) return error.InvalidConfig;
+    if (config.max_unacked_bytes < @sizeOf(Block)) return error.InvalidConfig;
 
     const self = try allocator.create(Remote);
     errdefer allocator.destroy(self);
@@ -95,6 +104,7 @@ fn init(allocator: Allocator, store: RemoteStore, config: Config) !*Remote {
             .logical_digest = @splat(0),
         },
     };
+
     return self;
 }
 
@@ -110,38 +120,47 @@ pub fn create(allocator: Allocator, store: RemoteStore, config: Config) !*Remote
         .owner_id = config.owner_id,
         .logical_digest = self.logicalDigest(),
     };
+
     const bytes = try self.head.encode(allocator);
     defer allocator.free(bytes);
 
     self.head_etag = try store.putConditional(allocator, "head", bytes, .if_absent);
+    std.debug.assert(self.head.write_epoch == 1);
+    std.debug.assert(self.durable_seq == self.accepted_seq);
     return self;
 }
 
 pub fn open(allocator: Allocator, store: RemoteStore, config: Config) !*Remote {
-    return acquire(allocator, store, config, false);
+    return acquire(allocator, store, config, .normal);
 }
 
 pub fn takeover(allocator: Allocator, store: RemoteStore, config: Config) !*Remote {
-    return acquire(allocator, store, config, true);
+    return acquire(allocator, store, config, .takeover);
 }
 
-fn acquire(allocator: Allocator, store: RemoteStore, config: Config, force: bool) !*Remote {
+fn acquire(
+    allocator: Allocator,
+    store: RemoteStore,
+    config: Config,
+    mode: AcquireMode,
+) !*Remote {
     const current = try store.getWithEtag(allocator, "head");
     defer current.deinit(allocator);
 
     var prior = try Format.Head.decode(allocator, current.data);
     defer prior.deinit(allocator);
 
-    if (prior.volume_id != config.volume_id or prior.block_count != config.block_count) return error.VolumeMismatch;
-    if (prior.state == .occupied and !force) return error.HeadOccupied;
+    if (prior.volume_id != config.volume_id) return error.VolumeMismatch;
+    if (prior.block_count != config.block_count) return error.VolumeMismatch;
+    if (prior.state == .occupied and mode == .normal) return error.HeadOccupied;
     if (prior.write_epoch == std.math.maxInt(u64)) return error.EpochExhausted;
 
     const self = try init(allocator, store, config);
     errdefer self.abandon();
 
     self.stats.cold_start_gets = 1;
-    if (!force) {
-        try self.replay(&prior, &self.tree, false);
+    if (mode == .normal) {
+        try self.replay(&prior, &self.tree, .foreground);
     }
 
     self.head = prior;
@@ -152,14 +171,24 @@ fn acquire(allocator: Allocator, store: RemoteStore, config: Config, force: bool
 
     const bytes = try self.head.encode(allocator);
     defer allocator.free(bytes);
-    self.head_etag = try store.putConditional(allocator, "head", bytes, .{ .if_match = current.etag });
 
-    if (force) {
-        try self.replay(&self.head, &self.tree, false);
+    self.head_etag = try store.putConditional(
+        allocator,
+        "head",
+        bytes,
+        .{ .if_match = current.etag },
+    );
+
+    if (mode == .takeover) {
+        try self.replay(&self.head, &self.tree, .foreground);
     }
+
     self.updateCacheStats();
     self.accepted_seq = self.head.commit_seq;
     self.durable_seq = self.head.commit_seq;
+    std.debug.assert(self.head.state == .occupied);
+    std.debug.assert(self.head.write_epoch >= self.head.commit_epoch);
+    std.debug.assert(self.durable_seq == self.accepted_seq);
     return self;
 }
 
@@ -170,12 +199,21 @@ fn required(self: *Remote, key: []const u8) anyerror!RemoteStore.Object {
     };
 }
 
-fn replay(self: *Remote, head: *const Format.Head, tree: *BlockTree, background: bool) !void {
+fn replay(
+    self: *Remote,
+    head: *const Format.Head,
+    tree: *BlockTree,
+    mode: ReplayMode,
+) !void {
+    const background = mode == .background;
     var epoch: u64 = 0;
+
     if (head.base_ref) |base| {
         if (!background) self.stats.cold_start_gets += 1;
+
         const object = try self.required(base.key.slice());
         defer object.deinit(self.allocator);
+
         epoch = try Format.applyBase(object.data, head, tree);
     }
 
@@ -199,12 +237,15 @@ fn replay(self: *Remote, head: *const Format.Head, tree: *BlockTree, background:
                 wave_len += 1;
             }
         }
+        std.debug.assert(wave_len >= 1);
 
         if (wave_len == 1) {
             const delta = &head.deltas[index];
             if (!background) self.stats.cold_start_gets += 1;
+
             const object = try self.required(delta.payload.external.key.slice());
             defer object.deinit(self.allocator);
+
             epoch = try Format.applyDelta(object.data, head, delta, epoch, tree);
             index += 1;
             continue;
@@ -234,7 +275,9 @@ fn replay(self: *Remote, head: *const Format.Head, tree: *BlockTree, background:
 
             const delta = &head.deltas[index];
             switch (delta.payload) {
-                .inline_data => |bytes| epoch = try Format.applyDelta(bytes, head, delta, epoch, tree),
+                .inline_data => |bytes| {
+                    epoch = try Format.applyDelta(bytes, head, delta, epoch, tree);
+                },
                 .external => |ref| {
                     if (!background) self.stats.cold_start_gets += 1;
 
@@ -250,16 +293,18 @@ fn replay(self: *Remote, head: *const Format.Head, tree: *BlockTree, background:
                 },
             }
         }
+        std.debug.assert(ext_pos == wave_len);
     }
 
-    if (epoch != head.commit_epoch or !std.mem.eql(u8, &tree.logicalDigest(), &head.logical_digest))
-        return error.Corrupt;
+    if (epoch != head.commit_epoch) return error.Corrupt;
+    if (!std.mem.eql(u8, &tree.logicalDigest(), &head.logical_digest)) return error.Corrupt;
 }
 
 fn compactionDue(deltas: []const Format.Delta, threshold: usize, inline_cap: usize) bool {
     var external: usize = 0;
     var inline_count: usize = 0;
     var inline_bytes: usize = 0;
+
     for (deltas) |delta| {
         switch (delta.payload) {
             .external => external += 1,
@@ -269,18 +314,27 @@ fn compactionDue(deltas: []const Format.Delta, threshold: usize, inline_cap: usi
             },
         }
     }
-    if (inline_cap > 0 and inline_count >= 2 and inline_bytes >= inline_cap * 3 / 4) return true;
+
+    if (inline_cap > 0 and inline_count >= 2 and inline_bytes >= inline_cap * 3 / 4) {
+        return true;
+    }
     if (deltas.len < threshold) return false;
     return deltas.len >= threshold *| 4 or external >= threshold;
 }
 
 fn startCompaction(self: *Remote) !void {
-    if (!self.config.async_compaction or self.stopping or self.status != .active or
-        self.compacting or self.ready_base != null) return;
+    if (!self.config.async_compaction or self.stopping or self.status != .active) return;
+    if (self.compacting or self.ready_base != null) return;
 
-    if (!compactionDue(self.head.deltas, self.config.compact_after_deltas, self.config.max_inline_head_bytes)) return;
+    const due = compactionDue(
+        self.head.deltas,
+        self.config.compact_after_deltas,
+        self.config.max_inline_head_bytes,
+    );
+    if (!due) return;
 
     self.joinWorker();
+
     const snapshot = try self.head.clone(self.allocator);
     errdefer snapshot.deinit(self.allocator);
 
@@ -303,21 +357,30 @@ fn baseRef(seq: u64, bytes: []const u8) Format.Ref {
 
 fn buildBase(self: *Remote, snapshot: *const Format.Head) !ReadyBase {
     try self.checkCompaction();
-    var tree = try BlockTree.init(self.allocator, snapshot.block_count, self.config.treeConfig(self.store.io));
-    defer tree.deinit();
-    try self.replay(snapshot, &tree, true);
 
+    var tree = try BlockTree.init(
+        self.allocator,
+        snapshot.block_count,
+        self.config.treeConfig(self.store.io),
+    );
+    defer tree.deinit();
+
+    try self.replay(snapshot, &tree, .background);
     try self.checkCompaction();
+
     const bytes = try Format.encodeBase(self.allocator, snapshot, &tree);
     defer self.allocator.free(bytes);
 
     const ref = baseRef(snapshot.commit_seq, bytes);
     try self.checkCompaction();
+
     self.immutable(ref.key.slice(), bytes) catch |err| switch (err) {
         error.ObjectAlreadyExists, error.OutcomeUnknown, error.RequestTimeout => {
             try self.checkCompaction();
+
             const existing = try self.required(ref.key.slice());
             defer existing.deinit(self.allocator);
+
             try ref.verifyBytes(existing.data);
         },
         else => return err,
@@ -363,22 +426,22 @@ fn joinCleaner(self: *Remote) void {
     self.cleaner = null;
 }
 
-fn stopWorker(self: *Remote, abandoning: bool) void {
+fn stopWorker(self: *Remote, mode: StopMode) void {
     const io = self.store.io;
     self.mutex.lockUncancelable(io);
     self.stopping = true;
-    if (abandoning) self.abandoning = true;
+    if (mode == .abandon) self.abandoning = true;
     self.changed.broadcast(io);
     self.mutex.unlock(io);
 
     self.joinWorker();
 }
 
-fn stopCleaner(self: *Remote, abandoning: bool) void {
+fn stopCleaner(self: *Remote, mode: StopMode) void {
     const io = self.store.io;
     self.mutex.lockUncancelable(io);
     self.cleaner_stopping = true;
-    if (abandoning) self.abandoning = true;
+    if (mode == .abandon) self.abandoning = true;
     self.changed.broadcast(io);
     self.mutex.unlock(io);
 
@@ -402,6 +465,7 @@ fn cleanLoop(self: *Remote) void {
     defer self.mutex.unlock(io);
 
     while (true) {
+        std.debug.assert(self.clean_head <= self.clean_queue.items.len);
         while (self.clean_head == self.clean_queue.items.len) {
             if (self.cleaner_stopping or self.abandoning) return;
             self.changed.waitUncancelable(io, &self.mutex);
@@ -412,10 +476,16 @@ fn cleanLoop(self: *Remote) void {
         self.clean_head += 1;
         const remaining = self.clean_queue.items[self.clean_head..];
         if (self.clean_head >= remaining.len) {
-            std.mem.copyForwards(Format.Key, self.clean_queue.items[0..remaining.len], remaining);
+            std.mem.copyForwards(
+                Format.Key,
+                self.clean_queue.items[0..remaining.len],
+                remaining,
+            );
             self.clean_queue.shrinkRetainingCapacity(remaining.len);
             self.clean_head = 0;
         }
+        std.debug.assert(self.clean_head <= self.clean_queue.items.len);
+
         self.deleting = true;
         self.mutex.unlock(io);
 
@@ -455,8 +525,8 @@ fn deleteObject(self: *Remote, key: Format.Key) void {
 }
 
 pub fn abandon(self: *Remote) void {
-    self.stopWorker(true);
-    self.stopCleaner(true);
+    self.stopWorker(.abandon);
+    self.stopCleaner(.abandon);
     self.destroy();
 }
 
@@ -471,17 +541,21 @@ fn destroy(self: *Remote) void {
 
 pub fn close(self: *Remote) !void {
     defer self.destroy();
-    defer self.stopCleaner(true);
+    defer self.stopCleaner(.abandon);
     defer if (self.ready_base) |base| self.store.delete(base.base_ref.key.slice()) catch {};
 
     {
-        defer self.stopWorker(false);
+        defer self.stopWorker(.drain);
         if (self.status != .active) return;
-        if (self.accepted_seq != self.durable_seq) _ = try self.flushBatch(false, false);
+        if (self.accepted_seq != self.durable_seq) {
+            _ = try self.flushBatch(.{ .swap_only = false, .allow_compaction = false });
+        }
     }
 
-    if (self.ready_base != null) _ = try self.flushBatch(true, false);
-    self.stopCleaner(false);
+    if (self.ready_base != null) {
+        _ = try self.flushBatch(.{ .swap_only = true, .allow_compaction = false });
+    }
+    self.stopCleaner(.drain);
 
     var vacant = self.head;
     vacant.state = .vacant;
@@ -547,11 +621,15 @@ fn accept(self: *Remote, block_id: u64, data: ?*const Block) !u64 {
     self.mutex.lockUncancelable(self.store.io);
     defer self.mutex.unlock(self.store.io);
 
+    std.debug.assert(self.durable_seq <= self.accepted_seq);
     try self.checkAdmission();
     if (block_id >= self.tree.block_count) return error.OutOfBounds;
     if (self.accepted_seq == std.math.maxInt(u64)) return error.SequenceExhausted;
-    if (self.accepted_seq - self.durable_seq >= self.config.max_unacked_bytes / @sizeOf(Block))
+
+    const max_unacked_blocks = self.config.max_unacked_bytes / @sizeOf(Block);
+    if (self.accepted_seq - self.durable_seq >= max_unacked_blocks) {
         return error.UnackedLimitExceeded;
+    }
 
     try self.pending.ensureUnusedCapacity(self.allocator, 1);
     if (data) |block| {
@@ -561,29 +639,36 @@ fn accept(self: *Remote, block_id: u64, data: ?*const Block) !u64 {
     }
 
     self.updateCacheStats();
-    self.pending.appendAssumeCapacity(.{ .block_id = block_id, .data = if (data) |block| block.* else null });
+    self.pending.appendAssumeCapacity(.{
+        .block_id = block_id,
+        .data = if (data) |block| block.* else null,
+    });
     self.accepted_seq += 1;
+    std.debug.assert(self.durable_seq < self.accepted_seq);
     return self.accepted_seq;
 }
 
 pub fn flush(self: *Remote) !u64 {
-    return self.flushBatch(false, true);
+    return self.flushBatch(.{ .swap_only = false, .allow_compaction = true });
 }
 
-fn flushBatch(self: *Remote, swap_only: bool, allow_compaction: bool) !u64 {
+fn flushBatch(self: *Remote, options: FlushOptions) !u64 {
     const io = self.store.io;
     self.mutex.lockUncancelable(io);
     defer self.mutex.unlock(io);
 
+    std.debug.assert(self.durable_seq <= self.accepted_seq);
     self.stats.flushes += 1;
     const target = self.accepted_seq;
     var canceled_retries: usize = 0;
+
     while (true) {
-        while (self.uploading and target > self.durable_seq)
+        while (self.uploading and target > self.durable_seq) {
             self.changed.waitUncancelable(io, &self.mutex);
+        }
 
         try self.checkAdmission();
-        if (swap_only) break;
+        if (options.swap_only) break;
         if (target <= self.durable_seq) return self.durable_seq;
         if (!self.config.async_compaction or self.ready_base != null) break;
 
@@ -600,7 +685,7 @@ fn flushBatch(self: *Remote, swap_only: bool, allow_compaction: bool) !u64 {
         self.changed.waitUncancelable(io, &self.mutex);
     }
 
-    const batch = try self.prepare(swap_only);
+    const batch = try self.prepare(options.swap_only);
     self.ready_base = null;
     self.pending.clearRetainingCapacity();
     self.uploading = true;
@@ -614,11 +699,14 @@ fn flushBatch(self: *Remote, swap_only: bool, allow_compaction: bool) !u64 {
     self.mutex.lockUncancelable(io);
 
     try batch.finish(self, result);
-    if (allow_compaction) {
+    if (options.allow_compaction) {
         self.startCompaction() catch |err| {
             self.compaction_error = err;
         };
     }
+
+    std.debug.assert(self.durable_seq <= self.accepted_seq);
+    std.debug.assert(self.head.commit_seq == self.durable_seq);
     return self.durable_seq;
 }
 
@@ -629,7 +717,11 @@ const Batch = struct {
     upload_key: ?Format.Key = null,
 
     fn publish(self: *const Batch, volume: *Remote) ![]u8 {
-        const staged = if (volume.config.async_compaction and self.superseded != null) self.head.base_ref else null;
+        const staged = if (volume.config.async_compaction and self.superseded != null)
+            self.head.base_ref
+        else
+            null;
+
         if (self.upload_key) |key| {
             volume.immutable(key.slice(), self.bytes) catch |err| {
                 if (staged) |base| volume.store.delete(base.key.slice()) catch {};
@@ -651,6 +743,7 @@ const Batch = struct {
             return err;
         };
 
+        std.debug.assert(self.head.commit_seq >= volume.durable_seq);
         if (self.upload_key != null) allocator.free(self.bytes);
         if (self.superseded) |deltas| {
             for (deltas) |delta| delta.deinit(allocator);
@@ -668,14 +761,19 @@ const Batch = struct {
 };
 
 fn prepare(self: *Remote, swap_only: bool) !Batch {
+    std.debug.assert(self.durable_seq <= self.accepted_seq);
     var batch = Batch{ .head = self.head };
     const head = &batch.head;
     head.commit_seq = self.accepted_seq;
-    head.last_op_id = std.math.add(u64, head.last_op_id, 1) catch return error.SequenceExhausted;
+    head.last_op_id = std.math.add(u64, head.last_op_id, 1) catch {
+        return error.SequenceExhausted;
+    };
     head.commit_epoch = head.write_epoch;
     head.logical_digest = self.tree.logicalDigest();
 
     if (self.ready_base) |base| {
+        std.debug.assert(base.superseded_deltas > 0);
+        std.debug.assert(base.superseded_deltas <= head.deltas.len);
         std.debug.assert(head.deltas[base.superseded_deltas - 1].seq_end == base.base_seq);
         batch.superseded = head.deltas[0..base.superseded_deltas];
         head.base_ref = base.base_ref;
@@ -683,8 +781,10 @@ fn prepare(self: *Remote, swap_only: bool) !Batch {
     }
 
     const prior = head.deltas;
-    const deltas = try self.allocator.alloc(Format.Delta, prior.len + @as(usize, @intFromBool(!swap_only)));
+    const next_count = prior.len + @as(usize, @intFromBool(!swap_only));
+    const deltas = try self.allocator.alloc(Format.Delta, next_count);
     errdefer self.allocator.free(deltas);
+
     @memcpy(deltas[0..prior.len], prior);
     head.deltas = deltas;
     if (swap_only) return batch;
@@ -710,9 +810,10 @@ fn prepare(self: *Remote, swap_only: bool) !Batch {
         const total_deltas = prior.len + 1;
         const total_external = external_count + @as(usize, @intFromBool(next_external));
         const total_inline = inline_count + @as(usize, @intFromBool(!next_external));
-        const inline_used = self.config.max_inline_head_bytes - remaining + if (next_external) 0 else projected_len;
-        const inline_full = self.config.max_inline_head_bytes > 0 and total_inline >= 2 and
-            inline_used >= self.config.max_inline_head_bytes * 3 / 4;
+        const inline_cap = self.config.max_inline_head_bytes;
+        const inline_used = inline_cap - remaining + if (next_external) 0 else projected_len;
+        const inline_full = inline_cap > 0 and total_inline >= 2 and
+            inline_used >= inline_cap * 3 / 4;
 
         if (inline_full or (total_deltas >= threshold and
             (total_deltas >= threshold *| 4 or total_external >= threshold)))
@@ -743,7 +844,9 @@ fn prepare(self: *Remote, swap_only: bool) !Batch {
         const hash = Format.digest(bytes);
         const key = Format.Key.delta(start, head.commit_seq, hash);
         batch.upload_key = key;
-        deltas[prior.len].payload = .{ .external = .{ .key = key, .digest = hash, .byte_len = bytes.len } };
+        deltas[prior.len].payload = .{
+            .external = .{ .key = key, .digest = hash, .byte_len = bytes.len },
+        };
     }
 
     return batch;
@@ -761,7 +864,12 @@ fn replaceHead(self: *Remote, next: *const Format.Head, staged: ?Format.Ref) ![]
     };
     defer self.allocator.free(bytes);
 
-    return self.store.putConditional(self.allocator, "head", bytes, .{ .if_match = self.head_etag }) catch |err| switch (err) {
+    return self.store.putConditional(
+        self.allocator,
+        "head",
+        bytes,
+        .{ .if_match = self.head_etag },
+    ) catch |err| switch (err) {
         error.PreconditionFailed, error.ObjectAlreadyExists => {
             errdefer if (staged) |base| self.store.delete(base.key.slice()) catch {};
             return self.reconcile(bytes);
@@ -782,13 +890,16 @@ fn reconcile(self: *Remote, proposed: []const u8) ![]u8 {
 
     const actual = try Format.Head.decode(self.allocator, object.data);
     defer actual.deinit(self.allocator);
-    if (actual.volume_id != self.head.volume_id or actual.block_count != self.head.block_count) return error.Corrupt;
+
+    if (actual.volume_id != self.head.volume_id) return error.Corrupt;
+    if (actual.block_count != self.head.block_count) return error.Corrupt;
     if (actual.write_epoch != self.head.write_epoch) return error.Fenced;
     if (actual.state == .occupied and actual.owner_id != self.head.owner_id) return error.Fenced;
 
     if (std.mem.eql(u8, object.data, proposed)) return object.etag;
     if (actual.state != .occupied) return error.Fenced;
-    if (actual.commit_seq == self.head.commit_seq and actual.last_op_id == self.head.last_op_id)
+    if (actual.commit_seq == self.head.commit_seq and actual.last_op_id == self.head.last_op_id) {
         return error.OutcomeUnknown;
+    }
     return error.Corrupt;
 }

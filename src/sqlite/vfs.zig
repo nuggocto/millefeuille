@@ -64,7 +64,9 @@ pub fn open(self: *Vfs, name: [:0]const u8, mode: Mode) !Db {
     errdefer if (db) |conn| close(conn);
 
     const flags = c.SQLITE_OPEN_READWRITE | c.SQLITE_OPEN_CREATE;
-    if (c.sqlite3_open_v2(name.ptr, &db, flags, self.raw.zName) != c.SQLITE_OK) return error.OpenFailed;
+    if (c.sqlite3_open_v2(name.ptr, &db, flags, self.raw.zName) != c.SQLITE_OK) {
+        return error.OpenFailed;
+    }
     const conn = db.?;
     switch (mode) {
         .delete_extra => {
@@ -99,7 +101,9 @@ pub fn exec(db: Db, sql: [:0]const u8) !void {
 
 pub fn prepare(db: Db, sql: [:0]const u8) !*c.sqlite3_stmt {
     var stmt: ?*c.sqlite3_stmt = null;
-    if (c.sqlite3_prepare_v2(db, sql.ptr, -1, &stmt, null) != c.SQLITE_OK) return error.PrepareFailed;
+    if (c.sqlite3_prepare_v2(db, sql.ptr, -1, &stmt, null) != c.SQLITE_OK) {
+        return error.PrepareFailed;
+    }
     return stmt orelse error.EmptyStatement;
 }
 
@@ -108,8 +112,11 @@ pub fn expectText(db: Db, sql: [:0]const u8, expected: []const u8) !void {
     defer _ = c.sqlite3_finalize(stmt);
 
     if (c.sqlite3_step(stmt) != c.SQLITE_ROW) return error.MissingResult;
+
     const value = c.sqlite3_column_text(stmt, 0);
-    if (value == null or !std.mem.eql(u8, std.mem.span(value), expected)) return error.UnexpectedResult;
+    if (value == null or !std.mem.eql(u8, std.mem.span(value), expected)) {
+        return error.UnexpectedResult;
+    }
     if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.UnexpectedResult;
 }
 
@@ -126,7 +133,13 @@ fn failure(self: *Vfs, err: anyerror, code: c_int) c_int {
     };
 }
 
-fn xOpen(raw: Raw, path: [*c]const u8, output: RawFile, flags: c_int, out_flags: [*c]c_int) callconv(.c) c_int {
+fn xOpen(
+    raw: Raw,
+    path: [*c]const u8,
+    output: RawFile,
+    flags: c_int,
+    out_flags: [*c]c_int,
+) callconv(.c) c_int {
     output.*.pMethods = null;
     const self = from(raw);
     const main = flags & c.SQLITE_OPEN_MAIN_DB != 0;
@@ -136,10 +149,16 @@ fn xOpen(raw: Raw, path: [*c]const u8, output: RawFile, flags: c_int, out_flags:
     const name = if (path != null) std.mem.span(path) else blk: {
         var nonce: [12]u8 = undefined;
         self.files.remote.store.io.random(&nonce);
-        break :blk std.fmt.bufPrint(&temp, "tmp-{s}", .{std.fmt.bytesToHex(nonce, .lower)}) catch unreachable;
+        const hex = std.fmt.bytesToHex(nonce, .lower);
+        break :blk std.fmt.bufPrint(&temp, "tmp-{s}", .{hex}) catch unreachable;
     };
     if (flags & c.SQLITE_OPEN_EXCLUSIVE != 0 and self.files.exists(name)) return c.SQLITE_CANTOPEN;
-    const handle = self.files.open(name, flags & c.SQLITE_OPEN_CREATE != 0) catch |err| {
+
+    const open_mode: Files.OpenMode = if (flags & c.SQLITE_OPEN_CREATE != 0)
+        .create
+    else
+        .existing;
+    const handle = self.files.open(name, open_mode) catch |err| {
         if (err == error.FileNotFound) return c.SQLITE_CANTOPEN;
         return self.failure(err, c.SQLITE_CANTOPEN);
     };
@@ -159,8 +178,10 @@ fn xOpen(raw: Raw, path: [*c]const u8, output: RawFile, flags: c_int, out_flags:
 
 fn xDelete(raw: Raw, path: [*c]const u8, sync_dir: c_int) callconv(.c) c_int {
     if (path == null) return c.SQLITE_IOERR_DELETE;
+
     const self = from(raw);
-    self.files.delete(std.mem.span(path), sync_dir != 0) catch |err| {
+    const sync_mode: Files.DeleteSync = if (sync_dir != 0) .sync_dir else .deferred;
+    self.files.delete(std.mem.span(path), sync_mode) catch |err| {
         if (err == error.FileNotFound) return c.SQLITE_IOERR_DELETE_NOENT;
         return self.failure(err, c.SQLITE_IOERR_DELETE);
     };
@@ -176,7 +197,9 @@ fn xAccess(raw: Raw, path: [*c]const u8, _: c_int, result: [*c]c_int) callconv(.
 fn xFullPathname(_: Raw, path: [*c]const u8, capacity: c_int, out: [*c]u8) callconv(.c) c_int {
     if (path == null or out == null or capacity <= 0) return c.SQLITE_CANTOPEN;
     const name = std.mem.span(path);
-    if (@as(usize, @intCast(capacity)) <= name.len or name.len > Files.max_name) return c.SQLITE_CANTOPEN;
+    if (@as(usize, @intCast(capacity)) <= name.len or name.len > Files.max_name) {
+        return c.SQLITE_CANTOPEN;
+    }
     @memcpy(out[0 .. name.len + 1], name.ptr[0 .. name.len + 1]);
     return c.SQLITE_OK;
 }
@@ -236,8 +259,14 @@ fn xClose(raw: RawFile) callconv(.c) c_int {
     const self = file.vfs;
     raw.*.pMethods = null;
     if (file.flags & c.SQLITE_OPEN_MAIN_DB != 0) self.main_open = false;
-    self.files.releaseHandle(file.handle, file.generation, file.flags & c.SQLITE_OPEN_DELETEONCLOSE != 0) catch |err|
+
+    const release_mode: Files.ReleaseMode = if (file.flags & c.SQLITE_OPEN_DELETEONCLOSE != 0)
+        .delete_on_close
+    else
+        .keep;
+    self.files.releaseHandle(file.handle, file.generation, release_mode) catch |err| {
         return self.failure(err, c.SQLITE_IOERR_DELETE);
+    };
     return c.SQLITE_OK;
 }
 

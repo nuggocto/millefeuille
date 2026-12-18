@@ -17,6 +17,13 @@ const file_size = slot_count * @sizeOf(Slot);
 const crc_offset = @sizeOf(Slot) - 4;
 const Crc32c = std.hash.crc.@"CRC-32/ISCSI";
 
+comptime {
+    std.debug.assert(slot_count == 4);
+    std.debug.assert(slot_size == 4096);
+    std.debug.assert(file_size == 16384);
+}
+
+pub const InitMode = enum { live, staged };
 pub const VolumeId = types.VolumeId;
 
 pub const Record = struct {
@@ -34,22 +41,30 @@ pub const Record = struct {
     root_digest: [32]u8,
 
     fn valid(self: Record) bool {
-        return self.checkpoint_seq.value <= self.durable_seq.value and self.first_segment_id.value <= self.last_segment_id.value;
+        return self.checkpoint_seq.value <= self.durable_seq.value and
+            self.first_segment_id.value <= self.last_segment_id.value;
     }
 
     fn follows(self: Record, previous: Record) bool {
-        return std.mem.eql(u8, &self.volume_id, &previous.volume_id) and
-            previous.generation.value < std.math.maxInt(u64) and
-            self.generation.value == previous.generation.value + 1 and
-            self.write_epoch.value >= previous.write_epoch.value and
-            (!previous.requires_new_epoch or self.requires_new_epoch or self.write_epoch.value > previous.write_epoch.value) and
-            self.durable_seq.value >= previous.durable_seq.value;
+        if (!std.mem.eql(u8, &self.volume_id, &previous.volume_id)) return false;
+        if (previous.generation.value == std.math.maxInt(u64)) return false;
+        if (self.generation.value != previous.generation.value + 1) return false;
+        if (self.write_epoch.value < previous.write_epoch.value) return false;
+        if (previous.requires_new_epoch and !self.requires_new_epoch and
+            self.write_epoch.value == previous.write_epoch.value)
+        {
+            return false;
+        }
+        return self.durable_seq.value >= previous.durable_seq.value;
     }
 
     fn encode(self: Record) Slot {
+        std.debug.assert(self.valid());
+
         var bytes: Slot = @splat(0);
+        const format_version: u32 = if (self.requires_new_epoch) restored_version else version;
         @memcpy(bytes[0..8], magic);
-        std.mem.writeInt(u32, bytes[8..12], if (self.requires_new_epoch) restored_version else version, .little);
+        std.mem.writeInt(u32, bytes[8..12], format_version, .little);
         @memcpy(bytes[12..28], &self.volume_id);
 
         std.mem.writeInt(u64, bytes[28..36], self.generation.value, .little);
@@ -62,7 +77,9 @@ pub const Record = struct {
         @memcpy(bytes[84..116], &self.root_digest);
         std.mem.writeInt(u64, bytes[116..124], self.write_epoch.value, .little);
         bytes[124] = @intFromBool(self.requires_new_epoch);
-        std.mem.writeInt(u32, bytes[crc_offset..], Crc32c.hash(bytes[0..crc_offset]), .little);
+
+        const crc = Crc32c.hash(bytes[0..crc_offset]);
+        std.mem.writeInt(u32, bytes[crc_offset..], crc, .little);
         return bytes;
     }
 
@@ -77,9 +94,14 @@ pub const Record = struct {
             restored_version => if (bytes[124] == 1) 125 else return error.Corrupt,
             else => return error.Corrupt,
         };
-        if (!std.mem.eql(u8, bytes[0..8], magic) or
-            !std.mem.eql(u8, bytes[12..28], &volume_id) or
-            !std.mem.allEqual(u8, bytes[reserved..crc_offset], 0)) return error.Corrupt;
+        if (!std.mem.eql(u8, bytes[0..8], magic)) return error.Corrupt;
+        if (!std.mem.eql(u8, bytes[12..28], &volume_id)) return error.Corrupt;
+        if (!std.mem.allEqual(u8, bytes[reserved..crc_offset], 0)) return error.Corrupt;
+
+        const write_epoch: u64 = if (format == 1)
+            0
+        else
+            std.mem.readInt(u64, bytes[116..124], .little);
 
         const record: Record = .{
             .volume_id = volume_id,
@@ -92,7 +114,7 @@ pub const Record = struct {
             .last_segment_end = std.mem.readInt(u64, bytes[76..84], .little),
             .root_digest = bytes[84..116].*,
             .requires_new_epoch = format == restored_version,
-            .write_epoch = .{ .value = if (format == 1) 0 else std.mem.readInt(u64, bytes[116..124], .little) },
+            .write_epoch = .{ .value = write_epoch },
         };
 
         if (!record.valid()) return error.Corrupt;
@@ -139,17 +161,21 @@ fn select(copies: Copies) !Record {
 }
 
 pub fn create(storage: Storage, initial: Record) !Manifest {
-    return createInitial(storage, initial, false);
+    return createInitial(storage, initial, .live);
 }
 
-pub fn createInitial(storage: Storage, initial: Record, staged: bool) !Manifest {
-    if (!initial.valid() or initial.generation.value != 0 or initial.durable_seq.value != 0)
+pub fn createInitial(storage: Storage, initial: Record, mode: InitMode) !Manifest {
+    if (!initial.valid()) return error.InvalidRecord;
+    if (initial.generation.value != 0 or initial.durable_seq.value != 0) {
         return error.InvalidRecord;
+    }
 
+    const staged = mode == .staged;
     const file = try storage.createFile(if (staged) staging else path);
     errdefer storage.closeFile(file) catch {};
 
     try storage.ftruncate(file, file_size);
+
     const bytes = initial.encode();
     for (0..slot_count) |index| try writeSlot(storage, file, index, &bytes);
 
@@ -207,10 +233,12 @@ pub fn close(self: *Manifest) !void {
 }
 
 fn writeSlot(storage: Storage, file: Storage.File, index: usize, bytes: *const Slot) !void {
+    std.debug.assert(index < slot_count);
     try storage.writeAll(file, bytes, index * bytes.len);
 }
 
 fn replace(self: *Manifest, index: usize, record: Record, bytes: *const Slot) !void {
+    std.debug.assert(index < slot_count);
     try writeSlot(self.storage, self.file, index, bytes);
     try Storage.requireSync(self.storage.fsyncFile(self.file));
     self.copies[index] = record;
@@ -232,7 +260,9 @@ pub fn repair(self: *Manifest) !void {
     }
 
     for (self.copies, 0..) |copy, index| {
-        if (copy.?.generation.value != self.record.generation.value) try self.replace(index, self.record, &bytes);
+        if (copy.?.generation.value != self.record.generation.value) {
+            try self.replace(index, self.record, &bytes);
+        }
     }
 
     self.state = .ready;
@@ -248,6 +278,7 @@ pub fn publish(self: *Manifest, next: Record) !void {
 
     self.record = next;
     self.state = .ready;
+    std.debug.assert(self.record.valid());
 }
 
 const initial_record: Record = .{

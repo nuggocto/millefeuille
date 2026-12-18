@@ -62,8 +62,19 @@ pub const Message = union(Tag) {
     append: Append,
     flush: struct { volume_id: VolumeId, epoch: Epoch, target_seq: u64 },
     resync_begin: Begin,
-    resync_block: struct { volume_id: VolumeId, epoch: Epoch, baseline_seq: u64, block_id: types.BlockId, data: ?Block },
-    resync_end: struct { volume_id: VolumeId, epoch: Epoch, baseline_seq: u64, logical_digest: [32]u8 },
+    resync_block: struct {
+        volume_id: VolumeId,
+        epoch: Epoch,
+        baseline_seq: u64,
+        block_id: types.BlockId,
+        data: ?Block,
+    },
+    resync_end: struct {
+        volume_id: VolumeId,
+        epoch: Epoch,
+        baseline_seq: u64,
+        logical_digest: [32]u8,
+    },
     ack: Ack,
     gap: Gap,
     reject: struct { volume_id: VolumeId, current_epoch: Epoch, reason: Reason },
@@ -91,6 +102,11 @@ pub const Message = union(Tag) {
 
 pub const header_size = 16;
 pub const Buffer = [header_size + 41 + types.block_size]u8;
+
+comptime {
+    std.debug.assert(header_size == 16);
+    std.debug.assert(@sizeOf(Buffer) == 16 + 41 + 4096);
+}
 
 fn put(dst: *[8]u8, value: u64) void {
     std.mem.writeInt(u64, dst, value, .little);
@@ -174,8 +190,10 @@ pub fn encode(buffer: *Buffer, message: *const Message) ![]const u8 {
 }
 
 pub fn frameSize(header: *const [header_size]u8) !usize {
-    if (!std.mem.eql(u8, header[0..4], "MFRP") or std.mem.readInt(u16, header[4..6], .little) != 1 or
-        header[7] != 0) return error.InvalidFrame;
+    if (!std.mem.eql(u8, header[0..4], "MFRP")) return error.InvalidFrame;
+    if (std.mem.readInt(u16, header[4..6], .little) != 1) return error.InvalidFrame;
+    if (header[7] != 0) return error.InvalidFrame;
+
     const tag = std.enums.fromInt(Tag, header[6]) orelse return error.InvalidFrame;
     const size = std.mem.readInt(u32, header[8..12], .little);
     const valid = switch (tag) {
@@ -193,9 +211,13 @@ pub fn frameSize(header: *const [header_size]u8) !usize {
 
 pub fn decode(bytes: []const u8) !Message {
     if (bytes.len < header_size) return error.Truncated;
+
     const size = try frameSize(bytes[0..header_size]);
     if (bytes.len < size) return error.Truncated;
-    if (bytes.len != size or checksum(bytes) != std.mem.readInt(u32, bytes[12..16], .little)) return error.InvalidFrame;
+    if (bytes.len != size) return error.InvalidFrame;
+
+    const stored_crc = std.mem.readInt(u32, bytes[12..16], .little);
+    if (checksum(bytes) != stored_crc) return error.InvalidFrame;
 
     const tag: Tag = @fromBackingInt(bytes[6]);
     const body = bytes[header_size..];

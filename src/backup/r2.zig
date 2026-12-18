@@ -20,19 +20,24 @@ pub const Namespace = struct {
     prefix: []const u8,
 
     pub fn init(bucket: []const u8, prefix: []const u8) !Namespace {
-        if (bucket.len == 0 or bucket.len > 63 or bucket[0] == '-' or bucket[bucket.len - 1] == '-') return error.InvalidBucket;
+        if (bucket.len == 0 or bucket.len > 63) return error.InvalidBucket;
+        if (bucket[0] == '-' or bucket[bucket.len - 1] == '-') return error.InvalidBucket;
         for (bucket) |c| {
             if (!std.ascii.isAlphanumeric(c) and c != '-') return error.InvalidBucket;
         }
 
         if (prefix.len == 0) return .{ .bucket = bucket, .prefix = "" };
-        if (prefix[0] == '/' or prefix[0] == '-' or std.mem.find(u8, prefix, "..") != null) return error.InvalidPrefix;
+        if (prefix[0] == '/' or prefix[0] == '-') return error.InvalidPrefix;
+        if (std.mem.find(u8, prefix, "..") != null) return error.InvalidPrefix;
+
         const normalized = std.mem.trimEnd(u8, prefix, "/");
         var parts = std.mem.splitScalar(u8, normalized, '/');
         while (parts.next()) |part| {
             if (part.len == 0 or std.mem.eql(u8, part, ".")) return error.InvalidPrefix;
             for (part) |c| {
-                if (!std.ascii.isAlphanumeric(c) and std.mem.findScalar(u8, "._-", c) == null) return error.InvalidPrefix;
+                const valid_char = std.ascii.isAlphanumeric(c) or
+                    std.mem.findScalar(u8, "._-", c) != null;
+                if (!valid_char) return error.InvalidPrefix;
             }
         }
         return .{ .bucket = bucket, .prefix = normalized };
@@ -83,14 +88,21 @@ pub const S3Store = struct {
     pub fn init(config: Config) !S3Store {
         const endpoint = std.mem.trimEnd(u8, config.endpoint, "/");
         const uri = std.Uri.parse(endpoint) catch return error.InvalidEndpoint;
-        if (uri.host == null or uri.user != null or uri.password != null or uri.fragment != null or
-            uri.query != null or !uri.path.isEmpty()) return error.InvalidEndpoint;
+        if (uri.host == null or uri.user != null or uri.password != null) {
+            return error.InvalidEndpoint;
+        }
+        if (uri.fragment != null or uri.query != null or !uri.path.isEmpty()) {
+            return error.InvalidEndpoint;
+        }
+
         const host = endpoint[uri.scheme.len + 3 ..];
         if (!std.mem.eql(u8, uri.scheme, "https")) {
             const hostname = std.mem.sliceTo(host, ':');
-            if (!std.mem.eql(u8, uri.scheme, "http") or
-                (!std.mem.eql(u8, hostname, "127.0.0.1") and !std.mem.eql(u8, hostname, "localhost")))
+            const is_loopback = std.mem.eql(u8, hostname, "127.0.0.1") or
+                std.mem.eql(u8, hostname, "localhost");
+            if (!std.mem.eql(u8, uri.scheme, "http") or !is_loopback) {
                 return error.InvalidEndpoint;
+            }
         }
 
         return .{
@@ -120,6 +132,8 @@ pub const S3Store = struct {
         };
     }
 
+    const EtagMode = enum { none, required };
+
     const Reply = struct {
         found: bool = true,
         data: ?[]u8 = null,
@@ -132,7 +146,12 @@ pub const S3Store = struct {
 
     fn mapTransportError(method: std.http.Method, err: anyerror) anyerror {
         return switch (err) {
-            error.ReadFailed, error.WriteFailed, error.WouldBlock, error.Timeout, error.ConnectionTimedOut => timeoutError(method),
+            error.ReadFailed,
+            error.WriteFailed,
+            error.WouldBlock,
+            error.Timeout,
+            error.ConnectionTimedOut,
+            => timeoutError(method),
             else => err,
         };
     }
@@ -168,17 +187,31 @@ pub const S3Store = struct {
         key: []const u8,
         body: []const u8,
         condition: Condition,
-        need_etag: bool,
+        etag_mode: EtagMode,
     ) !Reply {
-        const ms = self.timeout_ms orelse
-            return self.exchange(allocator, method, key, body, condition, need_etag, null) catch |err|
-                return mapTransportError(method, err);
+        const ms = self.timeout_ms orelse {
+            return self.exchange(
+                allocator,
+                method,
+                key,
+                body,
+                condition,
+                etag_mode,
+                null,
+            ) catch |err| return mapTransportError(method, err);
+        };
 
         const io = self.client.io;
         var done: std.Io.Event = .unset;
-        var task = try io.concurrent(exchange, .{ self, allocator, method, key, body, condition, need_etag, &done });
+        var task = try io.concurrent(
+            exchange,
+            .{ self, allocator, method, key, body, condition, etag_mode, &done },
+        );
 
-        done.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(ms) } }) catch |err| {
+        const timeout: std.Io.Timeout = .{
+            .duration = .{ .clock = .awake, .raw = .fromMilliseconds(ms) },
+        };
+        done.waitTimeout(io, timeout) catch |err| {
             if (task.cancel(io)) |reply| {
                 if (reply.data) |data| allocator.free(data);
                 if (reply.etag) |etag| allocator.free(etag);
@@ -200,7 +233,7 @@ pub const S3Store = struct {
         key: []const u8,
         body: []const u8,
         condition: Condition,
-        need_etag: bool,
+        etag_mode: EtagMode,
         done: ?*std.Io.Event,
     ) anyerror!Reply {
         defer if (done) |event| event.set(self.client.io);
@@ -210,15 +243,36 @@ pub const S3Store = struct {
         const arena = memory.allocator();
 
         const full_key = try self.namespace.fullKey(arena, key);
-        const path = try std.fmt.allocPrint(arena, "/{s}/{s}", .{ self.namespace.bucket, full_key });
+        const path = try std.fmt.allocPrint(
+            arena,
+            "/{s}/{s}",
+            .{ self.namespace.bucket, full_key },
+        );
         const now = std.Io.Timestamp.now(self.client.io, .real).toSeconds();
         if (now < 0 or now >= 253_402_300_800) return error.InvalidTimestamp;
 
         const date = SigV4.timestamp(@intCast(now));
         const signed = if (std.mem.startsWith(u8, self.endpoint, "https://"))
-            try SigV4.signUnsigned(arena, self.credentials, method, self.host, path, &date, condition)
+            try SigV4.signUnsigned(
+                arena,
+                self.credentials,
+                method,
+                self.host,
+                path,
+                &date,
+                condition,
+            )
         else
-            try SigV4.sign(arena, self.credentials, method, self.host, path, &date, body, condition);
+            try SigV4.sign(
+                arena,
+                self.credentials,
+                method,
+                self.host,
+                path,
+                &date,
+                body,
+                condition,
+            );
 
         const url = try std.mem.concat(arena, u8, &.{ self.endpoint, signed.path });
         var req = try self.client.request(method, try std.Uri.parse(url), .{
@@ -268,6 +322,7 @@ pub const S3Store = struct {
         var reply: Reply = .{};
         errdefer if (reply.etag) |value| allocator.free(value);
 
+        const need_etag = etag_mode == .required;
         if (need_etag and status == .ok) {
             var iter = response.head.iterateHeaders();
             while (iter.next()) |header| {
@@ -286,9 +341,17 @@ pub const S3Store = struct {
 
         if (status == .ok and method == .GET) {
             if (need_etag and reply.etag == null) return error.MissingETag;
+
             var buffer: [4096]u8 = undefined;
-            reply.data = try response.reader(&buffer).allocRemaining(allocator, .limited(self.max_get_bytes));
-            _ = @atomicRmw(u64, &self.stats.bytes_downloaded, .Add, reply.data.?.len, .monotonic);
+            const limit: std.Io.Limit = .limited(self.max_get_bytes);
+            reply.data = try response.reader(&buffer).allocRemaining(allocator, limit);
+            _ = @atomicRmw(
+                u64,
+                &self.stats.bytes_downloaded,
+                .Add,
+                reply.data.?.len,
+                .monotonic,
+            );
             return reply;
         }
 
@@ -312,7 +375,10 @@ pub const S3Store = struct {
             .conflict, .precondition_failed => {
                 drainBounded(&req, &response);
                 keep_connection = true;
-                return if (condition == .if_absent) error.ObjectAlreadyExists else error.PreconditionFailed;
+                return if (condition == .if_absent)
+                    error.ObjectAlreadyExists
+                else
+                    error.PreconditionFailed;
             },
 
             .request_timeout, .gateway_timeout => return timeoutError(method),
@@ -331,8 +397,14 @@ pub const S3Store = struct {
         };
     }
 
-    fn conditional(ctx: *anyopaque, allocator: Allocator, key: []const u8, data: []const u8, condition: Condition) ![]u8 {
-        const reply = try from(ctx).request(allocator, .PUT, key, data, condition, true);
+    fn conditional(
+        ctx: *anyopaque,
+        allocator: Allocator,
+        key: []const u8,
+        data: []const u8,
+        condition: Condition,
+    ) ![]u8 {
+        const reply = try from(ctx).request(allocator, .PUT, key, data, condition, .required);
         return reply.etag.?;
     }
 
@@ -340,12 +412,17 @@ pub const S3Store = struct {
         return from(ctx).getWithEtag(allocator, key);
     }
 
-    pub fn putConditional(self: *S3Store, key: []const u8, data: []const u8, condition: Condition) ![]u8 {
+    pub fn putConditional(
+        self: *S3Store,
+        key: []const u8,
+        data: []const u8,
+        condition: Condition,
+    ) ![]u8 {
         return conditional(self, self.client.allocator, key, data, condition);
     }
 
     pub fn getWithEtag(self: *S3Store, allocator: Allocator, key: []const u8) !Object {
-        const reply = try self.request(allocator, .GET, key, "", .any, true);
+        const reply = try self.request(allocator, .GET, key, "", .any, .required);
         return .{ .data = reply.data.?, .etag = reply.etag.? };
     }
 
@@ -355,20 +432,20 @@ pub const S3Store = struct {
 
     fn put(ctx: *anyopaque, key: []const u8, data: []const u8) !void {
         const self = from(ctx);
-        _ = try self.request(self.client.allocator, .PUT, key, data, .if_absent, false);
+        _ = try self.request(self.client.allocator, .PUT, key, data, .if_absent, .none);
     }
 
     fn get(ctx: *anyopaque, allocator: Allocator, key: []const u8) ![]u8 {
-        return (try from(ctx).request(allocator, .GET, key, "", .any, false)).data.?;
+        return (try from(ctx).request(allocator, .GET, key, "", .any, .none)).data.?;
     }
 
     fn exists(ctx: *anyopaque, key: []const u8) !bool {
         const self = from(ctx);
-        return (try self.request(self.client.allocator, .HEAD, key, "", .any, false)).found;
+        return (try self.request(self.client.allocator, .HEAD, key, "", .any, .none)).found;
     }
 
     fn delete(ctx: *anyopaque, key: []const u8) !void {
         const self = from(ctx);
-        _ = try self.request(self.client.allocator, .DELETE, key, "", .any, false);
+        _ = try self.request(self.client.allocator, .DELETE, key, "", .any, .none);
     }
 };

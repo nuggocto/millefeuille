@@ -21,6 +21,8 @@ pub const GcPlan = Gc.Plan;
 pub const GcStats = Gc.Stats;
 pub const CapacityStatus = Capacity.CapacityStatus;
 
+const VerifyMode = enum { location_only, read_blocks };
+
 const Snapshot = struct {
     descriptor: Checkpoint.Descriptor,
     map: CowMap,
@@ -45,16 +47,26 @@ progress: types.Frontiers,
 state: enum { healthy, recovery_required },
 
 pub fn init(allocator: std.mem.Allocator, storage: Storage, geometry: Lab.Geometry) !*Volume {
-    return initialize(allocator, storage, geometry, false);
+    return initialize(allocator, storage, geometry, .live);
 }
 
-pub fn initRestore(allocator: std.mem.Allocator, storage: Storage, geometry: Lab.Geometry) !*Volume {
-    return initialize(allocator, storage, geometry, true);
+pub fn initRestore(
+    allocator: std.mem.Allocator,
+    storage: Storage,
+    geometry: Lab.Geometry,
+) !*Volume {
+    return initialize(allocator, storage, geometry, .staged);
 }
 
-fn initialize(allocator: std.mem.Allocator, storage: Storage, geometry: Lab.Geometry, staged: bool) !*Volume {
+fn initialize(
+    allocator: std.mem.Allocator,
+    storage: Storage,
+    geometry: Lab.Geometry,
+    mode: Manifest.InitMode,
+) !*Volume {
     const self = try allocator.create(Volume);
     errdefer allocator.destroy(self);
+
     self.allocator = allocator;
     self.backup_active = false;
     self.pins = .{};
@@ -64,6 +76,7 @@ fn initialize(allocator: std.mem.Allocator, storage: Storage, geometry: Lab.Geom
 
     self.lab = try Lab.init(storage, allocator, geometry);
     errdefer self.lab.close() catch {};
+
     self.map = try CowMap.init(allocator, geometry.block_count);
     errdefer self.map.deinit();
 
@@ -81,17 +94,19 @@ fn initialize(allocator: std.mem.Allocator, storage: Storage, geometry: Lab.Geom
         .last_segment_id = self.active.id,
         .last_segment_end = 0,
         .root_digest = self.map.digest(),
-    }, staged);
+    }, mode);
 
     self.used_bytes = if (geometry.capacity_bytes != 0) Capacity.initial_bytes else 0;
     self.progress = .{};
     self.state = .healthy;
+    self.assertInvariants();
     return self;
 }
 
 pub fn open(allocator: std.mem.Allocator, storage: Storage) !*Volume {
     const self = try allocator.create(Volume);
     errdefer allocator.destroy(self);
+
     self.allocator = allocator;
     self.backup_active = false;
     self.pins = .{};
@@ -101,13 +116,16 @@ pub fn open(allocator: std.mem.Allocator, storage: Storage) !*Volume {
 
     self.lab = try Lab.open(storage);
     errdefer self.lab.close() catch {};
+
     self.manifest = try Manifest.open(storage, self.lab.geometry.volume_id);
     errdefer self.manifest.close() catch {};
+
     const record = self.manifest.record;
 
     errdefer self.releaseSnapshots();
     self.map = try self.loadBaseline(record);
     errdefer self.map.deinit();
+
     var resumed = try replay(&self.lab, &self.map, record);
     errdefer if (resumed) |*segment| segment.close() catch {};
 
@@ -137,7 +155,15 @@ pub fn open(allocator: std.mem.Allocator, storage: Storage) !*Volume {
         .durable = record.durable_seq,
     };
     self.state = .healthy;
+    self.assertInvariants();
     return self;
+}
+
+fn assertInvariants(self: *const Volume) void {
+    std.debug.assert(self.snapshot_count <= types.max_snapshots);
+    std.debug.assert(self.progress.durable.value <= self.progress.os_written.value);
+    std.debug.assert(self.progress.os_written.value <= self.progress.accepted.value);
+    std.debug.assert(self.active.id.value >= self.manifest.record.first_segment_id.value);
 }
 
 fn releaseSnapshots(self: *Volume) void {
@@ -145,7 +171,10 @@ fn releaseSnapshots(self: *Volume) void {
 }
 
 fn catalog(self: *const Volume) Checkpoint.Catalog {
-    var table: Checkpoint.Catalog = .{ .last_snapshot_id = self.last_snapshot_id, .count = self.snapshot_count };
+    var table: Checkpoint.Catalog = .{
+        .last_snapshot_id = self.last_snapshot_id,
+        .count = self.snapshot_count,
+    };
     for (self.snapshots[0..self.snapshot_count], 0..) |snapshot, index| {
         table.entries[index] = snapshot.descriptor;
     }
@@ -154,42 +183,65 @@ fn catalog(self: *const Volume) Checkpoint.Catalog {
 
 fn loadBaseline(self: *Volume, record: Manifest.Record) !CowMap {
     if (record.last_segment_id.value == 0) {
-        if (record.generation.value > record.write_epoch.value or record.durable_seq.value != 0 or
-            record.checkpoint_id.value != 0 or record.last_segment_end != 0) return error.Corrupt;
-    } else if (record.first_segment_id.value == 0) return error.Corrupt;
+        if (record.generation.value > record.write_epoch.value) return error.Corrupt;
+        if (record.durable_seq.value != 0) return error.Corrupt;
+        if (record.checkpoint_id.value != 0 or record.last_segment_end != 0) return error.Corrupt;
+    } else if (record.first_segment_id.value == 0) {
+        return error.Corrupt;
+    }
 
     if (record.checkpoint_id.value == 0) {
-        if (record.checkpoint_seq.value != 0 or record.first_segment_id.value > 1) return error.Corrupt;
+        if (record.checkpoint_seq.value != 0 or record.first_segment_id.value > 1) {
+            return error.Corrupt;
+        }
         return CowMap.init(self.allocator, self.lab.geometry.block_count);
     }
 
-    var image = try Checkpoint.read(self.allocator, &self.lab, record.checkpoint_id, record.checkpoint_seq);
+    var image = try Checkpoint.read(
+        self.allocator,
+        &self.lab,
+        record.checkpoint_id,
+        record.checkpoint_seq,
+    );
     errdefer image.map.deinit();
-    try self.verifyBaseline(&image.map, record.first_segment_id, false);
+
+    try self.verifyBaseline(&image.map, record.first_segment_id, .location_only);
     self.last_snapshot_id = image.catalog.last_snapshot_id;
 
     for (image.catalog.entries[0..image.catalog.count]) |descriptor| {
         var map = try Checkpoint.readSnapshot(self.allocator, &self.lab, descriptor);
         errdefer map.deinit();
-        try self.verifyBaseline(&map, record.first_segment_id, true);
 
-        if (self.snapshot_count > 0) map.shareMatchingPages(&self.snapshots[self.snapshot_count - 1].map);
+        try self.verifyBaseline(&map, record.first_segment_id, .read_blocks);
+        if (self.snapshot_count > 0) {
+            map.shareMatchingPages(&self.snapshots[self.snapshot_count - 1].map);
+        }
+
         self.snapshots[self.snapshot_count] = .{ .descriptor = descriptor, .map = map };
         self.snapshot_count += 1;
     }
 
-    if (self.snapshot_count > 0) image.map.shareMatchingPages(&self.snapshots[self.snapshot_count - 1].map);
+    if (self.snapshot_count > 0) {
+        image.map.shareMatchingPages(&self.snapshots[self.snapshot_count - 1].map);
+    }
     return image.map;
 }
 
-fn verifyBaseline(self: *const Volume, map: *const CowMap, first: types.SegmentId, verify_blocks: bool) !void {
+fn verifyBaseline(
+    self: *const Volume,
+    map: *const CowMap,
+    first: types.SegmentId,
+    mode: VerifyMode,
+) !void {
     var reader: Segment.BlockReader = .{ .lab = &self.lab };
     errdefer reader.close() catch {};
 
     var iter = map.iterator();
     while (iter.next()) |entry| {
         if (entry.location.segment_id.value >= first.value) return error.Corrupt;
-        if (verify_blocks) try self.verifyRetainedBlock(&reader, entry.block_id, entry.location);
+        if (mode == .read_blocks) {
+            try self.verifyRetainedBlock(&reader, entry.block_id, entry.location);
+        }
     }
     try reader.close();
 }
@@ -255,7 +307,8 @@ fn replay(lab: *const Lab, map: anytype, record: Manifest.Record) !?Segment {
 }
 
 fn verifyMap(self: *const Volume, record: Manifest.Record) !void {
-    if (!std.mem.eql(u8, &self.catalog().rootDigest(self.map.digest()), &record.root_digest)) return error.Corrupt;
+    const root_digest = self.catalog().rootDigest(self.map.digest());
+    if (!std.mem.eql(u8, &root_digest, &record.root_digest)) return error.Corrupt;
 
     var reader: Segment.BlockReader = .{ .lab = &self.lab };
     errdefer reader.close() catch {};
@@ -263,12 +316,17 @@ fn verifyMap(self: *const Volume, record: Manifest.Record) !void {
     var iter = self.map.iterator();
     while (iter.next()) |entry| {
         const id = entry.location.segment_id;
-        if (id.value == 0 or id.value > record.last_segment_id.value or
-            entry.location.sequence.value > record.durable_seq.value) return error.Corrupt;
+        if (id.value == 0 or id.value > record.last_segment_id.value) return error.Corrupt;
+        if (entry.location.sequence.value > record.durable_seq.value) return error.Corrupt;
         if (id.value == record.last_segment_id.value and
-            entry.location.offset + Record.write_size > record.last_segment_end) return error.Corrupt;
+            entry.location.offset + Record.write_size > record.last_segment_end)
+        {
+            return error.Corrupt;
+        }
 
-        if (id.value < record.first_segment_id.value) try self.verifyRetainedBlock(&reader, entry.block_id, entry.location);
+        if (id.value < record.first_segment_id.value) {
+            try self.verifyRetainedBlock(&reader, entry.block_id, entry.location);
+        }
     }
     try reader.close();
 }
@@ -318,7 +376,8 @@ pub fn replayFullLog(self: *const Volume, allocator: std.mem.Allocator) !BlockMa
         try last.close();
     }
 
-    if (!std.mem.eql(u8, &self.catalog().rootDigest(map.digest()), &record.root_digest)) return error.Corrupt;
+    const root_digest = self.catalog().rootDigest(map.digest());
+    if (!std.mem.eql(u8, &root_digest, &record.root_digest)) return error.Corrupt;
     return map;
 }
 
@@ -378,7 +437,12 @@ pub fn read(self: *const Volume, block_id: types.BlockId, out: *types.Block) !vo
     return self.readMap(&self.map, block_id, out);
 }
 
-pub fn readMap(self: *const Volume, map: *const CowMap, block_id: types.BlockId, out: *types.Block) !void {
+pub fn readMap(
+    self: *const Volume,
+    map: *const CowMap,
+    block_id: types.BlockId,
+    out: *types.Block,
+) !void {
     const location = try map.get(block_id) orelse {
         @memset(out, 0);
         return;
@@ -389,7 +453,14 @@ pub fn readMap(self: *const Volume, map: *const CowMap, block_id: types.BlockId,
         return;
     }
 
-    try Segment.readBlock(&self.lab, location.segment_id, location.offset, location.sequence, block_id, out);
+    try Segment.readBlock(
+        &self.lab,
+        location.segment_id,
+        location.offset,
+        location.sequence,
+        block_id,
+        out,
+    );
 }
 
 pub fn logicalDigest(self: *const Volume) ![32]u8 {
@@ -408,7 +479,9 @@ fn mapLogicalDigest(self: *const Volume, map: *const CowMap) ![32]u8 {
             hash.update(&zero_block);
             continue;
         };
-        const data = if (self.active.state != .closed and location.segment_id.value == self.active.id.value)
+        const is_active = self.active.state != .closed and
+            location.segment_id.value == self.active.id.value;
+        const data = if (is_active)
             try reader.readFromOpen(self.active.file, block_id, location)
         else
             try reader.read(block_id, location);
@@ -428,7 +501,9 @@ pub fn capacityStatus(self: *Volume) !CapacityStatus {
 
 fn appendGrowth(self: *const Volume, size: u64) u64 {
     const remaining = self.lab.geometry.segment_max_bytes - self.active.offset;
-    if (self.active.state == .active and remaining < size + Record.seal_size) return size + Record.seal_size;
+    if (self.active.state == .active and remaining < size + Record.seal_size) {
+        return size + Record.seal_size;
+    }
     return size;
 }
 
@@ -441,7 +516,8 @@ fn append(
     if (self.state != .healthy) return error.RecoveryRequired;
     if (block_id.value >= self.map.block_count) return error.OutOfBounds;
 
-    const growth = self.appendGrowth(if (data != null) Record.write_size else Record.discard_size);
+    const record_size: u64 = if (data != null) Record.write_size else Record.discard_size;
+    const growth = self.appendGrowth(record_size);
     if (self.lab.geometry.capacity_bytes != 0) {
         const status = Capacity.limits(self.lab.geometry, self.used_bytes);
         try status.admit(growth, if (expected == null) .client else .maintenance);
@@ -452,7 +528,9 @@ fn append(
     if (data) |bytes| {
         const location = try self.active.appendWrite(sequence, block_id, bytes);
         if (expected) |prior| {
-            if (!try self.map.compareAndRelocate(block_id, prior, location)) return error.Corrupt;
+            if (!try self.map.compareAndRelocate(block_id, prior, location)) {
+                return error.Corrupt;
+            }
         } else {
             try self.map.put(block_id, location);
         }
@@ -463,6 +541,7 @@ fn append(
 
     if (self.lab.geometry.capacity_bytes != 0) self.used_bytes += growth;
     try self.progress.advanceWritten(sequence);
+    self.assertInvariants();
     return sequence;
 }
 
@@ -470,7 +549,12 @@ pub fn write(self: *Volume, block_id: types.BlockId, data: *const types.Block) !
     return self.writeWithEpoch(try self.unfencedEpoch(), block_id, data);
 }
 
-pub fn writeWithEpoch(self: *Volume, epoch: WriteEpoch, block_id: types.BlockId, data: *const types.Block) !types.Sequence {
+pub fn writeWithEpoch(
+    self: *Volume,
+    epoch: WriteEpoch,
+    block_id: types.BlockId,
+    data: *const types.Block,
+) !types.Sequence {
     try self.requireEpoch(epoch);
     return self.append(block_id, data, null);
 }
@@ -479,7 +563,11 @@ pub fn discard(self: *Volume, block_id: types.BlockId) !types.Sequence {
     return self.discardWithEpoch(try self.unfencedEpoch(), block_id);
 }
 
-pub fn discardWithEpoch(self: *Volume, epoch: WriteEpoch, block_id: types.BlockId) !types.Sequence {
+pub fn discardWithEpoch(
+    self: *Volume,
+    epoch: WriteEpoch,
+    block_id: types.BlockId,
+) !types.Sequence {
     try self.requireEpoch(epoch);
     return self.append(block_id, null, null);
 }
@@ -492,7 +580,11 @@ fn nextGeneration(self: *const Volume) !Manifest.Record {
     return record;
 }
 
-fn nextRecordWithDigest(self: *const Volume, table: *const Checkpoint.Catalog, map_digest: [32]u8) !Manifest.Record {
+fn nextRecordWithDigest(
+    self: *const Volume,
+    table: *const Checkpoint.Catalog,
+    map_digest: [32]u8,
+) !Manifest.Record {
     var record = try self.nextGeneration();
     record.durable_seq = self.progress.os_written;
     record.last_segment_id = self.active.id;
@@ -516,13 +608,16 @@ pub fn flushWithEpoch(self: *Volume, epoch: WriteEpoch) !types.Sequence {
 }
 
 fn flushPending(self: *Volume) !types.Sequence {
-    if (self.progress.os_written.value == self.progress.durable.value) return self.progress.durable;
+    if (self.progress.os_written.value == self.progress.durable.value) {
+        return self.progress.durable;
+    }
 
     const record = try self.nextRecord(&self.catalog());
     errdefer self.state = .recovery_required;
     try self.active.sync();
     try self.manifest.publish(record);
     try self.progress.advanceDurable(record.durable_seq);
+    self.assertInvariants();
     return self.progress.durable;
 }
 
@@ -530,7 +625,12 @@ pub fn fuaWrite(self: *Volume, block_id: types.BlockId, data: *const types.Block
     return self.fuaWriteWithEpoch(try self.unfencedEpoch(), block_id, data);
 }
 
-pub fn fuaWriteWithEpoch(self: *Volume, epoch: WriteEpoch, block_id: types.BlockId, data: *const types.Block) !types.Sequence {
+pub fn fuaWriteWithEpoch(
+    self: *Volume,
+    epoch: WriteEpoch,
+    block_id: types.BlockId,
+    data: *const types.Block,
+) !types.Sequence {
     _ = try self.writeWithEpoch(epoch, block_id, data);
     return self.flushPending();
 }
@@ -559,7 +659,12 @@ fn prepareCheckpoint(self: *Volume, snapshots: usize) !types.CheckpointId {
     return .{ .value = previous.value + 1 };
 }
 
-fn publishCheckpointEncoded(self: *Volume, id: types.CheckpointId, table: *const Checkpoint.Catalog, encoded: CowMap.Encoded) !void {
+fn publishCheckpointEncoded(
+    self: *Volume,
+    id: types.CheckpointId,
+    table: *const Checkpoint.Catalog,
+    encoded: CowMap.Encoded,
+) !void {
     errdefer self.state = .recovery_required;
     var record = try self.nextRecordWithDigest(table, encoded.digest);
     record.checkpoint_id = id;
@@ -568,6 +673,7 @@ fn publishCheckpointEncoded(self: *Volume, id: types.CheckpointId, table: *const
 
     try Checkpoint.writeEncoded(&self.lab, id, record.checkpoint_seq, encoded.bytes, table);
     try self.manifest.publish(record);
+    self.assertInvariants();
 }
 
 fn publishCheckpoint(self: *Volume, id: types.CheckpointId, table: *const Checkpoint.Catalog) !void {
@@ -607,7 +713,12 @@ fn findSnapshot(self: *const Volume, id: types.SnapshotId) ?usize {
     return null;
 }
 
-pub fn readSnapshot(self: *const Volume, id: types.SnapshotId, block_id: types.BlockId, out: *types.Block) !void {
+pub fn readSnapshot(
+    self: *const Volume,
+    id: types.SnapshotId,
+    block_id: types.BlockId,
+    out: *types.Block,
+) !void {
     const index = self.findSnapshot(id) orelse return error.SnapshotNotFound;
     return self.readMap(&self.snapshots[index].map, block_id, out);
 }
@@ -633,7 +744,9 @@ pub fn createSnapshotWithEpoch(self: *Volume, epoch: WriteEpoch) !types.Snapshot
 
 pub fn restoreSnapshot(self: *Volume, id: types.SnapshotId) !void {
     try self.requireEpoch(.{ .value = 0 });
-    if (!self.manifest.staged or id.value <= self.last_snapshot_id.value) return error.InvalidRestore;
+    if (!self.manifest.staged or id.value <= self.last_snapshot_id.value) {
+        return error.InvalidRestore;
+    }
     if (self.snapshot_count == types.max_snapshots) return error.TooManySnapshots;
     try self.snapshotAt(id);
 }
@@ -641,6 +754,7 @@ pub fn restoreSnapshot(self: *Volume, id: types.SnapshotId) !void {
 fn snapshotAt(self: *Volume, id: types.SnapshotId) !void {
     const checkpoint_id = try self.prepareCheckpoint(self.snapshot_count + 1);
     errdefer self.state = .recovery_required;
+
     var map = try self.map.clone(self.allocator);
     errdefer map.deinit();
 
@@ -663,11 +777,14 @@ fn snapshotAt(self: *Volume, id: types.SnapshotId) !void {
     self.snapshots[self.snapshot_count] = .{ .descriptor = descriptor, .map = map };
     self.snapshot_count += 1;
     self.last_snapshot_id = id;
+    self.assertInvariants();
 }
 
 pub fn finishRestore(self: *Volume, last: types.SnapshotId, epoch: WriteEpoch) !void {
     try self.requireEpoch(.{ .value = 0 });
-    if (!self.manifest.staged or last.value < self.last_snapshot_id.value) return error.InvalidRestore;
+    if (!self.manifest.staged or last.value < self.last_snapshot_id.value) {
+        return error.InvalidRestore;
+    }
 
     const checkpoint_id = try self.prepareCheckpoint(self.snapshot_count);
     var table = self.catalog();
@@ -724,7 +841,11 @@ pub fn collectGarbage(self: *Volume, allocator: std.mem.Allocator) !GcStats {
     return self.collectGarbageWithEpoch(try self.unfencedEpoch(), allocator);
 }
 
-pub fn collectGarbageWithEpoch(self: *Volume, epoch: WriteEpoch, allocator: std.mem.Allocator) !GcStats {
+pub fn collectGarbageWithEpoch(
+    self: *Volume,
+    epoch: WriteEpoch,
+    allocator: std.mem.Allocator,
+) !GcStats {
     try self.requireEpoch(epoch);
     const stats = try Gc.collect(self, allocator);
     if (self.lab.geometry.capacity_bytes != 0) self.used_bytes -|= stats.reclaimed_bytes;
@@ -735,7 +856,11 @@ pub fn beginCompaction(self: *Volume, source: ?types.SegmentId) !bool {
     return self.beginCompactionWithEpoch(try self.unfencedEpoch(), source);
 }
 
-pub fn beginCompactionWithEpoch(self: *Volume, epoch: WriteEpoch, source: ?types.SegmentId) !bool {
+pub fn beginCompactionWithEpoch(
+    self: *Volume,
+    epoch: WriteEpoch,
+    source: ?types.SegmentId,
+) !bool {
     try self.requireEpoch(epoch);
     if (self.compaction != null) return error.CompactionInProgress;
 

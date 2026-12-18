@@ -22,6 +22,8 @@ pub const Link = struct {
 };
 
 pub const Follower = struct {
+    const ResyncState = enum { complete, in_progress };
+
     volume: *Volume,
     received_seq: u64,
     durable_seq: u64,
@@ -33,7 +35,10 @@ pub const Follower = struct {
 
     pub fn open(volume: *Volume) !Follower {
         if (volume.state != .healthy) return error.RecoveryRequired;
-        if (volume.frontiers().accepted.value != volume.frontiers().durable.value) return error.UnflushedWrites;
+        if (volume.frontiers().accepted.value != volume.frontiers().durable.value) {
+            return error.UnflushedWrites;
+        }
+
         const state = try State.load(volume);
         return .{
             .volume = volume,
@@ -48,10 +53,15 @@ pub const Follower = struct {
     }
 
     fn reject(self: *const Follower, reason: Wire.Reason) Message {
-        return .{ .reject = .{ .volume_id = self.id(), .current_epoch = self.volume.writeEpoch(), .reason = reason } };
+        return .{ .reject = .{
+            .volume_id = self.id(),
+            .current_epoch = self.volume.writeEpoch(),
+            .reason = reason,
+        } };
     }
 
     fn ack(self: *const Follower) Message {
+        std.debug.assert(self.durable_seq <= self.received_seq);
         return .{ .ack = .{
             .volume_id = self.id(),
             .epoch = self.volume.writeEpoch(),
@@ -61,6 +71,7 @@ pub const Follower = struct {
     }
 
     fn gap(self: *const Follower) Message {
+        std.debug.assert(self.durable_seq <= self.received_seq);
         return .{ .gap = .{
             .volume_id = self.id(),
             .epoch = self.volume.writeEpoch(),
@@ -71,8 +82,13 @@ pub const Follower = struct {
         } };
     }
 
-    fn publish(self: *Follower, seq: u64, incomplete: bool) !void {
-        const state: State = .{ .epoch = self.volume.writeEpoch(), .durable_seq = seq, .resync_in_progress = incomplete };
+    fn publish(self: *Follower, seq: u64, resync: ResyncState) !void {
+        const incomplete = resync == .in_progress;
+        const state: State = .{
+            .epoch = self.volume.writeEpoch(),
+            .durable_seq = seq,
+            .resync_in_progress = incomplete,
+        };
         try state.store(self.volume);
         self.durable_seq = seq;
         self.received_seq = seq;
@@ -90,9 +106,14 @@ pub const Follower = struct {
     pub fn handle(self: *Follower, request: *const Message) Message {
         if (!std.mem.eql(u8, &request.volumeId(), &self.id())) return self.reject(.wrong_volume);
         if (!request.isRequest()) return self.reject(.invalid_sequence);
+
         const epoch = request.writeEpoch();
-        if (epoch.value == 0 or epoch.value < self.volume.writeEpoch().value) return self.reject(.stale_epoch);
-        if (self.failed or self.volume.state != .healthy) return self.reject(.recovery_required);
+        if (epoch.value == 0 or epoch.value < self.volume.writeEpoch().value) {
+            return self.reject(.stale_epoch);
+        }
+        if (self.failed or self.volume.state != .healthy) {
+            return self.reject(.recovery_required);
+        }
 
         return self.process(request, epoch) catch {
             self.failed = true;
@@ -108,16 +129,25 @@ pub const Follower = struct {
             self.session = null;
 
             if (request.* != .resync_begin or request.resync_begin.block_count != count) {
-                const populated = self.volume.frontiers().durable.value != 0 or self.received_seq != 0;
-                try self.publish(0, self.needs_resync or populated);
+                const populated = self.volume.frontiers().durable.value != 0 or
+                    self.received_seq != 0;
+                const resync: ResyncState = if (self.needs_resync or populated)
+                    .in_progress
+                else
+                    .complete;
+                try self.publish(0, resync);
             }
         }
 
         switch (request.*) {
             .append => |*entry| {
                 if (self.needs_resync) return self.gap();
-                if (entry.seq == 0 or entry.block_id.value >= count or
-                    (entry.kind == .write) != (entry.data != null)) return self.reject(.invalid_sequence);
+                if (entry.seq == 0 or entry.block_id.value >= count) {
+                    return self.reject(.invalid_sequence);
+                }
+                if ((entry.kind == .write) != (entry.data != null)) {
+                    return self.reject(.invalid_sequence);
+                }
                 if (entry.seq <= self.received_seq) return self.ack();
                 if (entry.seq != self.received_seq + 1) return self.gap();
 
@@ -129,22 +159,28 @@ pub const Follower = struct {
                 if (self.needs_resync or self.received_seq < flush.target_seq) return self.gap();
                 if (self.durable_seq < self.received_seq) {
                     _ = try self.volume.flushWithEpoch(epoch);
-                    try self.publish(self.received_seq, false);
+                    try self.publish(self.received_seq, .complete);
                 }
             },
 
             .resync_begin => |begin| {
-                if (begin.block_count != count or (!advancing and begin.baseline_seq < self.received_seq))
+                if (begin.block_count != count) return self.reject(.resync_mismatch);
+                if (!advancing and begin.baseline_seq < self.received_seq) {
                     return self.reject(.resync_mismatch);
-                try self.publish(0, true);
+                }
+                try self.publish(0, .in_progress);
                 self.session = begin;
                 self.next_block = 0;
             },
 
             .resync_block => |*part| {
                 const session = self.session orelse return self.gap();
-                if (session.baseline_seq != part.baseline_seq or part.block_id.value >= count or
-                    part.block_id.value > self.next_block) return self.reject(.resync_mismatch);
+                if (session.baseline_seq != part.baseline_seq) {
+                    return self.reject(.resync_mismatch);
+                }
+                if (part.block_id.value >= count or part.block_id.value > self.next_block) {
+                    return self.reject(.resync_mismatch);
+                }
                 if (part.block_id.value < self.next_block) return self.ack();
 
                 try self.apply(epoch, part.block_id, &part.data);
@@ -153,13 +189,19 @@ pub const Follower = struct {
 
             .resync_end => |end| {
                 const session = self.session orelse return self.gap();
-                if (session.baseline_seq != end.baseline_seq or self.next_block != count or
-                    !std.mem.eql(u8, &session.logical_digest, &end.logical_digest) or
-                    !std.mem.eql(u8, &try self.volume.logicalDigest(), &end.logical_digest))
+                if (session.baseline_seq != end.baseline_seq or self.next_block != count) {
                     return self.reject(.resync_mismatch);
+                }
+                if (!std.mem.eql(u8, &session.logical_digest, &end.logical_digest)) {
+                    return self.reject(.resync_mismatch);
+                }
+                const digest = try self.volume.logicalDigest();
+                if (!std.mem.eql(u8, &digest, &end.logical_digest)) {
+                    return self.reject(.resync_mismatch);
+                }
 
                 _ = try self.volume.flushWithEpoch(epoch);
-                try self.publish(end.baseline_seq, false);
+                try self.publish(end.baseline_seq, .complete);
                 self.session = null;
             },
             else => unreachable,
@@ -216,27 +258,46 @@ pub const Primary = struct {
     repairs: usize = 0,
     resyncs: usize = 0,
 
+    const ReplicaCheck = enum { reject_replica, allow_promoted };
+
     pub fn init(allocator: std.mem.Allocator, volume: *Volume, config: Config) !Primary {
-        return initInternal(allocator, volume, config, true);
+        return initInternal(allocator, volume, config, .reject_replica);
     }
 
     pub fn initPromoted(allocator: std.mem.Allocator, volume: *Volume, config: Config) !Primary {
-        return initInternal(allocator, volume, config, false);
+        return initInternal(allocator, volume, config, .allow_promoted);
     }
 
-    fn initInternal(allocator: std.mem.Allocator, volume: *Volume, config: Config, check_replica: bool) !Primary {
-        if (config.owner.value == 0 or config.epoch.value == 0 or config.max_gap_entries == 0)
+    fn initInternal(
+        allocator: std.mem.Allocator,
+        volume: *Volume,
+        config: Config,
+        replica_check: ReplicaCheck,
+    ) !Primary {
+        if (config.owner.value == 0 or config.epoch.value == 0 or config.max_gap_entries == 0) {
             return error.InvalidConfig;
+        }
         if (config.authority) |authority| {
-            if (!authority.verify(volume.lab.geometry.volume_id, config.owner, config.epoch)) return error.Fenced;
+            const valid_owner = authority.verify(
+                volume.lab.geometry.volume_id,
+                config.owner,
+                config.epoch,
+            );
+            if (!valid_owner) return error.Fenced;
         }
 
-        if (volume.manifest.record.requires_new_epoch and config.epoch.value == volume.writeEpoch().value)
+        if (volume.manifest.record.requires_new_epoch and
+            config.epoch.value == volume.writeEpoch().value)
+        {
             return error.StaleEpoch;
-        if (check_replica and try State.present(volume)) return error.ResyncRequired;
+        }
+        if (replica_check == .reject_replica and try State.present(volume)) {
+            return error.ResyncRequired;
+        }
 
         const window = try allocator.alloc(?Wire.Append, config.max_gap_entries);
         errdefer allocator.free(window);
+
         @memset(window, null);
         try volume.adoptEpoch(config.epoch);
 
@@ -262,9 +323,11 @@ pub const Primary = struct {
     }
 
     fn check(self: *Primary) !void {
-        if (self.fenced or self.epoch.value != self.volume.writeEpoch().value or
-            (self.authority != null and !self.authority.?.verify(self.id(), self.owner, self.epoch)))
-        {
+        const auth_revoked = if (self.authority) |authority|
+            !authority.verify(self.id(), self.owner, self.epoch)
+        else
+            false;
+        if (self.fenced or self.epoch.value != self.volume.writeEpoch().value or auth_revoked) {
             self.fenced = true;
             return error.Fenced;
         }
@@ -273,6 +336,7 @@ pub const Primary = struct {
     }
 
     pub fn frontiers(self: *const Primary) Frontiers {
+        std.debug.assert(self.replica_durable_seq <= self.replica_received_seq);
         const local = self.volume.frontiers();
         return .{
             .local_accepted = local.accepted.value,
